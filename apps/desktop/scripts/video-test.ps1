@@ -18,13 +18,15 @@
 # Writes everything to $Out (video-test.json has every number). Exits non-zero on any failure.
 param(
   [Parameter(Mandatory = $true)][string]$Video,
-  [Parameter(Mandatory = $true)][string]$Out
+  [Parameter(Mandatory = $true)][string]$Out,
+  [string]$Exe = ''   # DayCube.exe, where the app is not found by itself
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # 5.1 draws Invoke-WebRequest's progress bar, which slows it down
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Out = (Resolve-Path -LiteralPath $Out).Path
 $Video = (Resolve-Path -LiteralPath $Video).Path
+$exeGiven = $Exe   # PowerShell names are case-insensitive: $exe below would overwrite the parameter
 
 $day = '2026-10-21'   # the video's container creation time (fixtures/video-walk/README.md), in America/Toronto
 $result = [ordered]@{ video = $Video; bytes = (Get-Item -LiteralPath $Video).Length }
@@ -242,13 +244,58 @@ try {
     Fail "the drop helpers did not compile: $($_.Exception.Message)"
   }
 
-  # The installed app, found the way smoke-test.ps1 finds it.
-  $exe = @("$env:LOCALAPPDATA\DayCube\DayCube.exe", "$env:LOCALAPPDATA\Programs\DayCube\DayCube.exe") |
-    Where-Object { Test-Path $_ } | ForEach-Object { Get-Item $_ } | Select-Object -First 1
-  if (-not $exe) {
-    $exe = Get-ChildItem -Path "$env:LOCALAPPDATA" -Filter 'DayCube.exe' -Recurse -Depth 3 -ErrorAction SilentlyContinue | Select-Object -First 1
+  # The installed app: -Exe, else its uninstall entry (the installer's folder may be the owner's choice), else the
+  # per-user folders and a search, as smoke-test.ps1 finds it. Every place looked at is kept for the failure line.
+  $looked = @()
+  $exe = $null
+  $foundBy = ''
+  if ($exeGiven) {
+    $looked += "-Exe $exeGiven"
+    if (Test-Path -LiteralPath $exeGiven -PathType Leaf) { $exe = Get-Item -LiteralPath $exeGiven; $foundBy = '-Exe parameter' }
   }
-  if (-not $exe) { Fail 'DayCube.exe is not under LOCALAPPDATA: smoke-test.ps1 installs it first' }
+  if (-not $exe) {
+    foreach ($key in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')) {
+      $looked += "uninstall entries $key"
+      foreach ($entry in @(Get-ItemProperty -Path $key -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'DayCube' })) {
+        $folders = @()
+        if ($entry.InstallLocation) { $folders += ([string]$entry.InstallLocation).Trim('"').Trim() }
+        foreach ($command in @($entry.DisplayIcon, $entry.UninstallString)) {
+          if ($command) {
+            # "C:\x\uninstall.exe" /S, C:\x\DayCube.exe,0: the program's path, without quotes or arguments
+            $text = ([string]$command).Trim()
+            if ($text.StartsWith('"')) { $path = $text.Substring(1).Split('"')[0] }
+            else { $path = ($text -replace '(?i)^(.*?\.exe).*$', '$1') }
+            $folders += (Split-Path -Parent $path)
+          }
+        }
+        foreach ($folder in $folders) {
+          if ($folder -and (Test-Path -LiteralPath (Join-Path $folder 'DayCube.exe'))) {
+            $exe = Get-Item -LiteralPath (Join-Path $folder 'DayCube.exe')
+            $foundBy = "uninstall entry $($entry.PSPath -replace '^.*::', '')"
+            break
+          }
+        }
+        if ($exe) { break }
+      }
+      if ($exe) { break }
+    }
+  }
+  if (-not $exe) {
+    $candidates = @("$env:LOCALAPPDATA\DayCube\DayCube.exe", "$env:LOCALAPPDATA\Programs\DayCube\DayCube.exe")
+    $looked += $candidates
+    $exe = $candidates | Where-Object { Test-Path $_ } | ForEach-Object { Get-Item $_ } | Select-Object -First 1
+    if ($exe) { $foundBy = 'per-user install folder' }
+  }
+  if (-not $exe) {
+    $looked += "a search of $env:LOCALAPPDATA to depth 3"
+    $exe = Get-ChildItem -Path "$env:LOCALAPPDATA" -Filter 'DayCube.exe' -Recurse -Depth 3 -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($exe) { $foundBy = 'search of LOCALAPPDATA' }
+  }
+  if (-not $exe) { Fail "DayCube.exe was not found; looked at: $($looked -join '; '). Install the app, or pass -Exe <path to DayCube.exe>" }
+  $result['app_found'] = [ordered]@{ exe = $exe.FullName; by = $foundBy; looked = $looked }
+  Write-Host "Found $($exe.FullName) by: $foundBy"
   $installDir = $exe.DirectoryName
   $appData = Join-Path $env:LOCALAPPDATA 'app.daycube.desktop'
   $packLog = Join-Path $appData 'packs\poses.log'
