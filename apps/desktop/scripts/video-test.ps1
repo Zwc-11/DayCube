@@ -26,7 +26,7 @@ $ProgressPreference = 'SilentlyContinue'   # 5.1 draws Invoke-WebRequest's progr
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Out = (Resolve-Path -LiteralPath $Out).Path
 $Video = (Resolve-Path -LiteralPath $Video).Path
-$exeGiven = $Exe   # PowerShell names are case-insensitive: $exe below would overwrite the parameter
+$exeGiven = $Exe   # names are case-insensitive: a script variable $exe would share the parameter's [string] type; the app's file is $appExe
 
 $day = '2026-10-21'   # the video's container creation time (fixtures/video-walk/README.md), in America/Toronto
 $result = [ordered]@{ video = $Video; bytes = (Get-Item -LiteralPath $Video).Length }
@@ -247,13 +247,13 @@ try {
   # The installed app: -Exe, else its uninstall entry (the installer's folder may be the owner's choice), else the
   # per-user folders and a search, as smoke-test.ps1 finds it. Every place looked at is kept for the failure line.
   $looked = @()
-  $exe = $null
+  $appExe = $null
   $foundBy = ''
   if ($exeGiven) {
     $looked += "-Exe $exeGiven"
-    if (Test-Path -LiteralPath $exeGiven -PathType Leaf) { $exe = Get-Item -LiteralPath $exeGiven; $foundBy = '-Exe parameter' }
+    if (Test-Path -LiteralPath $exeGiven -PathType Leaf) { $appExe = Get-Item -LiteralPath $exeGiven; $foundBy = '-Exe parameter' }
   }
-  if (-not $exe) {
+  if (-not $appExe) {
     foreach ($key in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')) {
@@ -272,31 +272,31 @@ try {
         }
         foreach ($folder in $folders) {
           if ($folder -and (Test-Path -LiteralPath (Join-Path $folder 'DayCube.exe'))) {
-            $exe = Get-Item -LiteralPath (Join-Path $folder 'DayCube.exe')
+            $appExe = Get-Item -LiteralPath (Join-Path $folder 'DayCube.exe')
             $foundBy = "uninstall entry $($entry.PSPath -replace '^.*::', '')"
             break
           }
         }
-        if ($exe) { break }
+        if ($appExe) { break }
       }
-      if ($exe) { break }
+      if ($appExe) { break }
     }
   }
-  if (-not $exe) {
+  if (-not $appExe) {
     $candidates = @("$env:LOCALAPPDATA\DayCube\DayCube.exe", "$env:LOCALAPPDATA\Programs\DayCube\DayCube.exe")
     $looked += $candidates
-    $exe = $candidates | Where-Object { Test-Path $_ } | ForEach-Object { Get-Item $_ } | Select-Object -First 1
-    if ($exe) { $foundBy = 'per-user install folder' }
+    $appExe = $candidates | Where-Object { Test-Path $_ } | ForEach-Object { Get-Item $_ } | Select-Object -First 1
+    if ($appExe) { $foundBy = 'per-user install folder' }
   }
-  if (-not $exe) {
+  if (-not $appExe) {
     $looked += "a search of $env:LOCALAPPDATA to depth 3"
-    $exe = Get-ChildItem -Path "$env:LOCALAPPDATA" -Filter 'DayCube.exe' -Recurse -Depth 3 -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($exe) { $foundBy = 'search of LOCALAPPDATA' }
+    $appExe = Get-ChildItem -Path "$env:LOCALAPPDATA" -Filter 'DayCube.exe' -Recurse -Depth 3 -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($appExe) { $foundBy = 'search of LOCALAPPDATA' }
   }
-  if (-not $exe) { Fail "DayCube.exe was not found; looked at: $($looked -join '; '). Install the app, or pass -Exe <path to DayCube.exe>" }
-  $result['app_found'] = [ordered]@{ exe = $exe.FullName; by = $foundBy; looked = $looked }
-  Write-Host "Found $($exe.FullName) by: $foundBy"
-  $installDir = $exe.DirectoryName
+  if (-not $appExe) { Fail "DayCube.exe was not found; looked at: $($looked -join '; '). Install the app, or pass -Exe <path to DayCube.exe>" }
+  $result['app_found'] = [ordered]@{ exe = $appExe.FullName; by = $foundBy; looked = $looked }
+  Write-Host "Found $($appExe.FullName) by: $foundBy"
+  $installDir = $appExe.DirectoryName
   $appData = Join-Path $env:LOCALAPPDATA 'app.daycube.desktop'
   $packLog = Join-Path $appData 'packs\poses.log'
   $roots = @(($installDir.TrimEnd('\') + '\'), ((Join-Path $appData 'packs').TrimEnd('\') + '\'))
@@ -306,7 +306,7 @@ try {
   Write-Host 'Installing the poses pack: DayCube.exe --install-pack poses'
   $clock = [Diagnostics.Stopwatch]::StartNew()
   $packText = Join-Path $Out 'install-pack.txt'
-  $install = Start-Process -FilePath $exe.FullName -ArgumentList '--install-pack', 'poses' -PassThru -WindowStyle Hidden `
+  $install = Start-Process -FilePath $appExe.FullName -ArgumentList '--install-pack', 'poses' -PassThru -WindowStyle Hidden `
     -RedirectStandardOutput $packText -RedirectStandardError (Join-Path $Out 'install-pack.err')
   $null = $install.Handle   # keeps the exit code readable once the process is gone
   if (-not $install.WaitForExit(45 * 60 * 1000)) {
@@ -339,7 +339,7 @@ try {
   New-Item -ItemType Directory -Force -Path $vault | Out-Null
   $report = Join-Path $Out 'selftest.json'
   $clock.Restart()
-  $app = Start-Process -FilePath $exe.FullName -PassThru `
+  $app = Start-Process -FilePath $appExe.FullName -PassThru `
     -ArgumentList '--self-test', '--vault', "`"$vault`"", '--report', "`"$report`"", '--hold', '1500', '--no-capture'
   $deadline = (Get-Date).AddMinutes(8)
   while (-not (Test-Path -LiteralPath $report) -and -not $app.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
