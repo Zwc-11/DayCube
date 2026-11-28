@@ -64,9 +64,20 @@ function shiftDate(iso: string, delta: number): string {
   return new Date(Date.UTC(year, month - 1, day + delta)).toISOString().slice(0, 10);
 }
 
-/** Where a day opens: at the hour asked for (the place visited then, or the nearest one); else
- *  golden hour at home for the sample day, else the last place visited. */
-function initialFocus(date: string, layers: Layer[], at?: number): { index: number; tod: number; pin: EventPin | null } {
+/** Where a day opens: at the place of the moment asked for, as a click on that place lands; else at the
+ *  hour asked for (the place visited then, or the nearest one); else golden hour at home for the sample
+ *  day, else the last place visited. */
+function initialFocus(
+  date: string,
+  layers: Layer[],
+  at?: number,
+  moment?: string
+): { index: number; tod: number; pin: EventPin | null } {
+  const holding = moment ? layers.findIndex((layer) => layer.moments.includes(moment)) : -1;
+  if (holding >= 0) {
+    const pin = layers[holding].events.find((e) => !e.deleted) ?? null;
+    return { index: holding, tod: pin ? pin.t : (layers[holding].t0 + layers[holding].t1) / 2, pin };
+  }
   if (at !== undefined && layers.length > 0) {
     const gap = (layer: Layer) => (at < layer.t0 ? layer.t0 - at : at > layer.t1 ? at - layer.t1 : 0);
     const index = layers.reduce((best, layer, i) => (gap(layer) < gap(layers[best]) ? i : best), 0);
@@ -87,6 +98,8 @@ interface AppProps {
   days: DaySummary[] | null;
   /** The hour of the day to open at (13.5 = 13:30); the day's usual start without it. */
   at?: number;
+  /** A moment to open at: its place is selected, which shows a scan's world on the stage. */
+  moment?: string;
   /** Open another day, or the graph of notes with null. */
   onOpenDate: (date: string | null) => void;
   /** Show this day as its notes (the knowledge page). */
@@ -103,9 +116,9 @@ function isTypingTarget(target: EventTarget | null): boolean {
   return el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName);
 }
 
-const App: React.FC<AppProps> = ({ date, day, days, at, onOpenDate, onOpenNotes, onHome, onOpenDays }) => {
+const App: React.FC<AppProps> = ({ date, day, days, at, moment, onOpenDate, onOpenNotes, onHome, onOpenDays }) => {
   const pageVisible = usePageVisible();
-  const [focus] = useState(() => initialFocus(date, day.layers, at));
+  const [focus] = useState(() => initialFocus(date, day.layers, at, moment));
   const [layers, setLayers] = useState<Layer[]>(day.layers);
   const [dataSource, setDataSource] = useState<'vault' | 'sample'>(day.fromBackend ? 'vault' : 'sample');
   const [activeLayerIndex, setActiveLayerIndex] = useState<number>(focus.index);

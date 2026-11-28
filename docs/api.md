@@ -35,7 +35,8 @@ for actions. Do not paste external provider keys there.
 | POST | `/ask?stream=1` | SSE `location`, `answer`, `done` events |
 | POST | `/events` | `{date, events:[canonical Event]}` → accepted count |
 | POST | `/ingest/{date}` | `{steps:["index"]}` → process-local job id |
-| GET | `/jobs/{id}` | Job snapshot |
+| POST | `/videos?name=&modified=` | A video to scan into a world: its bytes are the body (at most 8 GB; `name` is the file's name, of which a safe base name is kept, and `modified` its `lastModified` in ms), kept in `vault/inbox/videos` until the job ends → 202 `{job_id}`; one scan runs at a time, the others wait as `queued` ([splat](splat.md#a-plain-video-as-a-scan)) |
+| GET | `/jobs/{id}` | Job snapshot (`status`, `stage`, `message`, `pct`). A video scan's `message` is the step it is at ("Measuring depth 2 of 16"); `pct` is how far that step is when `total` is over 0 and is left as it was by a step with no count; its `result` is its `day` and `moment` |
 | GET | `/jobs/{id}?stream=1` | SSE `progress` events |
 | POST | `/places/rename` | `{place_id,name}` → global name override |
 | POST | `/speakers/confirm` | `{date,moment_id,diar_label,person_id}` (`person:<letters, digits, -, _>`) → the speaker map saved, and the name spread to every recording of the same voice (docs/speech.md) |

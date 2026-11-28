@@ -43,8 +43,12 @@ CPU-seconds before, the same answers).
 PyTorch) is optional and separate: the `depth-anything-3` package needs numpy 1 and OpenCV 4, the
 rest of DayCube numpy 2 and OpenCV 5. `ingest/items/poses.py` runs in it as a child process that
 loads the model once and stays for the whole video, answering a shot at a time; arrays pass
-through a temporary folder. Depth Anything 3 Small and Base are Apache-2.0; its Large, Giant and
-Nested weights are CC BY-NC and are not used.
+through a temporary folder. Depth Anything 3 Small and Base are Apache-2.0 on their Hugging Face
+cards and in the project's README. The items use Small. `daycube scan-video`
+([splat.md](splat.md#a-plain-video-as-a-scan)) uses Base, and the Apache-2.0 metric model
+DA3METRIC-LARGE, in the same environment. The README's table lists DA3-LARGE (and DA3-LARGE-1.1),
+DA3-GIANT and the nested models as CC BY-NC 4.0 (the Hugging Face card of DA3-LARGE-1.1 says
+Apache-2.0): neither default uses them.
 
 ## What is stored
 

@@ -11,6 +11,10 @@ viewer. There are two stages, and the viewer shows the best one available:
     uv run daycube splat --date 2026-10-24              # every scan of the day: preview, then training
     uv run daycube splat --date 2026-10-24 --no-train   # the preview only
     uv run daycube splat --date 2026-10-24 --moment mo_scan_20261024_202749 --steps 30000 --frames 1260
+    uv run daycube scan-video walk.mp4                  # a plain video as a scan, with its 3D (below)
+
+A plain video, with no LiDAR, becomes a scan too: depth models give it the poses and depth
+([a plain video as a scan](#a-plain-video-as-a-scan)).
 
 ## The training set (`ingest/splat/dataset.py`)
 
@@ -69,13 +73,62 @@ No structure from motion is run. ARKit already knows where the camera was for ev
 - **Cleanup.** Islands under 400 triangles are dropped, and the mesh is simplified to at most
   600,000 triangles.
 - **Output.** `moments/<id>/mesh/scene.glb`, with a `mesh` entry in `scene.json`.
+- **Frames.** Beside the mesh, `mesh/frames/` holds the video frames that saw it, as JPEGs (at most
+  960 px on the long side, never larger than the video), with an `index.json` of each one's time,
+  camera (position, forward and up in world metres, y up, as in `cameras.json`) and intrinsics as
+  fractions of the picture. The viewer colours every pixel of the mesh from the frames that looked at
+  that spot, in place of its 4 cm vertex colours. Measured offline on two real captures with frames
+  held out, that gave 15.9 and 13.8 dB, against 12.2 and 11.6 for the point preview; Open3D's baked
+  atlas gave 12.5 dB in 338 s, so nothing is baked. A depth model's capture writes every usable
+  keyframe, a scanner's about one a second (the sharpest of each stretch, as for the training set),
+  at most 120. The `mesh` entry's `frames` (`index`, `count`, `size`, `bytes`) says what was written;
+  if the frames cannot be written the mesh is kept without it, and the reason is in the log. A scan
+  meshed before this has no frames until `daycube mesh` is run again, which replaces the folder.
 - **Check.** LiDAR points of depth maps that were not fused are measured against the mesh. On
   2026-10-24:
   - 600,000 triangles, from 958,625
   - median distance 1.6 cm, 90th percentile 4.3 cm
   - 75 s on two CPU cores
 - **In the viewer.** **Mesh** sits beside Splat and LiDAR. It is drawn unlit in the video's colours,
-  and it follows the walk the same way.
+  and it follows the walk the same way. With frames, each spot is coloured from the frames that saw
+  it, in these parts:
+  - **Which frames.** Eight at once: a picture and a depth map each, the 16 texture units that a
+    fragment shader is sure to have. A graphics card with fewer keeps the mesh in its vertex
+    colours. The eight are chosen by what the view shows, and not only by where the viewer stands:
+    the view is read as a coarse depth image (32 texels on its long side), and frames are picked
+    greedily, each the one whose picture holds the most of those points that no earlier pick holds.
+    Slots left over go to the frames that looked most as the viewer does. A camera behind or above
+    the phone sees ground the phone's own frames never filmed, which is why the choice is not by the
+    viewer's own direction and distance alone.
+  - **Borders.** A picture fades out over its outer tenth, where its pose and lens are least
+    trusted, so a picture does not end in a line. Inside that, its colour is not mixed with the
+    vertex colour.
+  - **Shadows.** A frame colours a spot only if the spot is not behind another surface as that frame
+    saw it (a depth map of the mesh from the frame's camera, drawn once when the frame is chosen).
+    The test is soft: the share of the spot the frame sees falls over a 4 cm band, so a shadow's
+    edge fades and does not step. A floor along a frame's line of sight gets slack in proportion to
+    how shallow that angle is, or it would shadow itself.
+  - **The mix.** A frame's weight at a spot is its cover (from the border and the shadow) times how
+    much its view of the spot is like the viewer's: the cosine of the angle between the two, to the
+    16th power. Each frame counts by its weight over the largest weight there, raised to the
+    sharpness, 4 (`MIX_SHARPNESS` in `frameTexturing.ts`; the dev viewer's
+    `window.__mesh.sharp(value)` changes it while running). At 1 that is the weighted mean. Higher,
+    the best frame wins and the others count only where their weight comes near it. Frames' pictures
+    agree only as far as their poses and the mesh do, so a mean of frames with comparable weights
+    draws a surface twice, a little apart; far from every frame all of them look at a spot much
+    alike, so that is where it shows. Measured on held-out frames with runs of neighbours removed, 4
+    is the lowest value tried that gets back the detail the mean loses there, before the hard seams
+    between frames show again, as they do at 16 (the figures are in the constant's comment). The
+    vertex colour is mixed in by the share of the spot that no frame covers.
+  - **Stands.** Three buttons choose where the view stands as it follows the walk. **Camera** is on
+    the phone, as the video was taken. **Behind** is back and above it, looking ahead; **Above** is
+    high over it, looking down ahead. Their distances come from the scan's size: the unit is the
+    mesh's longest side over 8, kept between 0.6 m and 4 m, so a room does not put the camera in its
+    wall and a street does not make the phone a speck. Behind stands 1.5 units back and 0.75 up,
+    looking at a point 2 units ahead; Above stands 0.2 back and 2 up, looking 0.8 ahead. Both face
+    the phone's heading averaged over 1 s either side of the video's time, so a hand's shake does
+    not shake the view; the stand's place is the phone's own. A marker shows the phone, and a line
+    where it has been.
 
 ## Training (`ingest/splat/brush.py`)
 
@@ -111,6 +164,215 @@ On 2026-10-24 (165 m, a forest track, RTX 5070, 30,000 steps, 4 M splats):
 Its log goes to `vault/derived/splat/<date>/<moment>/brush.log`. Progress is printed every few
 seconds, with steps, splats, minutes and PSNR.
 
+## A plain video as a scan
+
+    uv run daycube scan-video walk.mp4                   # the capture, its point preview and its mesh
+    uv run daycube scan-video walk.mp4 --train           # and the trained splat
+    uv run daycube scan-video walk.mp4 --model depth-anything/DA3-LARGE-1.1   # a larger model: read its licence first
+    uv run daycube scan-video a.mp4 b.mp4 --frames 80    # at most 80 keyframes each (default 120)
+
+A video in which the camera moves (a walk, a pan) becomes a scan with no LiDAR
+(`ingest/videoscan`). Two Depth Anything 3 models give its keyframes poses and depth, and the
+result is written as the capture a LiDAR phone's scanner app would have written, so the scan
+pipeline above runs on it with the differences below. The scan is filed on the day the video was
+recorded (its creation time; a file with none, the time it was last written), titled "Video scan",
+and its depth is recorded as estimated by the model.
+
+A video can also be dropped on the viewer's window, on any page: the viewer sends the file to the API
+(`POST /videos`), follows the scan in a chip that names the step it is at (Reading the video, Measuring depth with
+the windows done, Setting the scale, Filing it, Making the preview, Building the world), and opens the new world
+on its place when it is done (it takes the first video of a drop, and later drops wait, one scan at a time). The copy is kept in `vault/inbox/videos` only
+while its job runs and is deleted when the job ends, whichever way it ends (the file you dropped is not touched; a
+process stopped mid-scan leaves its copy behind). It needs the depth model's environment, as the command does
+(`uv sync --project services/poses`, below).
+
+In the order `ingest/videoscan/run.py` does it:
+
+1. **Keyframes, by motion** (`keyframes.py`).
+   - The video is decoded at 10 frames a second (its own rate, if lower) as gray pictures 160 px on
+     the long side. Each is cut into 3 x 3 tiles; each tile's shift from the previous picture is the
+     peak of its phase correlation (numpy's FFT, no optical flow library); the picture's motion is the
+     median of the nine shifts, as a fraction of its diagonal. The median leaves out a person
+     crossing the view.
+   - Keyframes stand at equal steps of accumulated motion, 0.12 of the diagonal, at most 120. Each is
+     the sharpest frame (variance of the Laplacian) of those within a quarter step of the motion its
+     step falls at. They are decoded again at 640 px on the long side.
+2. **Windows through Depth Anything 3** (`join.py`). `DA3-BASE` (`--model`) sees 6 keyframes at once; each
+   window shares its first 2 with the last 2 of the one before. For each keyframe it answers a camera
+   (world to camera), intrinsics, a depth map and a confidence, in a frame and a unit of the
+   window's own.
+3. **Joined by the shared keyframes** (`join.py`). Each window is laid on what is done. The frame and
+   the unit are the first window's.
+   - Scale: the median, over the pixels of the shared keyframes (confidence above the window's
+     median, away from silhouettes), of the ratio of the two depths the windows give the same pixel.
+     A ratio per pixel weighs near and far alike.
+   - Rotation and place: the rotation nearest all the shared cameras' relative rotations, then the
+     mean offset of their centres.
+4. **Metres, from the metric model** (`settle.metres`). `DA3METRIC-LARGE` looks at 8 keyframes spread
+   through the capture, one at a time. Its depth, times the keyframe's focal length over 300 px, is in
+   metres; it also gives a sky mask. Each keyframe gives the median, over its pixels outside the sky,
+   of the log of the metric depth over the joined depth; the capture's metres per unit is the median
+   of those, so one odd keyframe cannot move it. The capture has one scale. The median share of sky in
+   those keyframes is kept as `sky`: the importer files a scan with none indoors.
+5. **Up, from level surfaces** (`settle.up_axis`, `surface_up`, `level`). People hold a camera level,
+   so up starts as the direction the cameras' sideways axes are square to (on a straight walk, which
+   leaves a choice, the one nearest the cameras' own average up). Floors, tables and ground refine
+   it: of the directions the flat, confident surfaces face within 0.5 radian of it, the one most of
+   them share, the cone narrowing over 6 rounds. It stays as it was when too little of the picture is
+   level ground (under 2% of the surfaces within the cone). The scene is then in metres, y up, the
+   first camera over the origin looking along -z.
+6. **Depth settled between neighbouring views** (`settle.settle`). Each view's depth is checked
+   against its 6 nearest views that look the same way. A view that sees the same surface (within 3
+   times that pair's own spread of disagreement) pulls the depth toward its own, in proportion to its
+   confidence. The confidence written for each pixel is:
+   - **2** where another view confirmed it;
+   - **1** where only this view is sure of it;
+   - **0** otherwise: the least confident 15% of a view's pixels, silhouettes (depth changing by more
+     than 6% of itself from one pixel to the next), pixels that more neighbours look through than
+     agree with, and sky.
+7. **Written as a capture** (`capture.py`), in Stray Scanner's layout, then imported as a scan
+   moment (by `import-phone`'s importer), given its point preview (`splat_moment`), its mesh when
+   Open3D is installed (`mesh_moment`), and with `--train` its trained splat:
+   - `rgb.mp4`: the keyframes alone, each shown at its own time (variable frame rate), at the
+     video's size (at most 1920 px on the long side), without sound.
+   - `odometry.csv`: per keyframe, the time, the camera's position (metres, y up), its orientation
+     (a quaternion, OpenCV axes) and its intrinsics at the video's size; `camera_matrix.csv` has
+     their median.
+   - `depth/NNNNNN.png` (16-bit, millimetres) and `confidence/NNNNNN.png` (0, 1, 2), at the size the
+     model worked at.
+   - `capture.json`: `by` (`depth model`), the video's name, the two models, the keyframe count,
+     the duration, the video's and the maps' sizes, `metres_per_unit`, `reach_m` (the 98th percentile
+     of the depths it trusts), `sky` and the seconds taken.
+
+**What the scan pipeline does differently for it.** `capture.json` saying `"by": "depth model"` is
+what makes the difference (`dataset.read_source`):
+
+- **Map size.** Depth maps of any size are read (Stray Scanner's are 256 x 192) when their aspect is
+  the video's to within 2%. A capture whose maps are not is refused (`SplatError`: running it again
+  cannot fix it). The video can be any aspect and hold keyframes only.
+- **Reach.** Depth is trusted to `reach_m` in place of 5.5 m, and there are no far points: the
+  quarter of the pixels between 5.5 and 15 m that seeds a scanner's trees and walls. The sky shell is
+  made as before.
+- **No settling.** A scanner's first half second is left out for ARKit's tracking to settle; a model's
+  first poses are as good as any.
+- **The pose check.** Every kept frame with a depth map starts a pair (a scanner's, every third),
+  because the check needs 5 pairs and a capture of keyframes has few frames. Its depth error must be
+  under 10%, not 3%: a model's depth is an estimate. The colour test is unchanged.
+- **The mesh.** Depth is fused to `reach_m`, in voxels as many across it as 4 cm is across the
+  LiDAR's 5 m (4 cm at the finest). One map seeing a surface is enough to keep it, where a scanner's
+  maps need 3 to agree. About 10 maps a second are fused (every third of a scanner's 30); a capture
+  with under 15 a second, too few to skip any, fuses all but every fifth, which it holds back to
+  check the mesh against.
+- **The ground.** A model sees the ground at grazing angles from few keyframes whose depths do not
+  confirm each other, so the fusion drops much of it: a hole that hardly shows from the camera's own
+  place and is the largest in the picture from behind or above. After the cleanup the mesh is given a
+  level plane there (`ingest/splat/ground.py`), at the height most of its upward-facing area below
+  every camera lies at, in square cells 4 voxels wide (16 cm at 4 cm voxels). A cell is kept when some
+  fused frame vouches for it and the mesh lacks ground somewhere in it: a ray straight down from 3
+  voxels over the plane meets nothing within 6 at the cell's middle or near one of its four corners
+  (a quarter voxel in from it). A cell that the mesh's floor only half covers is kept, so that no
+  sliver is left open along the floor's edge (the two layers lie within a few centimetres and carry
+  the same pictures); a cell it covers whole gets no second layer. A frame vouches when the cell is
+  in its picture and within `reach_m`, the frame looks at it at a sine of at least 0.1 to the plane,
+  its own depth there is not zero and agrees with the plane's within the 10% depth bound, and
+  nothing of the mesh stands between it and the cell. Confidence is not asked for, since unconfirmed
+  ground is what the plane is for; a box standing on the ground puts its own, nearer depth where the
+  plane would be and is not paved over. A cell takes its colour from the vouching frame that looks at it most steeply, a corner
+  the mean of its cells'. The plane is a prior, not a measurement: `mesh.ground` in `scene.json`
+  (`height`, `cells`, `area_m2`; null when nothing was added) says what it is, and a scanner's mesh,
+  whose ground is measured, gets none. On a simulated walk with true views from behind and above (38
+  each; `eval/videoscan/town.py` renders it and `eval/videoscan/behind.py` scores it) it took the
+  drawn share of the picture from 44.3% to 59.7% behind and from 36.4% to 59.6% above, with PSNR on
+  the drawn pixels from 16.83 to 17.38 dB and from 18.15 to 18.67 dB; 97.5% and 98.5% of the plane's
+  pixels were truly ground. The sine 0.1 is the pick of a sweep (behind: at 0,
+  78.8% of the plane's pixels were ground, at 0.05 83.3%, at 0.15 98.3% for 8.6 points of picture where
+  0.1 gave 15.5). On two real video scans with held-out frames at their recorded poses nothing got
+  worse: the same PSNR, 1 to 2% more drawn.
+- **The cameras.** `cameras.json` keeps every keyframe's camera; a capture of 10 frames a second or
+  more keeps every third.
+- **The entries.** `splat` and `mesh` in `scene.json` carry `"depth_by": "model"`, which the viewer
+  reads: **Depth-model points** in place of **LiDAR points** (the day stage's caption, the capture
+  panel), **Points** in place of the **LiDAR** tab, and the mesh's check "from the depth-model
+  points". A LiDAR scan's wording is unchanged.
+
+**Models.** Both run through `ingest/items/poses.py`, one after the other, never together: the
+first leaves the GPU before the second loads. `--model` names the first, the one that gives each
+window's cameras, intrinsics, depth and confidence. `DA3METRIC-LARGE` gives depth in metres and a sky
+mask; it is Apache-2.0 on its Hugging Face card and in the Depth-Anything-3 README's table.
+
+| `--model depth-anything/…` | Hugging Face card | README's table | Path error after the scale fit | Rotation (median) | Metres scale error | Depth error | Seconds |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `DA3-SMALL` | Apache-2.0 | Apache 2.0 | 23.0 cm (1.07%) | 4.11° | -9.5% | 12.2% | 147 |
+| `DA3-BASE` (the default) | Apache-2.0 | Apache 2.0 | 14.2 cm (0.66%) | 2.74° | -5.2% | 6.4% | 584 |
+| `DA3-LARGE-1.1` | Apache-2.0 | CC BY-NC 4.0 | 8.3 cm (0.38%) † | 1.74° † | -4.3% † | 5.8% † | not measured |
+
+Measured on the TUM recording of the table below (21.5 m of path; `eval/videoscan/tum.py`), with
+`DA3METRIC-LARGE` as the metric model throughout, on 2 CPU cores. † The `DA3-LARGE-1.1` row is from a
+capture made with the prototype this code was ported from (the same maths, with the keyframes chosen
+by OpenCV's optical flow: 95 of them), scored by the same script.
+
+`--model depth-anything/DA3-LARGE-1.1` is more accurate, and its licence must be read first: its
+Hugging Face card says Apache-2.0 and the Depth-Anything-3 README's table says CC BY-NC 4.0 (both
+read on 2026-11-27). The default is the largest any-view model that both call Apache-2.0. The items
+pipeline ([items.md](items.md)) keeps to DA3-SMALL. The first use downloads about 1.9 GB from Hugging
+Face (`DA3-BASE` 0.54 GB, `DA3METRIC-LARGE` 1.34 GB; `DA3-LARGE-1.1` is 1.64 GB).
+
+**What it needs.**
+
+- **The poses environment**: `uv sync --project services/poses`. Without it `scan-video` stops and
+  says so. Everything else in the conversion is numpy and ffmpeg; the core imports no GPU package.
+- **A GPU is used when there is one**: the child process loads the model on CUDA when PyTorch sees
+  it, else on the CPU. The environment's PyTorch is the CUDA 12.8 build on Windows and the CPU build
+  elsewhere.
+- **Open3D** for the mesh (`uv sync --extra mesh`); without it the scan has its point preview only.
+
+**Its limits.**
+
+- **Estimated depth, not measured.** Every distance is a model's reading of pictures. The moment says
+  its depth is "estimated by" the model, it is titled "Video scan" rather than "LiDAR scan", and the
+  viewer says "depth-model points".
+- **Metres are good to about 10%.** The capture has one scale, read by the metric model from 8
+  keyframes.
+- **No loop closure.** A window is laid on the one before and nothing ties the last to the first, so
+  the scale and the path drift on a long video, and a place the camera comes back to is not found.
+- **Moving things are not handled.** Every step assumes a still scene.
+- **A camera that does not move enough is refused.** Under 6 keyframes stops with a message, before
+  a model runs: the camera has to move (a walk, a pan). A video with more motion than 120 steps gets
+  keyframes further apart than a step.
+
+**Measured.** With the default models (`DA3-BASE` and `DA3METRIC-LARGE`), on 2 CPU cores and no GPU,
+by `eval/videoscan/tum.py` (TUM) and `eval/videoscan/colmap.py` (Truck); each script's docstring says
+how to make its video and run it.
+
+| Recording | Keyframes | Path error (% of path) | Rotation | Metres scale error | Depth error | Pipeline check | Preview points | Mesh triangles / held-out median |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| TUM fr3 long office household (87 s, 640 x 480, indoor, motion capture and Kinect) | 93 | 0.66% (14.2 cm of 21.5 m) | median 2.74° | -5.2% | 6.4% (bias -1.7%; 52.7% of pixels within 5%) | ok: 92 pairs, depth 0.27%, colour 17.7 against 63.8 mirrored | 305,557 | 44,472 / 1.9 cm |
+| Tanks and Temples Truck (251 photos at 10 a second: 25 s, 978 x 546, outdoor, COLMAP) | 87 | 0.24% (worst camera 0.57%) | mean 1.65°, worst 3.04° | none to compare | none to compare | ok: 84 pairs, depth 4.5%, colour 39.3 against 64.8 | 1,159,097 | 70,358 / 4.8 cm |
+
+- **Keyframes**: `keyframes` in `capture.json`; **Preview points**: `splat.points` in the moment's
+  `scene.json`.
+- **Path error**: the RMS distance of the keyframes' cameras from the reference's after a similarity
+  fit, as a percentage of the length of the reference's path (TUM: `ate_rmse_m_scale_fitted` over
+  `path_m`; Truck: `ate_rmse_pct_of_path`).
+- **Rotation**: the angle between a camera's orientation and the reference's, after the fit's
+  rotation (TUM: `rot_median_deg`; Truck: `rotation_error_deg_mean` and `_max`).
+- **Metres scale error**: how much longer (+) or shorter (-) a distance in the capture is than the
+  reference's, by the fit's scale (`metres_scale_error_pct`). COLMAP has no metres.
+- **Depth error**: the mean absolute relative difference of the capture's depth from the
+  reference's, in metres, where both have depth and the capture trusts it (`depth_absrel_pct`).
+  COLMAP's reconstruction has no depth maps to compare.
+- **Pipeline check**: the scan pipeline's pose check on the capture (`check` in `dataset.json`): the
+  pairs, the depth error against the 10% bound, and the colour error against the mirrored convention's.
+- **Mesh**: the mesh's triangles, and the median distance from the held-out depth maps' points to it
+  (`mesh.check.median_m`).
+- **Also measured.** TUM: in the capture's own metres, with a rotation and a shift only, the path is
+  off by 17.4 cm (worst camera 49 cm); up is 1.2° off the motion capture's; the focal length is
+  537.8 px (true 535.4); the conversion took 584 s. Truck: the focal length is 583.2 px (COLMAP's
+  581.3); the depth trusted reaches 17.9 m; the share of sky is 0.0044; the conversion took 331 s.
+
+Not measured: anything on a GPU, a trained splat from such a capture, a phone's video, and a video
+longer than 87 s.
+
 ## What is written
 
 | Path | What |
@@ -121,7 +383,8 @@ seconds, with steps, splats, minutes and PSNR.
 | `moments/<id>/splat/lidar.splat` | the preview (32-byte `.splat` records, most visible first) |
 | `moments/<id>/splat/scene.splat` | the trained splat for the viewer (without the higher spherical harmonics, and without splats that reach the walked path: the phone passed through that space, and a renderer draws a splat around the camera across the whole view; 5,578 of 3 M on 2026-10-24) |
 | `moments/<id>/splat/cameras.json` | where the camera was every 3 frames, for following the walk |
-| `moments/<id>/scene.json` `splat` | `status` (`lidar`, `training`, `trained`, `failed`), files, counts, bounds, training figures, error |
+| `moments/<id>/mesh/frames/` | the frames that saw the mesh (`000000.jpg`, ... in time order) and their `index.json`, for colouring the mesh in the viewer |
+| `moments/<id>/scene.json` `splat` | `status` (`lidar`, `training`, `trained`, `failed`), files, counts, bounds, training figures, error; `depth_by` (`model` for a video scan, absent for a LiDAR scan's) |
 
 - **Importer.** Since 2026-10-25 the importer keeps each scan's `depth/`, `confidence/`,
   `odometry.csv` and `camera_matrix.csv` in `moments/<id>/capture/`, so a scan can be trained
@@ -163,7 +426,8 @@ diorama drawn for every place of its kind (`components/diorama/ScanStage.tsx`):
 - **Following.** The camera follows the walk at the video's time. It stands where the phone was,
   looks where it looked, and stays level whichever way the phone was held.
 - **Looking around.** Dragging or scrolling switches to free looking. **Follow the walk** goes back.
-- **Choosing a scene.** **Splat** and **LiDAR** switch between the trained scene and the preview.
+- **Choosing a scene.** **Splat** and **LiDAR** switch between the trained scene and the preview
+  (**Points**, for a video scan).
   **Video** shows the video full size again.
 - **Capture panel.** It says what the scene is, for example "1,391,603 LiDAR points; not trained
   yet", or the splat count, the training minutes and the PSNR on frames it never saw.
@@ -324,6 +588,16 @@ floor.
   - the whole run on a moment with a stand-in for Brush (preview, then trained; survives
     re-import; a failed training keeps the preview and says why)
   - reading Brush's log
+- `services/ingest/tests/test_ground.py` walks the same scene as a depth model's capture and checks
+  the ground plane (`ingest/splat/ground.py`):
+  - the level: a noisy floor's height, with a table above the lowest camera, a ceiling and a steep
+    slope left out
+  - a floor the model is unsure of over a stretch of the walk: the fusion has the hole, the plane
+    fills it (and a cell more at each end), nowhere the frames saw is left open, and no cell lies
+    whole over the floor the mesh has
+  - not added: a box standing in that stretch (confirmed or not), ground the model gave no depth for,
+    ground behind a surface the mesh has, ground seen only from far away
+  - a scanner's mesh gets no plane; `mesh.ground` in the entry and the log line
 - `apps/viewer/e2e/phone.spec.ts` checks:
   - on the day: a visit with a scan shows it on the stage, the camera at the walk's start before
     the scan and at its end after it, switching to the diorama and back; a scan with no scene
@@ -346,3 +620,40 @@ floor.
 - `apps/viewer/e2e/scene-lifecycle.spec.ts` (the PC session's): a failed or closed load releases
   its renderer once and draws nothing more, with the GPU timer and long-task observer in the same
   `SceneResources`
+- `services/ingest/tests/test_videoscan.py` converts a walk through a procedural hall, with stand-ins
+  for the two models that answer with the true cameras and depth, window by window, each in a frame
+  and a unit of its own. It checks:
+  - the capture against the truth: the path in metres after a rigid fit with no scale, up, and
+    depth where the capture trusts it; sky is not trusted
+  - that the scan pipeline's pose check passes on it, and what `capture.json` says
+  - a video held upright, a camera that does not move (refused before a model runs), and keyframes
+    spaced by motion
+  - the steps told, in order, with the depth windows done out of all of them
+  - the two models used one after the other, and the moment the scan becomes ("Video scan", its depth
+    "estimated by" the model, `depth_by` in its `splat` and `mesh` entries)
+- `services/ingest/tests/test_api_videos.py` drops videos on `POST /videos` with a stand-in for the scan (no
+  model runs). It checks:
+  - the job's messages (the step the scan is at, and no line meant for a terminal), its `pct` only for a
+    step with a count, its result, the bytes and modified time the scan was handed, the day's search
+    records brought up to date, and the copy gone afterwards
+  - a scan that fails: its own sentence when it is meant for people, else a plain one with the error logged,
+    and the copy gone
+  - names that try to leave the inbox, no token, an upload over the limit, a full job registry
+  - a second video waits as `queued` until the first ends, and they run in the order dropped
+- `apps/viewer/e2e/video-drop.spec.ts` answers the API itself and checks the window's drop:
+  - the overlay while a file (not a dragged sentence) is over the window, and a file that is no video let go
+  - the upload (the file as the body, its name and time) and the chip following the job's messages
+  - on completion the day opens on the scan's place with its world on the stage; a failure keeps its chip
+    until dismissed; a drop that cannot be sent says why
+- `services/ingest/tests/test_eval_behind.py` checks the scorer of the simulated walk
+  (`eval/videoscan/behind.py` and `anyview.py`) on what runs without Blender or a depth model:
+  - the similarity fitted on what the cameras saw: a known scale, turn and shift, recovered through
+    outliers
+  - a keyframe matched to the walk's picture it was cut from, in order, and to the capture's depth map
+    at its camera
+  - a pixel drawn where the truth is sky counts as wrong
+  - the scan drawn from a floor and one frame: the frame's own pose gives its picture back, and a view
+    from above draws nothing the frame did not see
+- `scripts/scan-wording.test.mjs` (`npm run test:viewer:unit`) checks the viewer's wording for a scan
+  point preview: a LiDAR scan's, character for character, and a depth model's ("depth-model points",
+  the **Points** tab).

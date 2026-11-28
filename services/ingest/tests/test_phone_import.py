@@ -246,7 +246,7 @@ def test_an_afternoon_of_recordings_becomes_a_vault_day(tmp_path: Path) -> None:
     fit = scene["georeferenced"]
     assert abs(fit["rotation_deg"] - 30.0) < 2 and fit["rmse_m"] < 2 and abs(fit["offset_s"]) <= 1
     assert len(scene["keyframes"]) == 2 and all((folder / k["file"]).is_file() for k in scene["keyframes"])
-    assert scene["rotate_deg"] == 0  # the synthetic capture's camera is level: nothing to turn
+    assert scene["rotate_deg"] == 180  # its identity rotation, in the poses' axes (y down), is a camera upside down
     assert (folder / scene["preview"]).stat().st_size > 0
     camera = read_json(folder / "camera.json")
     assert camera["points"][0]["lat"] == pytest.approx(offset(PARK, *walk_at(120))[0], abs=2e-5)
@@ -290,6 +290,47 @@ def test_an_afternoon_of_recordings_becomes_a_vault_day(tmp_path: Path) -> None:
         assert opened["camera"]["fit"]["rmse_m"] < 2 and opened["scene"]["kind"] == "camera-path"
         audio = client.get(f"/vault/2026-10-24/moments/{memo['moment_id']}/audio.m4a")
         assert audio.status_code == 200 and audio.headers["content-type"] == "audio/mp4"
+
+
+@needs_ffmpeg
+def test_a_scan_with_a_recording_that_covers_it_is_placed_as_before_and_gets_no_place_of_its_own(
+    tmp_path: Path,
+) -> None:
+    vault = Vault(tmp_path / "vault")
+    vault.initialize()
+    import_phone(vault, [sensor_zip(tmp_path), scan(tmp_path)], transcribe=False, say=lambda _: None)
+    places = read_json(vault.root / "2026-10-24/day.json")["places"]
+    assert [p["id"] for p in places if p["id"].startswith("sc-")] == []
+    assert [p["kind"] for p in places] == ["house", "outdoor", "house"]
+    meta = next(read_json(m) for m in (vault.root / "2026-10-24/moments").glob("mo_scan_*/meta.json"))
+    assert meta["place"] == places[1]["id"]  # the walk's, the visit it overlaps most
+
+
+@needs_ffmpeg
+def test_a_scans_own_place_stays_until_a_recording_covers_the_scan_which_then_takes_its_place(tmp_path: Path) -> None:
+    vault = Vault(tmp_path / "vault")
+    vault.initialize()
+    day = vault.root / "2026-10-24"
+    import_phone(vault, [scan(tmp_path)], transcribe=False, say=lambda _: None)
+    (own,) = read_json(day / "day.json")["places"]
+    assert own["id"].startswith("sc-") and own["kind"] == "outdoor"  # a LiDAR scan says nothing about sky
+    folder = next((day / "moments").glob("mo_scan_*"))
+    assert read_json(folder / "meta.json")["place"] == own["id"]
+
+    # A memo from the evening goes by it: the scan's place stays (it is not anything the memo imported).
+    import_phone(vault, list(voice_memo(tmp_path)), transcribe=False, say=lambda _: None)
+    assert [p["id"] for p in read_json(day / "day.json")["places"]] == [own["id"]]
+
+    # The phone's recording of the whole afternoon arrives: the walk covers the scan, whose own place goes.
+    import_phone(vault, [sensor_zip(tmp_path)], transcribe=False, say=lambda _: None)
+    places = read_json(day / "day.json")["places"]
+    assert [p["kind"] for p in places] == ["house", "outdoor", "house"] and not any(
+        p["id"] == own["id"] for p in places
+    )
+    assert read_json(folder / "meta.json")["place"] == places[1]["id"]
+    event = next(e for e in read_lines(day / "events.jsonl") if e.get("moment_id") == folder.name)
+    assert event["place"] == places[1]["id"]
+    assert vault.validate("2026-10-24")["valid"]
 
 
 @needs_ffmpeg
@@ -389,9 +430,9 @@ def test_without_ffmpeg_the_recording_is_imported_and_the_memo_waits(
 
 
 def test_a_capture_held_upright_is_turned_to_stand_upright() -> None:
-    """ARKit's camera: x right, y up in the sensor's landscape frame. Rolled about the view axis so
-    that the world's up is the camera's -x (as the 2026-10-24 capture was: -0.99), up is the
-    frame's left side and it turns 90 degrees clockwise."""
+    """The poses' camera axes are OpenCV's: x right, y down, z forward. Looking level (north: z is
+    the world's -z), upright, the world's up is the camera's -y. Rolled a quarter turn about the
+    view axis, up is the frame's left (-x: it turns 90 degrees clockwise) or right side (+x: 270)."""
 
     def turned(quaternion: tuple[float, float, float, float]) -> int:
         scan = stray.Scan(Path("rgb.mp4"), START, 1.0, 1920, 1440, 70.0, np.zeros(3), np.zeros((3, 3)),
@@ -399,7 +440,7 @@ def test_a_capture_held_upright_is_turned_to_stand_upright() -> None:
         return stray.upright(scan)
 
     half = math.sqrt(0.5)
-    assert turned((0, 0, 0, 1)) == 0  # level
-    assert turned((0, 0, -half, half)) == 90  # up is the camera's -x: the frame's left side
-    assert turned((0, 0, half, half)) == 270  # up is the camera's +x
-    assert turned((0, 0, 1, 0)) == 180
+    assert turned((1, 0, 0, 0)) == 0  # level, upright: right = +x, down = -y, forward = -z
+    assert turned((0, 1, 0, 0)) == 180  # the same, rolled a half turn: right = -x, down = +y
+    assert turned((half, -half, 0, 0)) == 90  # rolled so that up is the camera's -x
+    assert turned((half, half, 0, 0)) == 270  # rolled the other way: up is the camera's +x

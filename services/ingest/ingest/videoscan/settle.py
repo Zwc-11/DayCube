@@ -1,0 +1,176 @@
+"""The joined keyframes in metres, with up and a settled depth map each.
+
+- **Metres** (``metres``): the pose model's unit is its own; a metric model, looking at a few keyframes
+  alone, gives depth in metres.
+- **Up** (``up_axis``, ``surface_up``, ``level``): people hold a camera level, so up is the direction
+  the cameras' sideways axes are square to; where the pictures show enough floor and ground, the
+  direction most of their surfaces face refines it. Then the first camera sits over the origin
+  looking along -z.
+- **Settled depth** (``settle``): each view's depth after hearing its neighbours, and a confidence of
+  2 where another view measured the same surface, 1 where only this view is sure, else 0.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from .join import EDGE, Look, edges, lift
+
+METRIC_FOCAL = 300.0  # the DA3 metric model's depth is for this focal length (its README): metres = out * f / 300
+NEIGHBOURS = 6  # other views each view's depth is checked against
+CONF_QUANTILE = 0.15  # share of each view's least sure pixels left out
+
+
+def metres(metric: Look, pictures: np.ndarray, scene: dict, count: int) -> tuple[float, dict[int, np.ndarray], float]:
+    """The factor from the model's unit to metres, which pixels are sky on the frames looked at, and
+    the share of the picture that is sky (0 to 1). ``metric(pictures)`` answers a picture with
+    ``depth`` (and a ``sky`` mask where it has one): of ``count`` keyframes spread through the capture,
+    each gives the median over its pixels of the log of metres over the model's depth (a pixel counts
+    near and far alike, sky left out), and the answer is the middle frame's, so that one odd frame
+    cannot move it. The share of sky is the middle frame's too, of each frame's mean of its mask (a
+    frame without a mask has none): it says whether the capture was made out of doors."""
+    n = len(pictures)
+    pick = np.unique(np.linspace(0, n - 1, min(count, n)).round().astype(int))
+    ratios, sky, shares = [], {}, []
+    for k in pick:
+        out = metric(pictures[k : k + 1])
+        K = scene["K"][k]
+        m = out["depth"][0] * (K[0, 0] + K[1, 1]) / 2 / METRIC_FOCAL
+        d, c = scene["depth"][k], scene["conf"][k]
+        ok = (c >= np.median(c)) & (d > 1e-3) & (m > 1e-2)
+        if "sky" in out:
+            sky[int(k)] = out["sky"][0] > 0.3
+            ok &= ~sky[int(k)]
+        shares.append(float(sky[int(k)].mean()) if "sky" in out else 0.0)
+        ratios.append(float(np.median(np.log(m[ok] / d[ok]))))
+    return float(np.exp(np.median(ratios))), sky, float(np.median(shares))
+
+
+def up_axis(c2w: np.ndarray) -> np.ndarray:
+    """Up, in the model's frame. A camera held level has its x axis horizontal, so up is the
+    direction all the x axes are square to; where they leave a choice (a straight walk), the one
+    nearest the cameras' own average up."""
+    x, y = c2w[:, :3, 0], c2w[:, :3, 1]
+    A = x.T @ x / len(x)
+    guess = -y.mean(0)
+    u = np.linalg.solve(A + 1e-3 * np.trace(A) * np.eye(3), guess)
+    return u / np.linalg.norm(u)
+
+
+def surface_up(scene: dict, up: np.ndarray, cone: float = 0.5, rounds: int = 6) -> np.ndarray:
+    """Up from what the scene shows: floors, tables and ground face up, so of all the surface
+    directions within a wide cone (radians) of the cameras' up, the one most of them share, the cone
+    narrowing each round. Kept as it was when too little of the picture is level ground."""
+    normals = []
+    for i in range(len(scene["c2w"])):
+        d, c = scene["depth"][i], scene["conf"][i]
+        p = lift(d, scene["K"][i], scene["c2w"][i])[::4, ::4]
+        n = np.cross(p[1:, :-1] - p[:-1, :-1], p[:-1, 1:] - p[:-1, :-1])
+        ok = (c[::4, ::4][:-1, :-1] > np.median(c)) & (edges(d)[::4, ::4][:-1, :-1] < 0.02)  # sure and flat
+        n = n[ok]
+        normals.append(n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12))
+    n = np.concatenate(normals)
+    n = n * np.sign(n @ up)[:, None]  # both faces of a level surface count
+    total, u = len(n), up
+    n = n[n @ up > np.cos(cone)]
+    for k in range(rounds):
+        near = n[n @ u > np.cos(cone / (k + 1))]
+        if len(near) < 0.02 * total:
+            return up
+        u = near.mean(0)
+        u /= np.linalg.norm(u)
+    return u
+
+
+def level(scene: dict, up: np.ndarray, scale: float) -> dict:
+    """The scene in metres, y up, the first camera over the origin looking along -z."""
+    y = up
+    fwd = scene["c2w"][0, :3, 2]
+    z = -(fwd - (fwd @ y) * y)
+    z /= np.linalg.norm(z)
+    R = np.stack([np.cross(y, z), y, z])
+    c2w = scene["c2w"].copy()
+    t = -R @ c2w[0, :3, 3] * scale
+    c2w[:, :3, :3] = R @ c2w[:, :3, :3]
+    c2w[:, :3, 3] = scale * c2w[:, :3, 3] @ R.T + t
+    return {**scene, "c2w": c2w, "depth": scene["depth"] * scale}
+
+
+def neighbours(scene: dict, i: int, use: np.ndarray, near: int) -> list[int]:
+    """The views in ``use`` that stand closest to view i and look roughly the same way."""
+    c, f = scene["c2w"][:, :3, 3], scene["c2w"][:, :3, 2]
+    same_way = f[use] @ f[i] > 0
+    order = np.argsort(np.linalg.norm(c[use] - c[i], axis=1) + np.where(same_way, 0, np.inf))
+    return [int(use[k]) for k in order if use[k] != i and same_way[k]][:near]
+
+
+def sample(image: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """``image`` (h, w) read at pixel coordinates (x, y), each pixel's value at its own integer
+    coordinates: bilinear, and a pixel outside the picture is 0, so a sample within a pixel of the
+    border is pulled toward 0."""
+    h, w = image.shape
+    padded = np.pad(image, 1)
+    x0, y0 = np.floor(x), np.floor(y)
+    fx, fy = x - x0, y - y0
+    # Taps beyond the padding read its zeros: clip (as floats, so far-off points cannot overflow).
+    xa, xb = (np.clip(x0 + k, 0, w + 1).astype(np.intp) for k in (1, 2))
+    ya, yb = (np.clip(y0 + k, 0, h + 1).astype(np.intp) for k in (1, 2))
+    top = padded[ya, xa] * (1 - fx) + padded[ya, xb] * fx
+    bottom = padded[yb, xa] * (1 - fx) + padded[yb, xb] * fx
+    return top * (1 - fy) + bottom * fy
+
+
+def consensus(
+    i: int, scene: dict, others: list[int], smooth: list[np.ndarray]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """View i's depth after hearing the other views: each one that sees the same surface (within
+    that pair's own spread of disagreement) pulls the depth toward what it measured. Also returned:
+    how many views agreed with each pixel, and how many looked straight through it."""
+    d, K, c2w = scene["depth"][i], scene["K"][i], scene["c2w"][i]
+    h, w = d.shape
+    P = lift(d, K, c2w).reshape(-1, 3)
+    back = np.linalg.inv(c2w)
+    den = scene["conf"][i].ravel().astype(np.float64)
+    num = den * d.ravel()
+    hit, ahead = np.zeros(h * w, np.int16), np.zeros(h * w, np.int16)
+    for j in others:
+        Kj, cj = scene["K"][j], scene["c2w"][j]
+        to = np.linalg.inv(cj)
+        cam = P @ to[:3, :3].T + to[:3, 3]
+        z = np.maximum(cam[:, 2], 1e-9)
+        u, v = cam[:, 0] / z * Kj[0, 0] + Kj[0, 2], cam[:, 1] / z * Kj[1, 1] + Kj[1, 2]
+        mx, my = (u - 0.5).reshape(h, w), (v - 0.5).reshape(h, w)  # pixel centres are at integer coordinates
+        ds = sample(scene["depth"][j], mx, my).ravel()
+        ok = sample(smooth[j], mx, my).ravel() > 0.99  # all four taps on smooth, in-picture pixels
+        cs = sample(scene["conf"][j], mx, my).ravel()
+        seen = ok & (cam[:, 2] > 1e-6) & (ds > 0)
+        if seen.sum() < 100:
+            continue
+        rel = (z - ds) / np.maximum(ds, 1e-9)
+        tol = 3 * 1.4826 * np.median(np.abs(rel[seen] - np.median(rel[seen]))) + 1e-3
+        good = seen & (np.abs(rel) <= tol)
+        Q = np.stack([(u - Kj[0, 2]) / Kj[0, 0] * ds, (v - Kj[1, 2]) / Kj[1, 1] * ds, ds], 1) @ cj[:3, :3].T + cj[:3, 3]
+        zi = Q @ back[2, :3] + back[2, 3]  # the depth view j proposes for this pixel of view i
+        num[good] += cs[good] * zi[good]
+        den[good] += cs[good]
+        hit += good
+        ahead += seen & (rel < -tol)
+    return (num / den).reshape(h, w).astype(np.float32), hit.reshape(h, w), ahead.reshape(h, w)
+
+
+def settle(scene: dict, sky: dict[int, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """Each view's depth after hearing its neighbours (``consensus``), and how far each pixel can be
+    trusted: 2 where another view confirmed it, 1 where only this view is sure of it, else 0 (an
+    unsure pixel, a silhouette, one other views look through, and sky)."""
+    n = len(scene["c2w"])
+    use = np.arange(n)
+    smooth = [edges(d) < EDGE for d in scene["depth"]]
+    depth, trust = np.zeros_like(scene["depth"]), np.zeros(scene["depth"].shape, np.uint8)
+    for i in range(n):
+        d, hit, ahead = consensus(i, scene, neighbours(scene, i, use, NEIGHBOURS), smooth)
+        sure = (scene["conf"][i] > np.quantile(scene["conf"][i], CONF_QUANTILE)) & smooth[i] & (ahead <= hit)
+        if i in sky:
+            sure &= ~sky[i]
+        depth[i] = d
+        trust[i] = np.where(sure & (hit >= 1), 2, np.where(sure, 1, 0))
+    return depth, trust

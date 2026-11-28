@@ -169,9 +169,12 @@ export interface MomentCamera {
   points: { t: number; xyz: [number, number, number]; lat?: number; lon?: number; heading_deg?: number }[];
 }
 
-/** A scan's splats (``scene.splat``): the LiDAR preview, then the trained splat when it is done. */
+/** A scan's splats (``scene.splat``): the point preview (the LiDAR's, or a depth model's when
+ *  ``depth_by`` is ``'model'``: a plain video's scan), then the trained splat when it is done. */
 export interface SceneSplat {
   status: 'lidar' | 'training' | 'trained' | 'failed';
+  /** Absent for a LiDAR scan; ``'model'`` when the depth is a model's estimate, not a measurement. */
+  depth_by?: 'model';
   lidar: string;
   trained?: string;
   cameras: string;
@@ -182,15 +185,68 @@ export interface SceneSplat {
   error?: string;
 }
 
-/** A scan's surfaces as a mesh (scene.json ``mesh``): the LiDAR's depth fused at ARKit's poses. */
+/** The video frames a mesh is coloured from (``mesh.frames``): ``index`` is ``mesh/frames/index.json``,
+ *  which lists each picture with its camera, and the pictures sit beside it. */
+export interface SceneMeshFrames {
+  index: string;
+  count: number;
+  /** The pictures' width and height in pixels. */
+  size: [number, number];
+  bytes: number;
+}
+
+/** The level ground plane a depth model's mesh was given where its frames saw ground that the fusion could not
+ *  confirm (``mesh.ground``): a prior, not a measurement. */
+export interface SceneMeshGround {
+  /** The plane's height in the scene's metres, y up. */
+  height: number;
+  /** Square cells in the plane, two triangles each. */
+  cells: number;
+  area_m2: number;
+}
+
+/** A scan's surfaces as a mesh (scene.json ``mesh``): the scan's depth fused at its camera poses
+ *  (the LiDAR's at ARKit's, or a depth model's: ``depth_by``, as for ``SceneSplat``). */
 export interface SceneMesh {
   status: 'made';
+  depth_by?: 'model';
+  /** The ground plane added to the mesh: null when none was (a scanner's mesh never gets one); absent
+   *  from a mesh made before it existed. */
+  ground?: SceneMeshGround | null;
+  /** Present when the mesh can be coloured from the frames that saw each surface. */
+  frames?: SceneMeshFrames;
   file: string;
   triangles: number;
   vertices: number;
   voxel_m: number;
   bounds: { min: [number, number, number]; max: [number, number, number] } | null;
   check: { points: number; median_m: number | null; p90_m: number | null };
+}
+
+/** One picture of a mesh's frames and the camera that took it, in the world's own frame (metres, y up)
+ *  and the convention of ``SplatCameras``: an OpenGL camera, which looks along its -z. */
+export interface MeshFrame {
+  /** The picture, beside the index. */
+  file: string;
+  /** Seconds into the capture. */
+  t: number;
+  position: [number, number, number];
+  forward: [number, number, number];
+  up: [number, number, number];
+  /** Focal lengths and the principal point, as fractions of the picture's width (``fx``, ``cx``)
+   *  and height (``fy``, ``cy``). */
+  fx: number;
+  fy: number;
+  cx: number;
+  cy: number;
+}
+
+/** ``mesh/frames/index.json``, as a moment carries it: the pictures a mesh is coloured from, at most
+ *  120 of the ``count`` written. */
+export interface MeshFramesIndex {
+  /** The pictures' width and height in pixels. */
+  size: [number, number];
+  frames: MeshFrame[];
 }
 
 /** A recording's speech (``speech.json``, services/speech): who spoke, how each turn sounded, sound
@@ -220,6 +276,21 @@ export interface SplatCameras {
   fov_long_deg: number;
   fov_short_deg: number;
 }
+
+/** A job as `GET /jobs/{id}` reports it. A video scan's `message` is the step it is at; when that step has
+ *  a count (`total` over 0) `pct` is how far it is, and otherwise `pct` is not of this step. Its `result` is
+ *  the `day` and `moment` it made. */
+export interface Job {
+  status: 'queued' | 'running' | 'complete' | 'failed';
+  message: string;
+  pct?: number;
+  total?: number;
+  result?: Record<string, unknown>;
+}
+
+/** A scan takes minutes and its messages come seconds apart: once a second keeps what is shown current
+ *  without busy-polling the API. */
+export const JOB_POLL_MS = 1000;
 
 export interface ClientOptions {
   baseUrl?: string;
@@ -359,6 +430,8 @@ export class DaycubeClient {
       scene: (data.scene ?? {}) as Record<string, unknown>,
       camera: (data.camera ?? null) as MomentCamera | null,
       splatCameras: (data.splat_cameras ?? null) as SplatCameras | null,
+      /** Null unless the scene's mesh lists frames and their index is written. */
+      meshFrames: (data.mesh_frames ?? null) as MeshFramesIndex | null,
       speech: (data.speech ?? null) as MomentSpeech | null,
     };
   }
@@ -396,6 +469,24 @@ export class DaycubeClient {
     return this.request(`/ingest/${encodeURIComponent(date)}`, { method: 'POST', body: JSON.stringify({ steps: ['index'] }) }) as Promise<{ job_id: string }>;
   }
   job(id: string) { return this.request(`/jobs/${encodeURIComponent(id)}`); }
+  /** Poll a job to its end: `onUpdate` gets each snapshot, and the last one (complete or failed) is returned. */
+  async followJob(id: string, onUpdate: (job: Job) => void, signal?: AbortSignal): Promise<Job> {
+    for (;;) {
+      const job = await this.request(`/jobs/${encodeURIComponent(id)}`, { signal }) as Job;
+      onUpdate(job);
+      if (job.status === 'complete' || job.status === 'failed') return job;
+      await new Promise((resolve) => setTimeout(resolve, JOB_POLL_MS));
+      if (signal?.aborted) throw new DOMException('The job is no longer followed', 'AbortError');
+    }
+  }
+  /** Scan a video into a world (`POST /videos`): the file is the body, so it streams from disk and is
+   *  never held whole; the day is dated by the file's own `lastModified` when its container has no clock. */
+  dropVideo(file: File, signal?: AbortSignal) {
+    const query = new URLSearchParams({ name: file.name, modified: String(file.lastModified) });
+    return this.request(`/videos?${query}`, {
+      method: 'POST', body: file, headers: { 'Content-Type': file.type || 'application/octet-stream' }, signal,
+    }) as Promise<{ job_id: string }>;
+  }
   renamePlace(place_id: string, name: string) {
     return this.request('/places/rename', { method: 'POST', body: JSON.stringify({ place_id, name }) });
   }

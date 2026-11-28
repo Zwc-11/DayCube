@@ -14,7 +14,9 @@ Each local date touched becomes or updates that vault day. Everything imported c
 own (places ``ph-HHMM``, events ``ph_...``, moments ``mo_voice_...``/``mo_scan_...``) and its source
 on every skeleton point, so importing again replaces exactly what an earlier import wrote, and
 records from anywhere else (computer capture, other imports) are kept. Moments are given the visit
-they overlap most.
+they overlap most. A scan that falls in no visit (a video with no GPS beside it) gets a place of its
+own, ``sc-...``, for its own span: the viewer shows a scan as its place's world. A visit from a
+sensor recording that covers the scan later takes its place.
 
 What the phone does not measure is not invented: positions inside a building are not known (GPS
 indoors wanders tens of metres), so fixes in a house or building visit carry no stage position, and
@@ -42,7 +44,12 @@ from .geo import local
 from .visits import Span, segment
 
 PLACE_PREFIX, EVENT_PREFIX = "ph-", "ph_"
-MOMENT_PREFIXES = ("mo_voice_", "mo_scan_")
+SCAN_PLACE_PREFIX = "sc-"  # a place a scan made for itself (``_own_place``), after its moment's id
+SCAN_MOMENT_PREFIX = "mo_scan_"
+MOMENT_PREFIXES = ("mo_voice_", SCAN_MOMENT_PREFIX)
+# What a sensor visit's confidence is at least (``phone.visits``: no fix, only the span): a scan's
+# own place has a span, and no more than that; what it is (kind, name, position) is a guess.
+OWN_PLACE_CONF = 0.5
 SOURCES = frozenset({sensor_logger.SOURCE})
 KIND_NAMES = {"house": "Home", "venue": "Building", "outdoor": "Outdoors"}
 
@@ -66,6 +73,7 @@ class Moment:
     lon: float | None = None
     source: dict = field(default_factory=dict)
     place: str | None = None  # the visit it overlaps most
+    sky: float | None = None  # share of the picture that is sky, where a depth model measured it (a video scan)
     file: dict = field(default_factory=dict)  # the file it came from: name and size
 
 
@@ -288,7 +296,13 @@ def _scan(files: dict[str, Path], fixes: list, say: Any) -> Moment:
     fit = stray.georeference(scan, fixes) if fixes else None
     if fit:
         say(f"scan placed on the map: {fit['rmse_m']} m from the GPS track, start {fit['offset_s']:+d} s")
-    moment_id = "mo_scan_" + (scan.stamp or scan.t0).strftime("%Y%m%d_%H%M%S")
+    moment_id = SCAN_MOMENT_PREFIX + (scan.stamp or scan.t0).strftime("%Y%m%d_%H%M%S")
+    made = files["odometry"].parent / "capture.json"  # beside the poses of a capture a depth model made (``videoscan``)
+    info = json.loads(made.read_text(encoding="utf-8")) if made.is_file() else {}
+    by_model = info.get("by") == "depth model"  # an estimate is never shown as a measurement
+    depth = (
+        f"estimated by {info.get('model', 'a depth model')}, not yet fused" if by_model else "provided, not yet fused"
+    )
 
     def write(folder: Path) -> dict:
         name = stray.store(scan, folder)
@@ -302,7 +316,7 @@ def _scan(files: dict[str, Path], fixes: list, say: Any) -> Moment:
             "size": [scan.width, scan.height],
             "rotate_deg": stray.upright(scan),  # clockwise to stand upright (the preview and keyframes are)
             "keyframes": frames, "path": "camera.json", "georeferenced": scan.fit, "stamped": scan.stamped,
-            "depth": None if scan.depth is None else "provided, not yet fused",
+            "depth": None if scan.depth is None else depth,
             "capture": kept,
             "reason": None if scan.depth is not None else
             "A 3D scene needs the capture's depth folder (one PNG per frame); only the video and camera path came.",
@@ -310,8 +324,9 @@ def _scan(files: dict[str, Path], fixes: list, say: Any) -> Moment:
 
     lat = float(scan.geo[0, 0]) if scan.geo is not None else None
     lon = float(scan.geo[0, 1]) if scan.geo is not None else None
-    return Moment(moment_id, "video", scan.t0, scan.duration_s, "LiDAR scan", scan.fov_deg, write, lat=lat, lon=lon,
-                  source={"kind": "stray-scanner", "ref": f"stray-scanner:{scan.video.name}"},
+    title = "Video scan" if by_model else "LiDAR scan"
+    return Moment(moment_id, "video", scan.t0, scan.duration_s, title, scan.fov_deg, write, lat=lat, lon=lon,
+                  sky=info.get("sky"), source={"kind": "stray-scanner", "ref": f"stray-scanner:{scan.video.name}"},
                   file={"name": scan.video.name, "bytes": scan.video.stat().st_size})  # fmt: skip
 
 
@@ -341,8 +356,11 @@ def _write_day(vault: Vault, day: str, zone_name: str, spans: list, moments: lis
     if existing is not None and existing["tz"] != zone_name:
         raise ValueError(f"{day} is kept in {existing['tz']}; the phone recorded in {zone_name}")
     replace_sensor = bool(spans)
+    earlier = (existing or {}).get("places", [])
     keep_places = [
-        p for p in (existing or {}).get("places", []) if not (replace_sensor and p["id"].startswith(PLACE_PREFIX))
+        p
+        for p in earlier
+        if not (replace_sensor and p["id"].startswith(PLACE_PREFIX)) and not p["id"].startswith(SCAN_PLACE_PREFIX)
     ]
     keep_transits = [t for t in (existing or {}).get("transits", [])
                      if not (replace_sensor and t["from"].startswith(PLACE_PREFIX))]  # fmt: skip
@@ -366,8 +384,14 @@ def _write_day(vault: Vault, day: str, zone_name: str, spans: list, moments: lis
 
     places, transits, new_events, features = _sensor_records(day, spans, zone)
     all_places = keep_places + places
+    all_places += _kept_own_places(
+        [p for p in earlier if p["id"].startswith(SCAN_PLACE_PREFIX)], all_places, new_moment_ids
+    )
     for moment in moments:
         moment.place = _overlap(moment, all_places)
+        if moment.place is None and moment.id.startswith(SCAN_MOMENT_PREFIX):
+            all_places.append(_own_place(moment, zone))
+            moment.place = all_places[-1]["id"]
     all_places.sort(key=lambda p: p["t0"])
     for index, place in enumerate(all_places):
         place["layer_index"] = index
@@ -474,6 +498,32 @@ def _write_day(vault: Vault, day: str, zone_name: str, spans: list, moments: lis
     say(f"{day}: {result['places']} visits, {len(transits)} trips, {len(new_events)} place events, "
         f"{len(moments)} moments")  # fmt: skip
     return result
+
+
+def _own_place(moment: Moment, zone: ZoneInfo) -> Record:
+    """The place of a scan that falls in no visit: its own span, named as it is, so the day has
+    somewhere to stand in it. A depth model's measure says what kind: no sky anywhere in the
+    picture is a room; some sky, or no measure (a LiDAR scan), is outdoors."""
+    start = moment.t0.timestamp()
+    end = start + max(moment.duration_s, 1.0)  # a visit must end after it starts, in whole seconds
+    return {
+        "id": SCAN_PLACE_PREFIX + moment.id.removeprefix(SCAN_MOMENT_PREFIX),
+        "name": moment.title, "kind": "house" if moment.sky == 0 else "outdoor",
+        "t0": _iso(start, zone), "t1": _iso(end, zone), "lat": moment.lat, "lon": moment.lon,
+        "osm_id": None, "venue": None, "floors_visited": [0], "conf": OWN_PLACE_CONF, "layer_index": 0,
+    }  # fmt: skip
+
+
+def _kept_own_places(own: list[Record], places: list[Record], imported: set[str]) -> list[Record]:
+    """Of the places scans made for themselves in the day, those that stay: not a scan's imported
+    again now (its place is made anew), not one a visit from sensors now covers (the scan takes
+    that visit's place, ``kept_meta``)."""
+    return [
+        p
+        for p in own
+        if SCAN_MOMENT_PREFIX + p["id"].removeprefix(SCAN_PLACE_PREFIX) not in imported
+        and _place_at(_seconds(p["t0"]), _seconds(p["t1"]), places) is None
+    ]
 
 
 def _same_files(day: Path, moments: list[Moment]) -> set[str]:

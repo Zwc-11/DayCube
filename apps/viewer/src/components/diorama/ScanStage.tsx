@@ -1,7 +1,10 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { Footprints, Maximize2 } from 'lucide-react';
-import type { SceneMesh, SceneSplat, SplatCameras } from '@daycube/api-client';
+import type { MeshFramesIndex, SceneMesh, SceneSplat, SplatCameras } from '@daycube/api-client';
 import { backendBridge } from '../../lib/backendBridge';
+import { meshCaption, pointsCaption } from '../../lib/scanWording';
+import type { Stand } from '../../lib/meshStand';
+import { StandButtons } from '../modals/StandButtons';
 import { PLAYBACK_TICK_MS, type PlayClock, type Walk, advancePlayhead, daySchedule } from '../../lib/walkRoute';
 import type { Layer } from '../../types/daycube';
 
@@ -43,7 +46,8 @@ export function advanceOverScan(walks: Walk[], tod: number, seconds: number, spe
   return span && tod < span[0] && next > span[0] ? span[0] : next;
 }
 
-/** The best 3D a scan has: the trained splat, else its mesh, else the LiDAR's points; null with none. */
+/** The best 3D a scan has: the trained splat, else its mesh, else its points (a LiDAR's, or a depth
+ * model's for a plain video's scan); null with none. */
 export function bestScene(
   scene: Record<string, unknown>,
   file: (name: string) => string
@@ -54,8 +58,10 @@ export function bestScene(
     const psnr = splat.training?.psnr_db ? `, ${splat.training.psnr_db.toFixed(1)} dB` : '';
     return { kind: 'splat', url: file(splat.trained), bounds: splat.bounds, label: `trained splat, ${(splat.splats ?? 0).toLocaleString()} splats${psnr}` };
   }
-  if (mesh?.file) return { kind: 'mesh', url: file(mesh.file), bounds: mesh.bounds, label: `mesh, ${mesh.triangles.toLocaleString()} triangles` };
-  if (splat?.lidar) return { kind: 'splat', url: file(splat.lidar), bounds: splat.bounds, label: `LiDAR points, ${splat.points.toLocaleString()}` };
+  if (mesh?.file) {
+    return { kind: 'mesh', url: file(mesh.file), bounds: mesh.bounds, label: meshCaption(mesh) };
+  }
+  if (splat?.lidar) return { kind: 'splat', url: file(splat.lidar), bounds: splat.bounds, label: pointsCaption(splat) };
   return null;
 }
 
@@ -68,6 +74,9 @@ function clock(hours: number): string {
 interface Loaded {
   scene: ScanScene;
   cameras: SplatCameras | null;
+  /** A mesh's frames, when it is to be coloured from the ones that saw each spot, and the folder of their pictures. */
+  frames: MeshFramesIndex | null;
+  pictures: string;
   start: number;
   duration: number;
 }
@@ -93,6 +102,7 @@ interface ScanStageProps {
 export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playing, speed, layers, onNoScene, onOpen, onSpan }) => {
   const [loaded, setLoaded] = useState<Loaded | null | 'loading'>('loading');
   const [following, setFollowing] = useState(true);
+  const [stand, setStand] = useState<Stand>('camera');
   const play = useRef<PlayClock>({ tod, at: performance.now(), playing, speed, walks: [] }).current;
   if (play.tod !== tod) {
     play.tod = tod;
@@ -115,18 +125,20 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
     let live = true;
     setLoaded('loading');
     setFollowing(true);
+    setStand('camera');
     backendBridge.moment(date, momentId).then(
       (m) => {
         if (!live) return;
         const id = m?.meta.id ?? momentId;
-        const scene = m ? bestScene(m.scene, (name) => backendBridge.assetUrl(date, `moments/${id}/${name}`)) : null;
+        const file = (name: string) => backendBridge.assetUrl(date, `moments/${id}/${name}`);
+        const scene = m ? bestScene(m.scene, file) : null;
         if (!m || !scene) {
           setLoaded(null);
           onNoScene(momentId);
           return;
         }
         const start = hoursOf(m.meta.t0);
-        setLoaded({ scene, cameras: m.splatCameras, start, duration: m.meta.duration_s });
+        setLoaded({ scene, cameras: m.splatCameras, frames: m.meshFrames, pictures: file('mesh/frames/'), start, duration: m.meta.duration_s });
         onSpan?.([start, start + m.meta.duration_s / 3600]);
       },
       () => {
@@ -152,26 +164,29 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
   const t = captureSeconds(tod, loaded.start, loaded.duration);
   const end = loaded.start + loaded.duration / 3600;
   const during = tod >= loaded.start && tod <= end;
-  const View = loaded.scene.kind === 'mesh' ? MeshView : SplatView;
+  const view = {
+    url: loaded.scene.url,
+    cameras: loaded.cameras,
+    bounds: loaded.scene.bounds,
+    t,
+    clock: readTime,
+    following,
+    onLookAround: () => setFollowing(false),
+    label: `The scan made here in 3D: ${loaded.scene.label}`,
+  };
   return (
     <div className="scan-stage" data-testid="scan-stage" data-state="ready" data-kind={loaded.scene.kind}>
       <Suspense fallback={<div className="splat__status">Loading the 3D view…</div>}>
-        <View
-          url={loaded.scene.url}
-          cameras={loaded.cameras}
-          bounds={loaded.scene.bounds}
-          t={t}
-          clock={readTime}
-          following={following}
-          onLookAround={() => setFollowing(false)}
-          label={`The scan made here in 3D: ${loaded.scene.label}`}
-        />
+        {loaded.scene.kind === 'mesh' ? <MeshView {...view} frames={loaded.frames} pictures={loaded.pictures} stand={stand} /> : <SplatView {...view} />}
       </Suspense>
       <div className="scan-stage__bar">
         <span className="scan-stage__caption num" data-testid="scan-caption">
           Scan {clock(loaded.start)}–{clock(end)} · {loaded.scene.label}
           {during ? '' : ` · the timeline is at ${clock(tod)}, outside the scan`}
         </span>
+        {loaded.scene.kind === 'mesh' && loaded.cameras && (
+          <StandButtons stand={stand} following={following} onPick={(picked) => { setStand(picked); setFollowing(true); }} />
+        )}
         {!following && loaded.cameras && (
           <button type="button" className="btn btn--secondary btn--sm" onClick={() => setFollowing(true)}>
             <Footprints size={14} aria-hidden /> Follow the walk

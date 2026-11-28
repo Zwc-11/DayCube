@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import suppress
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
@@ -26,6 +27,7 @@ MEDIA_TYPES = {
     ".spz": "application/octet-stream",
     ".splat": "application/octet-stream",
 }
+MESH_FRAMES = 120  # frames of a mesh's index sent with the moment at most (``splat.frames.MOST`` are written)
 SAFE_ID = re.compile(r"[A-Za-z0-9_-]+")
 SAFE_FILE = re.compile(r"[A-Za-z0-9_-]+\.json")
 
@@ -137,6 +139,15 @@ def moment(moment_id: str, vault: TheVault, date: str = Query(...)) -> Record:
     splat = scene.get("splat") if isinstance(scene, dict) else None
     if isinstance(splat, dict) and (path / "splat" / "cameras.json").is_file():
         out["splat_cameras"] = read_json(path / "splat" / "cameras.json")
+    # A mesh coloured from the frames that saw it: where each was taken from, for the viewer to project
+    # them onto the mesh (the pictures beside the index are assets). A file that does not parse leaves
+    # the mesh in its vertex colours rather than failing the moment.
+    mesh = scene.get("mesh") if isinstance(scene, dict) else None
+    index = path / "mesh" / "frames" / "index.json"
+    if isinstance(mesh, dict) and mesh.get("frames") and index.is_file():
+        with suppress(ValueError, KeyError, TypeError):
+            frames = read_json(index)
+            out["mesh_frames"] = {"size": frames["size"], "frames": frames["frames"][:MESH_FRAMES]}
     # A recording's speech (services/speech): per turn its emotion and fillers, sound events,
     # and whose voice each speaker is.
     if (path / "speech.json").is_file():

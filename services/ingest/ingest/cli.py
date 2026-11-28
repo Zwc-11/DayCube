@@ -186,6 +186,12 @@ def mesh(args: argparse.Namespace, vault: Vault, settings: Settings) -> Any:
     return {m: mesh_moment(vault, args.date, m, capture=args.capture, say=say) for m in scan_moments(args, vault)}
 
 
+def scan_video(args: argparse.Namespace, vault: Vault, settings: Settings) -> Any:
+    from .videoscan.run import scan_video as run
+
+    return {str(v): run(vault, v, frames=args.frames, model=args.model, train=args.train, say=say) for v in args.videos}
+
+
 def jobs(args: argparse.Namespace, vault: Vault, settings: Settings) -> Any:
     from .jobs.stages import discover
     from .jobs.store import Jobs
@@ -301,6 +307,26 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument("--date", required=True)
     command.add_argument("--moment", help=scan_help["--moment"])
     command.add_argument("--capture", type=Path, help=scan_help["--capture"])
+
+    from .videoscan.run import MODEL  # the default is the command's own: 30 ms (``store`` has loaded numpy already)
+
+    command = add(
+        "scan-video",
+        scan_video,
+        "A plain video as a scan: camera poses and depth from Depth Anything 3, then the same 3D as a LiDAR scan",
+    )
+    command.add_argument("videos", nargs="+", type=Path, help="Videos in which the camera moves (a walk, a pan)")
+    command.add_argument("--frames", type=int, default=120, help="At most this many keyframes (default 120)")
+    command.add_argument(
+        "--model",
+        default=MODEL,
+        help="The Depth Anything 3 model for poses and depth (default %(default)s: the largest any-view one that its "
+        "Hugging Face card and the Depth-Anything-3 README both call Apache-2.0). depth-anything/DA3-LARGE-1.1 is "
+        "more accurate, but its card says Apache-2.0 and the README says CC BY-NC 4.0: read its licence before use",
+    )
+    command.add_argument(
+        "--train", action="store_true", help="Also train a splat on the GPU (default: the point preview and mesh)"
+    )
 
     command = add("jobs", jobs, "The vault's processing jobs (vault/jobs.sqlite): status, retry, run")
     command.add_argument("action", nargs="?", choices=["status", "retry", "run"], default="status")

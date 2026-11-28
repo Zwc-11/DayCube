@@ -1,7 +1,8 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { DayCalendar } from './components/home/DayCalendar';
 import { BrandMark } from './components/shell/TopBar';
-import { type DaySummary, type LoadedDay, cachedDay, isIsoDate, listDays, loadDay } from './lib/days';
+import { type ScannedVideo, VideoDrop } from './components/shell/VideoDrop';
+import { type DaySummary, type LoadedDay, cachedDay, isIsoDate, listDays, loadDay, refreshDay } from './lib/days';
 import type { Relived } from './components/recall/RecallPage';
 
 // The graph of notes is the home page; three.js and a day's scene load when a day opens in 3D.
@@ -25,7 +26,7 @@ type Route =
   | { page: 'seen'; date: string; at?: string }
   | { page: 'recall' }
   | { page: 'items'; set: string | null }
-  | { page: 'day'; date: string; at?: string };
+  | { page: 'day'; date: string; at?: string; moment?: string };
 
 const Loading: React.FC = () => (
   <div className="loading" role="status" aria-label="Loading">
@@ -36,7 +37,8 @@ const Loading: React.FC = () => (
 /** `/` is the graph of notes, `?note=<path>` with that note open, `?date=YYYY-MM-DD&view=notes`
  *  with that day's note open; `?date=YYYY-MM-DD` is the day in 3D, `?view=days` the calendar,
  *  `?view=recall` the day's questions, `?view=items` the things found in a recording. `&at=HH:MM`
- *  opens a day in 3D, or its What I saw page, at that time.
+ *  opens a day in 3D, or its What I saw page, at that time; `&moment=<id>` opens the place of that
+ *  moment (a scan's world).
  *  Back and forward work. */
 const readRoute = (): Route => {
   const q = new URLSearchParams(window.location.search);
@@ -64,7 +66,10 @@ const readRoute = (): Route => {
     const set = q.get('items');
     return { page: 'items', set: isIsoDate(date) && set && /^it_[0-9a-f]{12}$/.test(set) ? `${date}/${set}` : null };
   }
-  if (isIsoDate(date) && view !== 'notes') return { page: 'day', date, at };
+  const moment = q.get('moment');
+  if (isIsoDate(date) && view !== 'notes') {
+    return { page: 'day', date, at, moment: moment && /^mo_[A-Za-z0-9_.-]+$/.test(moment) ? moment : undefined };
+  }
   return { page: 'graph', note: note && /\.md$/i.test(note) ? note : null, date: isIsoDate(date) ? date : null };
 };
 
@@ -84,7 +89,7 @@ const urlOf = (route: Route): string => {
     const [date, set] = route.set.split('/');
     return `?view=items&date=${date}&items=${set}`;
   }
-  if (route.page === 'day') return `?date=${route.date}${route.at ? `&at=${route.at}` : ''}`;
+  if (route.page === 'day') return `?date=${route.date}${route.at ? `&at=${route.at}` : ''}${route.moment ? `&moment=${route.moment}` : ''}`;
   if (route.note) return `?note=${encodeURIComponent(route.note)}`;
   if (route.date) return `?date=${route.date}&view=notes`;
   return window.location.pathname;
@@ -165,6 +170,17 @@ export const Root: React.FC = () => {
     [days, go, openFromCalendar]
   );
 
+  /** A video scan finished: its day as the vault has it now (the cached copy lacks the scan), opened
+   *  on the scan's place. */
+  const openScan = useCallback(
+    async ({ day: scanned, moment }: ScannedVideo) => {
+      const [fresh] = await Promise.all([refreshDay(scanned), listDays().then(setDays)]);
+      if (fresh) setDay((shown) => (shown?.date === scanned ? fresh : shown));
+      go({ page: 'day', date: scanned, moment });
+    },
+    [go]
+  );
+
   useEffect(() => {
     if (!date) return setDay(null);
     let live = true;
@@ -179,19 +195,28 @@ export const Root: React.FC = () => {
     };
   }, [date, openDate]);
 
+  // A video can be dropped on any page: the drop is mounted beside whichever one is shown.
+  const shell = (page: React.ReactNode) => (
+    <>
+      {page}
+      <VideoDrop onScanned={openScan} />
+    </>
+  );
   if (route.page === 'days') {
-    return <DayCalendar days={days} today={localToday()} onOpen={openFromCalendar} onHome={() => openDate(null)} onDayPage={openDayPage}
-                        onMemories={() => go({ page: 'memories', memory: null })} onWorlds={() => go({ page: 'world', world: null })} />;
+    return shell(
+      <DayCalendar days={days} today={localToday()} onOpen={openFromCalendar} onHome={() => openDate(null)} onDayPage={openDayPage}
+                   onMemories={() => go({ page: 'memories', memory: null })} onWorlds={() => go({ page: 'world', world: null })} />
+    );
   }
   if (route.page === 'world') {
-    return (
+    return shell(
       <Suspense fallback={<Loading />}>
         <WorldPage open={route.world} onOpen={(world) => go({ page: 'world', world })} onHome={openDayPage} onGraph={() => openDate(null)} />
       </Suspense>
     );
   }
   if (route.page === 'memories') {
-    return (
+    return shell(
       <Suspense fallback={<Loading />}>
         <MemoriesPage open={route.memory} film={Boolean(route.film)} onOpen={(memory, film) => go({ page: 'memories', memory, film })}
                       onHome={openDayPage} onGraph={() => openDate(null)} />
@@ -199,14 +224,14 @@ export const Root: React.FC = () => {
     );
   }
   if (route.page === 'training') {
-    return (
+    return shell(
       <Suspense fallback={<Loading />}>
         <TrainingPage open={route.run} onOpen={(run) => go({ page: 'training', run })} onHome={openDayPage} onGraph={() => openDate(null)} />
       </Suspense>
     );
   }
   if (route.page === 'seen') {
-    return (
+    return shell(
       <Suspense fallback={<Loading />}>
         <SeenPage date={route.date} at={route.at} days={days} onDate={(d) => go({ page: 'seen', date: d })} onHome={openDayPage}
                   onGraph={() => openDate(null)} />
@@ -214,21 +239,21 @@ export const Root: React.FC = () => {
     );
   }
   if (route.page === 'items') {
-    return (
+    return shell(
       <Suspense fallback={<Loading />}>
         <ItemsPage open={route.set} onOpen={(set) => go({ page: 'items', set })} onHome={openDayPage} onGraph={() => openDate(null)} />
       </Suspense>
     );
   }
   if (route.page === 'recall') {
-    return (
+    return shell(
       <Suspense fallback={<Loading />}>
         <RecallPage onRelive={relive} onHome={openDayPage} onGraph={() => openDate(null)} />
       </Suspense>
     );
   }
   if (route.page === 'graph') {
-    return (
+    return shell(
       <Suspense fallback={<Loading />}>
         <KnowledgePage
           note={route.note}
@@ -246,10 +271,10 @@ export const Root: React.FC = () => {
       </Suspense>
     );
   }
-  if (!day || day.date !== route.date) return <Loading />;
-  return (
+  if (!day || day.date !== route.date) return shell(<Loading />);
+  return shell(
     <Suspense fallback={<Loading />}>
-      <App key={`${route.date} ${route.at ?? ''}`} date={route.date} day={day} days={days} at={hourOf(route.at)} onOpenDate={openDate}
+      <App key={`${route.date} ${route.at ?? ''} ${route.moment ?? ''}`} date={route.date} day={day} days={days} at={hourOf(route.at)} moment={route.moment} onOpenDate={openDate}
            onOpenNotes={() => openDate(route.date, 'notes')} onHome={openDayPage} onOpenDays={() => go({ page: 'days' })} />
     </Suspense>
   );

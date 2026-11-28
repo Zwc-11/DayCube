@@ -28,7 +28,8 @@ from ..training import Run
 from ..vault import Vault, read_json
 from . import brush, dataset, export
 
-CAMERA_EVERY = 3  # frames between camera poses kept for the viewer
+CAMERA_EVERY = 3  # frames between camera poses kept for the viewer ...
+CAMERA_DENSE_PER_S = 10  # ... of a capture with at least this many frames a second; a sparser one keeps every frame
 
 
 class Busy(RuntimeError):
@@ -86,22 +87,37 @@ def find_capture(vault: Vault, moment: Path) -> Path | None:
     return None
 
 
+def camera_poses(c2w: np.ndarray) -> dict:
+    """Where cameras were and the way each looked, from their camera-to-world matrices (n, 4, 4;
+    OpenGL, world metres, y up): ``position``, ``forward`` and ``up``, rounded as ``cameras.json``
+    and the mesh's frames (``frames.write``) both write them."""
+    return {
+        "position": [[round(float(v), 3) for v in p] for p in c2w[:, :3, 3]],
+        "forward": [[round(float(v), 4) for v in f] for f in -c2w[:, :3, 2]],  # OpenGL cameras look along -z
+        "up": [[round(float(v), 4) for v in u] for u in c2w[:, :3, 1]],
+    }
+
+
 def cameras(capture: Path, width: int, height: int) -> dict:
-    """The camera's position and the way it looked (world metres, y up), every few frames."""
+    """The camera's position and the way it looked (world metres, y up), every few frames; every
+    frame of a capture with only a few a second (a depth model's keyframes)."""
     odo = dataset.read_odometry(capture, width, height)
-    keep = np.arange(0, len(odo.t), CAMERA_EVERY)
-    forward = -odo.c2w[keep, :3, 2]  # OpenGL cameras look along -z
-    up = odo.c2w[keep, :3, 1]
+    dense = dataset.frame_rate(odo.t) >= CAMERA_DENSE_PER_S
+    keep = np.arange(0, len(odo.t), CAMERA_EVERY if dense else 1)
     fy = float(np.median(odo.K[:, 1]))
     return {
         "t": [round(float(v), 3) for v in odo.t[keep]],
-        "position": [[round(float(v), 3) for v in p] for p in odo.c2w[keep, :3, 3]],
-        "forward": [[round(float(v), 4) for v in f] for f in forward],
-        "up": [[round(float(v), 4) for v in u] for u in up],
+        **camera_poses(odo.c2w[keep]),
         # The video is landscape; held upright the phone saw the long side vertically.
         "fov_long_deg": round(float(np.degrees(2 * np.arctan(max(width, height) / 2 / fy))), 2),
         "fov_short_deg": round(float(np.degrees(2 * np.arctan(min(width, height) / 2 / fy))), 2),
     }
+
+
+def depth_by(capture: Path) -> dict:
+    """``{"depth_by": "model"}`` for the capture of a depth model (``dataset.read_source``: it has a
+    reach), for the scene entries to say so; nothing for a scanner's, whose depth is measured."""
+    return {"depth_by": "model"} if dataset.read_source(capture).reach_m is not None else {}
 
 
 def _write_scene(vault: Vault, moment: Path, splat: dict, key: str = "splat") -> None:
@@ -111,10 +127,27 @@ def _write_scene(vault: Vault, moment: Path, splat: dict, key: str = "splat") ->
         vault.write_json(moment / "scene.json", scene)
 
 
+def _mesh_frames(capture: Path, video: Path, mesh_dir: Path, say: Callable[[str], None]) -> dict:
+    """``{"frames": ...}`` for a mesh entry: the pictures that saw the mesh and where each was taken
+    from, written beside it by ``frames.write``, with the index's path from the moment. Empty when
+    they cannot be written: the mesh is already made, and nothing about them may lose it."""
+    from . import frames
+
+    folder = mesh_dir / "frames"
+    try:
+        written = frames.write(capture, video, folder, say=say)
+    except Exception as error:
+        shutil.rmtree(folder, ignore_errors=True)  # no pictures that the entry does not list
+        say(f"No frames written for the mesh ({error}); the mesh is kept")
+        return {}
+    return {"frames": written | {"index": f"{mesh_dir.name}/{written['index']}"}}
+
+
 def mesh_moment(vault: Vault, date: str, moment_id: str, *, capture: Path | None = None,
                 say: Callable[[str], None] = print) -> dict:  # fmt: skip
-    """The scan's surfaces as ``moments/<id>/mesh/scene.glb`` (``ingest.splat.mesh``), and its
-    ``scene.json`` ``mesh`` entry."""
+    """The scan's surfaces as ``moments/<id>/mesh/scene.glb`` (``ingest.splat.mesh``) and the frames
+    that saw them in ``mesh/frames/`` (``_mesh_frames``), and its ``scene.json`` ``mesh`` entry. The entry's
+    ``ground`` says what level ground plane a depth model's mesh was given (``mesh.build``), None for none."""
     from . import mesh
 
     moment = vault.day_path(date) / "moments" / moment_id
@@ -128,10 +161,30 @@ def mesh_moment(vault: Vault, date: str, moment_id: str, *, capture: Path | None
         raise SplatError(f"{moment_id}: the capture's depth folder is not in the vault; give it with --capture")
     video = moment / scene["video"] if (moment / str(scene.get("video"))).is_file() else capture / "rgb.mp4"
     with exclusive(vault.root / "derived" / "mesh" / date / moment_id):
-        made = mesh.build(capture, moment / "mesh" / "scene.glb", video=video, say=say)
-    entry = {"status": "made", "file": "mesh/scene.glb"} | {
-        k: made[k] for k in ("triangles", "vertices", "fused_frames", "voxel_m", "bounds", "check", "seconds", "bytes")
-    }
+        try:
+            made = mesh.build(capture, moment / "mesh" / "scene.glb", video=video, say=say)
+        except ValueError as error:  # a capture whose depth the reader refuses: trying again cannot fix it
+            raise SplatError(str(error)) from error
+        saw = _mesh_frames(capture, video, moment / "mesh", say)
+    entry = (
+        {"status": "made", "file": "mesh/scene.glb"}
+        | {
+            k: made[k]
+            for k in (
+                "triangles",
+                "vertices",
+                "fused_frames",
+                "voxel_m",
+                "bounds",
+                "check",
+                "ground",
+                "seconds",
+                "bytes",
+            )
+        }
+        | depth_by(capture)
+        | saw
+    )
     _write_scene(vault, moment, entry, "mesh")
     return entry
 
@@ -169,11 +222,15 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
         shutil.rmtree(train_dir)
     train_dir.mkdir(parents=True)
     started = time.monotonic()
-    report = dataset.build(capture, train_dir, target=frames, video=video, say=say)
+    try:
+        report = dataset.build(capture, train_dir, target=frames, video=video, say=say)
+    except ValueError as error:  # a capture whose depth the reader refuses: trying again cannot fix it
+        raise SplatError(str(error)) from error
     (work / "dataset.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
     if not report["check"].get("ok"):
         raise SplatError(f"The scan's poses disagree with its depth ({report['check']}); not training")
-    say(f"Poses agree with the LiDAR: depth off by {report['check']['depth_error'] * 100:.1f}% "
+    by = depth_by(capture)  # a depth model's capture says so, in its lines as in its scene entry
+    say(f"Poses agree with the {'depth' if by else 'LiDAR'}: depth off by {report['check']['depth_error'] * 100:.1f}% "
         f"(at a wrong pose: {report['check']['wrong_pose_error'] * 100:.1f}%)")  # fmt: skip
     out = moment / "splat"
     out.mkdir(exist_ok=True)
@@ -192,12 +249,12 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
         "bounds": lidar["bounds"],
         "dataset": {k: report[k] for k in ("frames", "size", "path_m", "extent_m", "init", "check")},
         "prepared_s": round(time.monotonic() - started, 1),
-    }
+    } | by
     previous = scene.get("splat") or {}
     if previous.get("trained") and (moment / previous["trained"]).is_file():
         splat |= {k: previous[k] for k in ("trained", "training", "splats") if k in previous} | {"status": "trained"}
     _write_scene(vault, moment, splat)
-    say(f"LiDAR preview: {lidar['splats']:,} points in {out / 'lidar.splat'}")
+    say(f"{'Point' if by else 'LiDAR'} preview: {lidar['splats']:,} points in {out / 'lidar.splat'}")
     if not train:
         return splat
 

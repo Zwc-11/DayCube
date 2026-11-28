@@ -1,6 +1,6 @@
 import {
   DaycubeClient, ApiError, type Deletion, type Episode, type FeelingModel, type FeelingReport, type ItemSet, type ItemSetListed,
-  type LabelCorrection, type MapsConfig, type RecallOutcome, type RecallStatus, type RecallToday, type Seen,
+  type Job, type LabelCorrection, type MapsConfig, type RecallOutcome, type RecallStatus, type RecallToday, type Seen,
 } from '@daycube/api-client';
 import type {
   AskResult as SchemaAskResult, DataCenter, DayNotes, DayResponse, DayReview, Entity, GazeLearning, KnowledgeGraph, Note,
@@ -557,6 +557,16 @@ export class BackendBridge {
   /** Keep a memory's exported film in the vault, beside the memory (needs the vault token). */
   saveFilm(date: string, id: string, name: 'film-portrait.mp4' | 'film-landscape.mp4', film: Blob): Promise<boolean> {
     return this.write(`/api/memories/${date}/${id}/${name}`, () => this.client.saveFilm(date, id, name, film), `Kept a memory's film of ${date}`);
+  }
+
+  /** Send a video to be scanned into a world (needs the vault token); resolves to the job that does it. */
+  dropVideo(file: File, signal?: AbortSignal): Promise<{ job_id: string }> {
+    return this.client.dropVideo(file, signal);
+  }
+
+  /** Follow a job to its end, `onUpdate` told of each snapshot. */
+  followJob(id: string, onUpdate: (job: Job) => void, signal?: AbortSignal): Promise<Job> {
+    return this.client.followJob(id, onUpdate, signal);
   }
 
   /** The map settings (the Google tiles key); null without the vault token or the API. */

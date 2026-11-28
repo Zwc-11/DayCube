@@ -11,10 +11,10 @@ sideways frames; poses and intrinsics are in that same sensor frame, so nothing 
 
 **Frames.** The video is decoded once at 480 px to score sharpness (variance of the Laplacian:
 walking blurs frames), and the sharpest frame of every window of ``len / target`` frames is kept.
-A second pass writes those frames at the training size and, from the same decode, a 256 x 192 copy
-the size of the depth maps, for colouring the points.
+A second pass writes those frames at the training size and, from the same decode, a copy the size of
+the depth maps (256 x 192 from Stray Scanner), for colouring the points.
 
-**Points.** Each kept frame's depth map (256 x 192, millimetres) is back-projected where ARKit's
+**Points.** Each kept frame's depth map (millimetres) is back-projected where ARKit's
 confidence is medium or high and the depth is in the LiDAR's reliable range (5.5 m), moved into the world by
 the frame's pose, coloured from the frame, and merged on a voxel grid (the grid coarsens until at
 most ``max_points`` remain). Beyond that range ARKit's depth is its estimate rather than a LiDAR
@@ -27,6 +27,12 @@ train.
 pose and intrinsics; their colours must match the frame's far better than at a pose turned by
 5 degrees (``check``), or the conventions are wrong and training would waste the GPU.
 
+**Other sources.** A capture made from a plain video by a depth model has the same layout and a
+``capture.json`` beside ``odometry.csv`` (``read_source``). Its video can be any aspect and hold
+keyframes only; its depth maps, of any size but the video's aspect, are trusted to ``reach_m``
+(no far tier), its first poses are as good as any (no settling period) and its pose check tolerates
+more depth error between frames.
+
 ffmpeg does all the decoding (video, 16-bit depth PNGs, confidence), so nothing beyond numpy is
 needed.
 """
@@ -35,6 +41,7 @@ from __future__ import annotations
 
 import csv
 import json
+import struct
 import subprocess
 import tempfile
 import threading
@@ -46,7 +53,13 @@ import numpy as np
 
 from ..moments.media import executable
 
-DEPTH_W, DEPTH_H = 256, 192
+DEPTH_W, DEPTH_H = 256, 192  # Stray Scanner's depth maps; any other capture's are read from its PNGs
+ASPECT_TOL = 0.02  # how far (relative) a capture's depth maps' aspect may differ from its video's
+SETTLE_S = 0.5  # seconds from the start of a Stray Scanner capture before ARKit's tracking has settled
+LIDAR_DEPTH_BOUND = 0.03  # relative depth error the pose check tolerates of a LiDAR: 0.9% on 2026-10-24
+# A depth model's own depth is good to a few percent of the distance (0.3% indoors and 2.9% outdoors on the
+# check itself), while a wrong pose or convention gave 49% and 60%.
+MODEL_DEPTH_BOUND = 0.10
 SELECT_CHARS = 8000  # the longest frame selection handed to the decoder (a Windows command line holds 32,767)
 SCORE_W = 480
 
@@ -57,6 +70,62 @@ class Odometry:
     t: np.ndarray  # (n,) seconds from the first frame
     c2w: np.ndarray  # (n, 4, 4) camera to world, OpenGL convention (converted from Stray's OpenCV), metres
     K: np.ndarray  # (n, 4) fx, fy, cx, cy at the video's resolution
+
+
+@dataclass(frozen=True)
+class Source:
+    """What a capture's depth and poses can be trusted for."""
+
+    settle_s: float  # seconds from the start left out: ARKit's poses before its tracking settles
+    reach_m: float | None  # how far its depth is reliable; None: the LiDAR's own range
+    depth_bound: float  # the depth error ``check`` tolerates between frames
+
+
+def read_source(capture: Path) -> Source:
+    """The limits of a capture's depth. ``capture.json`` beside ``odometry.csv`` saying
+    ``"by": "depth model"`` gives its ``reach_m`` (the 98th percentile of the depths it trusts) and
+    no settling period; a capture without one is a Stray Scanner's, with ARKit's."""
+    path = capture / "capture.json"
+    info = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    if info.get("by") != "depth model":
+        return Source(SETTLE_S, None, LIDAR_DEPTH_BOUND)
+    reach = info.get("reach_m")
+    if not isinstance(reach, int | float) or reach <= 0:
+        raise ValueError(f"{path}: a depth model's capture needs a positive reach_m, got {reach!r}")
+    return Source(0.0, float(reach), MODEL_DEPTH_BOUND)
+
+
+def frame_rate(t: np.ndarray) -> float:
+    """Frames a second of a capture whose frames are at ``t`` seconds: the median spacing, since a
+    keyframe capture's vary. 0 for a single frame."""
+    return 1.0 / float(np.median(np.diff(t))) if len(t) > 1 else 0.0
+
+
+def png_size(path: Path) -> tuple[int, int]:
+    """(width, height) from a PNG's header: its 8-byte signature, then the IHDR chunk's 4-byte
+    length, its name and the two big-endian integers."""
+    with path.open("rb") as stream:
+        head = stream.read(24)
+    if head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        raise ValueError(f"{path.name} is not a PNG")
+    width, height = struct.unpack(">II", head[16:24])
+    return width, height
+
+
+def depth_size(depth_of: dict[int, Path], width: int, height: int) -> tuple[int, int]:
+    """(width, height) of a capture's depth maps, from its first PNG's header (Stray Scanner's when
+    it has none). Poses and intrinsics are scaled by one factor, the maps' width over the video's
+    (``width`` x ``height``), so a capture whose maps' aspect is not the video's is refused."""
+    if not depth_of:
+        return DEPTH_W, DEPTH_H
+    first = depth_of[min(depth_of)]
+    w, h = png_size(first)
+    if abs((w / h) / (width / height) - 1) > ASPECT_TOL:
+        raise ValueError(
+            f"{first.parent.parent}: its depth maps are {w}x{h} (aspect {w / h:.3f}) but its video is "
+            f"{width}x{height} ({width / height:.3f}); they must agree to within {ASPECT_TOL:.0%}"
+        )
+    return w, h
 
 
 def rotation(q: np.ndarray) -> np.ndarray:
@@ -98,6 +167,12 @@ def read_odometry(capture: Path, width: int, height: int) -> Odometry:
     if abs(sx - 1) > 0.05 or abs(sy - 1) > 0.05:
         K = K * [sx, sy, sx, sy]
     return Odometry(frame, data[:, 0] - data[0, 0], c2w, K)
+
+
+def usable_frames(odo: Odometry, n: int, source: Source) -> np.ndarray:
+    """Which of the first ``n`` frames can be used: those with a pose, from the end of the
+    capture's settling period (``Source.settle_s``)."""
+    return np.isfinite(odo.c2w[:n, 0, 0]) & (odo.t[:n] >= source.settle_s)
 
 
 def _video_size(video: Path) -> tuple[int, int, int]:
@@ -142,9 +217,15 @@ def choose(scores: np.ndarray, target: int, usable: np.ndarray) -> np.ndarray:
     return np.array(picked, dtype=int)
 
 
-def extract(video: Path, picks: np.ndarray, images: Path, size: tuple[int, int]) -> np.ndarray:
+def extract(
+    video: Path,
+    picks: np.ndarray,
+    images: Path,
+    size: tuple[int, int],
+    small_size: tuple[int, int] = (DEPTH_W, DEPTH_H),
+) -> np.ndarray:
     """Write the picked frames as JPEGs at ``size`` (``images/00000.jpg``...) and return them at
-    the depth maps' size, RGB, for colouring the points.
+    ``small_size``, the depth maps' size, RGB, for colouring the points.
 
     One ffmpeg decodes every frame in order (the same frames, counted the same way, as
     ``sharpness``) and the picked ones are passed to a second that writes them. No frame list is
@@ -164,7 +245,7 @@ def extract(video: Path, picks: np.ndarray, images: Path, size: tuple[int, int])
     encode = subprocess.Popen(
         [executable("ffmpeg"), "-nostdin", "-v", "error", "-y",
          "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", "1", "-i", "pipe:0",
-         "-filter_complex", f"[0:v]split=2[big][b];[b]scale={DEPTH_W}:{DEPTH_H}:flags=area,format=rgb24[small]",
+         "-filter_complex", f"[0:v]split=2[big][b];[b]scale={small_size[0]}:{small_size[1]}:flags=area,format=rgb24[small]",
          "-map", "[big]", "-fps_mode", "passthrough", "-q:v", "2", "-start_number", "0", str(images / "%05d.jpg"),
          "-map", "[small]", "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -189,7 +270,7 @@ def extract(video: Path, picks: np.ndarray, images: Path, size: tuple[int, int])
         reader.join()
     if encode.wait() != 0 or sent != len(wanted):
         raise RuntimeError(f"ffmpeg could not extract frames from {video.name} ({sent} of {len(wanted)} written)")
-    small = np.frombuffer(out[0] if out else b"", np.uint8).reshape(-1, DEPTH_H, DEPTH_W, 3)
+    small = np.frombuffer(out[0] if out else b"", np.uint8).reshape(-1, small_size[1], small_size[0], 3)
     if len(small) != len(picks):
         raise RuntimeError(f"expected {len(picks)} frames from {video.name}, got {len(small)}")
     return small
@@ -234,7 +315,8 @@ def frames_at(
 
 
 def read_maps(paths: list[Path], pix_fmt: str, dtype: str) -> np.ndarray:
-    """PNGs (depth: 16-bit, confidence: 8-bit) decoded by ffmpeg's concat demuxer, in order."""
+    """PNGs (depth: 16-bit, confidence: 8-bit) decoded by ffmpeg's concat demuxer, in order, at the
+    size of the first one: a capture's maps are all the one size (``depth_size``)."""
     with tempfile.TemporaryDirectory() as tmp:
         listing = Path(tmp) / "list.txt"
         listing.write_text("".join(f"file '{p.resolve().as_posix()}'\n" for p in paths), encoding="utf-8")
@@ -243,7 +325,8 @@ def read_maps(paths: list[Path], pix_fmt: str, dtype: str) -> np.ndarray:
              "-fps_mode", "passthrough", "-pix_fmt", pix_fmt, "-f", "rawvideo", "pipe:1"],
             check=True, capture_output=True, timeout=1800,
         ).stdout  # fmt: skip
-    maps = np.frombuffer(raw, dtype).reshape(-1, DEPTH_H, DEPTH_W)
+    width, height = png_size(paths[0])
+    maps = np.frombuffer(raw, dtype).reshape(-1, height, width)
     if len(maps) != len(paths):
         raise RuntimeError(f"expected {len(paths)} maps, decoded {len(maps)}")
     return maps
@@ -296,9 +379,11 @@ def write_ply(path: Path, xyz: np.ndarray, rgb: np.ndarray) -> None:
         stream.write(record.tobytes())
 
 
-def project(points: np.ndarray, K: np.ndarray, c2w: np.ndarray, s: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def project(
+    points: np.ndarray, K: np.ndarray, c2w: np.ndarray, s: float, shape: tuple[int, int]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Pixel coordinates at the depth maps' size of world points seen by a camera, and whether
-    each is in front of it and inside the frame."""
+    each is in front of it and inside the frame. ``shape``: the maps' rows and columns."""
     fx, fy, cx, cy = K
     w2c = np.linalg.inv(c2w)
     cam = points @ w2c[:3, :3].T + w2c[:3, 3]
@@ -306,7 +391,7 @@ def project(points: np.ndarray, K: np.ndarray, c2w: np.ndarray, s: float) -> tup
     zs = np.where(z > 1e-3, z, 1.0)
     u = ((cam[:, 0] / zs) * fx + cx + 0.5) * s - 0.5
     v = ((-cam[:, 1] / zs) * fy + cy + 0.5) * s - 0.5
-    inside = (z > 0.05) & (u >= 0) & (u <= DEPTH_W - 1) & (v >= 0) & (v <= DEPTH_H - 1)
+    inside = (z > 0.05) & (u >= 0) & (u <= shape[1] - 1) & (v >= 0) & (v <= shape[0] - 1)
     return u, v, inside
 
 
@@ -340,7 +425,7 @@ def sky_shell(
     best = np.full(len(points), -np.inf)
     colours = np.zeros((len(points), 3), np.uint8)
     for k in range(len(c2w)):
-        u, v, inside = project(points, K[k], c2w[k], s)
+        u, v, inside = project(points, K[k], c2w[k], s, images.shape[1:3])
         if not inside.any():
             continue
         ahead = -c2w[k][:3, 2]
@@ -360,7 +445,7 @@ def depth_error(
 ) -> float | None:
     """Median relative difference between the depth world points should have in a frame and the
     depth its LiDAR measured there (``good``: pixels to trust). None when too few land in it."""
-    u, v, inside = project(points, K, c2w, s)
+    u, v, inside = project(points, K, c2w, s, depth_m.shape)
     w2c = np.linalg.inv(c2w)
     z = -(points[inside] @ w2c[:3, :3].T + w2c[:3, 3])[:, 2]
     ui, vi = np.round(u[inside]).astype(int), np.round(v[inside]).astype(int)
@@ -406,20 +491,21 @@ def colour_error(
     """Mean colour difference of depth pixels of one frame carried into another (both poses as
     given), against that frame's colours there."""
     points = unproject(u, v, z, K_from, c2w_from, s)
-    pu, pv, inside = project(points, K_to, c2w_to, s)
+    pu, pv, inside = project(points, K_to, c2w_to, s, image.shape[:2])
     if inside.sum() < 50:
         return None
     got = image[np.round(pv[inside]).astype(int), np.round(pu[inside]).astype(int)].astype(np.float32)
     return float(np.abs(got - colours[inside].astype(np.float32)).mean())
 
 
-def check(samples: list[dict], s: float) -> dict:
+def check(samples: list[dict], s: float, depth_bound: float) -> dict:
     """Do poses and intrinsics agree with the LiDAR and the video? Depth pixels of one kept frame
     are carried into the next.
 
     - Geometry: the depth they should have there against the depth measured there, at the
       recorded pose and at two wrong ones (a second later; tilted 5 degrees, since a flat floor
-      looks the same a second later). On 2026-10-24: 0.9% against 9.4% a second later.
+      looks the same a second later). On 2026-10-24: 0.9% against 9.4% a second later. The
+      recorded pose's must be under ``depth_bound``, the capture's (``Source.depth_bound``).
     - Colour: the frame's colours there against theirs, with the poses read in this convention
       and in the mirrored one (OpenCV against OpenGL axes). Geometry alone cannot tell those apart
       over flat ground, walking forward and walking backward fit it alike; the picture can. On
@@ -456,7 +542,7 @@ def check(samples: list[dict], s: float) -> dict:
     # tells wrong intrinsics or depth from another frame.
     return {"pairs": len(now), "depth_error": round(error, 4), "wrong_pose_error": round(base, 4),
             "colour_error": round(c, 2), "mirrored_colour_error": round(m, 2),
-            "ok": error < 0.03 and c < 0.85 * m}  # fmt: skip
+            "ok": error < depth_bound and c < 0.85 * m}  # fmt: skip
 
 
 def build(
@@ -479,24 +565,33 @@ def build(
     """Write ``out/transforms.json``, ``out/images/``, ``out/init.ply`` (Brush's starting points) and
     ``out/lidar.ply`` (the LiDAR's returns only) from a capture folder; returns what was made, with
     the pose check. ``video``: the capture's video when it is kept elsewhere (a moment's
-    ``video.mp4``)."""
+    ``video.mp4``). A depth model's capture (``read_source``) is fused to its own ``reach_m`` in
+    place of ``max_depth_m``, with no far points. Raises ValueError for a capture whose depth maps
+    do not have its video's aspect."""
     video = video or capture / "rgb.mp4"
     width, height, count = _video_size(video)
     odo = read_odometry(capture, width, height)
     n = min(count, len(odo.frame))
     depth_of = {int(p.stem): p for p in (capture / "depth").glob("*.png")} if (capture / "depth").is_dir() else {}
+    dw, dh = depth_size(depth_of, width, height)  # before the slow part: a capture it refuses costs nothing
+    source = read_source(capture)
+    near_m = max_depth_m if source.reach_m is None else source.reach_m
+    far_m = far_depth_m if source.reach_m is None else near_m  # a depth model's depth has no tier past its reach
+    # The check needs 5 pairs: a model's keyframes, a second apart, are used in every pair, not every third.
+    pair_every = 3 if source.reach_m is None else 1
+    lidar = "LiDAR " if source.reach_m is None else ""  # what the log calls a scanner's depth
     conf_dir = capture / "confidence"
     say(f"Scoring {n} frames for sharpness")
     scores = sharpness(video, width, height)[:n]
     n = len(scores)  # a video can decode a frame short of its packet count
     # ARKit's first poses come before tracking settles (on 2026-10-24 the first looked 34 degrees
     # down, a second later 8): frames from the first half second are not trained on.
-    usable = np.isfinite(odo.c2w[:n, 0, 0]) & (odo.t[:n] >= 0.5)
+    usable = usable_frames(odo, n, source)
     picks = choose(scores, target, usable)
     scale = min(1.0, long_side / max(width, height))  # never larger than the video
     size = (round(width * scale / 2) * 2, round(height * scale / 2) * 2)
     say(f"Writing {len(picks)} frames at {size[0]}x{size[1]}")
-    small = extract(video, picks, out / "images", size)
+    small = extract(video, picks, out / "images", size, (dw, dh))
 
     frames = []
     for k, i in enumerate(picks):
@@ -518,7 +613,7 @@ def build(
     samples = []
     init = None
     if with_depth:
-        say(f"Fusing LiDAR depth from {len(with_depth)} frames")
+        say(f"Fusing {lidar}depth from {len(with_depth)} frames")
         depth = read_maps([depth_of[int(odo.frame[picks[k]])] for k in with_depth], "gray16le", "<u2")
         conf_paths = [conf_dir / f"{int(odo.frame[picks[k]]):06d}.png" for k in with_depth]
         conf = read_maps(conf_paths, "gray", "u1") if all(p.is_file() for p in conf_paths) else None
@@ -529,26 +624,26 @@ def build(
         for j, k in enumerate(with_depth):
             i = picks[k]
             d = depth[j].astype(np.float32) / 1000.0
-            mask = (d > 0.2) & (d < max_depth_m)
+            mask = (d > 0.2) & (d < near_m)
             if conf is not None:
                 mask &= conf[j] >= min_confidence
-            pts = back_project(d, odo.K[i], odo.c2w[i], mask, DEPTH_W / width)
+            pts = back_project(d, odo.K[i], odo.c2w[i], mask, dw / width)
             v, u = np.nonzero(mask)
             col = small[k][v, u]
             points.append(pts)
             colours.append(col)
             # ARKit marks most of what is past the LiDAR as low confidence: as seeds they only
             # need to be near, so any confidence will do.
-            beyond = (d >= max_depth_m) & (d < far_depth_m) & (rng.random(d.shape) < 0.25)
+            beyond = (d >= near_m) & (d < far_m) & (rng.random(d.shape) < 0.25)
             if beyond.any():
                 fv, fu = np.nonzero(beyond)
-                far.append(back_project(d, odo.K[i], odo.c2w[i], beyond, DEPTH_W / width))
+                far.append(back_project(d, odo.K[i], odo.c2w[i], beyond, dw / width))
                 far_colours.append(small[k][fv, fu])
-            if j + gap < len(with_depth) and len(pts) and j % 3 == 0:
+            if j + gap < len(with_depth) and len(pts) and j % pair_every == 0:
                 nxt = picks[with_depth[j + gap]]
                 pick = np.sort(rng.choice(len(pts), min(3000, len(pts)), replace=False))
                 d_next = depth[j + gap].astype(np.float32) / 1000.0
-                good = (d_next > 0.2) & (d_next < max_depth_m) & (conf[j + gap] >= 2 if conf is not None else True)
+                good = (d_next > 0.2) & (d_next < near_m) & (conf[j + gap] >= 2 if conf is not None else True)
                 samples.append({
                     "points": pts[pick], "u": u[pick], "v": v[pick], "z": d[v[pick], u[pick]], "colours": col[pick],
                     "K_from": odo.K[i], "c2w_from": odo.c2w[i],
@@ -570,7 +665,7 @@ def build(
             init["far_points"] = int(len(fxyz))
             init["far_voxel_m"] = round(far_used, 4)
         if sky_points:
-            sxyz, srgb, radius = sky_shell(odo.c2w[picks, :3, 3], odo.K[picks], odo.c2w[picks], small, DEPTH_W / width,
+            sxyz, srgb, radius = sky_shell(odo.c2w[picks, :3, 3], odo.K[picks], odo.c2w[picks], small, dw / width,
                                            count=sky_points)  # fmt: skip
             write_ply(out / "sky.ply", sxyz, srgb)
             merged = np.concatenate([merged, sxyz])
@@ -579,7 +674,7 @@ def build(
             init["sky_radius_m"] = round(radius, 1)
         write_ply(out / "init.ply", merged, merged_rgb)
         say(
-            f"Starting cloud: {init['points']:,} LiDAR points from {len(xyz):,} (voxel {used * 100:.1f} cm),"
+            f"Starting cloud: {init['points']:,} {lidar or 'depth '}points from {len(xyz):,} (voxel {used * 100:.1f} cm),"
             f" {init['far_points']:,} beyond its range and {init.get('sky_points', 0):,} on the sky"
             f" {init.get('sky_radius_m', 0):.0f} m out"
         )
@@ -588,7 +683,7 @@ def build(
     if init:
         transforms["ply_file_path"] = "init.ply"
     (out / "transforms.json").write_text(json.dumps(transforms, indent=1), encoding="utf-8")
-    verdict = check(samples, DEPTH_W / width) if samples else {"pairs": 0, "ok": None}
+    verdict = check(samples, dw / width, source.depth_bound) if samples else {"pairs": 0, "ok": None}
     span = odo.c2w[picks, :3, 3]
     return {
         "frames": len(picks),

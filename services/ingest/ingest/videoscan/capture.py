@@ -1,0 +1,103 @@
+"""The capture's files, in the layout a LiDAR phone's Stray Scanner app writes (``ingest.splat``,
+docs/splat.md):
+
+- ``rgb.mp4``: the keyframes alone, each shown at its own time, at the source's size, without sound;
+- ``odometry.csv``: per keyframe the time, the camera's position (metres, y up), its orientation as a
+  quaternion (OpenCV camera axes: x right, y down, z forward) and its intrinsics at the video's size;
+- ``camera_matrix.csv``: the median intrinsics;
+- ``depth/NNNNNN.png`` (16-bit, millimetres) and ``confidence/NNNNNN.png`` (0, 1, 2), at the size the
+  model worked at, which has the video's aspect;
+- ``capture.json``: how it was made (``by`` and ``reach_m`` are what ``splat.dataset.read_source``
+  reads; ``sky``, the share of the picture that is sky, is what the importer files the scan by).
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from pathlib import Path
+
+import numpy as np
+
+from ..moments.media import executable
+from .keyframes import Info
+
+LONG_SIDE = 1920  # the keyframe video is no larger than this, on its long side
+
+
+def quaternion(R: np.ndarray) -> np.ndarray:
+    """x, y, z, w of a rotation matrix."""
+    w = np.sqrt(max(0.0, 1 + R[0, 0] + R[1, 1] + R[2, 2])) / 2
+    x = np.sqrt(max(0.0, 1 + R[0, 0] - R[1, 1] - R[2, 2])) / 2
+    y = np.sqrt(max(0.0, 1 - R[0, 0] + R[1, 1] - R[2, 2])) / 2
+    z = np.sqrt(max(0.0, 1 - R[0, 0] - R[1, 1] + R[2, 2])) / 2
+    x, y, z = np.copysign(x, R[2, 1] - R[1, 2]), np.copysign(y, R[0, 2] - R[2, 0]), np.copysign(z, R[1, 0] - R[0, 1])
+    return np.array([x, y, z, w])
+
+
+def intrinsics(K: np.ndarray, video: tuple[int, int], maps: tuple[int, int]) -> tuple[float, float, float, float]:
+    """fx, fy, cx, cy at the video's size (w, h) of a model's intrinsics ``K`` at its maps' size. The
+    model's principal point counts from a pixel's corner, Stray Scanner's from a pixel's centre."""
+    sx, sy = video[0] / maps[0], video[1] / maps[1]
+    return K[0, 0] * sx, K[1, 1] * sy, K[0, 2] * sx - 0.5, K[1, 2] * sy - 0.5
+
+
+def keyframe_video(
+    video: Path, target: Path, fps: float, idx: np.ndarray, info: Info, long_side: int
+) -> tuple[int, int]:
+    """The keyframes alone as a video, each shown at its own time (variable frame rate), at the
+    source's size (capped at ``long_side``), stamped with the source's creation time (the importer
+    files a capture by it). It has no sound: a phone's audio would run on past the last keyframe, and a
+    Stray Scanner capture has none. Returns its width and height."""
+    k = min(1.0, long_side / max(info.w, info.h))
+    w, h = round(info.w * k / 2) * 2, round(info.h * k / 2) * 2
+    select = "+".join(f"eq(n\\,{i})" for i in idx)
+    subprocess.run(
+        [executable("ffmpeg"), "-nostdin", "-v", "error", "-y", "-i", str(video),
+         "-vf", f"fps={fps},select='{select}',scale={w}:{h}", "-fps_mode", "vfr", "-an",
+         "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p", "-metadata", f"creation_time={info.made}", str(target)],
+        check=True,
+    )  # fmt: skip
+    return w, h
+
+
+def write_maps(folder: Path, maps: np.ndarray, pix_fmt: str) -> None:
+    """``maps`` (n, h, w) as ``folder/000000.png``, ``000001.png``...: ffmpeg writes them, as it reads
+    them (``splat.dataset.read_maps``); the core has no image library."""
+    folder.mkdir(parents=True, exist_ok=True)
+    height, width = maps.shape[1:]
+    subprocess.run(
+        [executable("ffmpeg"), "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", pix_fmt, "-s", f"{width}x{height}",
+         "-i", "pipe:0", "-start_number", "0", str(folder / "%06d.png")],
+        input=maps.tobytes(), check=True,
+    )  # fmt: skip
+
+
+def write(out: Path, video: Path, info: Info, fps: float, idx: np.ndarray, scene: dict, depth: np.ndarray,
+          trust: np.ndarray, *, scale: float, sky: float, model: str, metric_model: str,
+          started: float) -> dict:  # fmt: skip
+    """Write the capture of ``video``'s keyframes ``idx`` (scanned at ``fps``) into ``out``. ``scene``
+    holds the cameras (``c2w`` (n, 4, 4), OpenCV axes) and intrinsics ``K`` at the model's size;
+    ``depth`` is in metres and ``trust`` 0, 1 or 2 per pixel (``settle``); ``scale`` is metres per
+    model unit, ``sky`` the share of the picture that is sky (``settle.metres``) and ``started`` when
+    the conversion began (``time.monotonic``). Returns ``capture.json``."""
+    out.mkdir(parents=True, exist_ok=True)
+    w, h = keyframe_video(video, out / "rgb.mp4", fps, idx, info, LONG_SIDE)
+    mh, mw = depth.shape[1:]
+    write_maps(out / "depth", np.clip(np.round(depth * 1000), 0, 65535).astype("<u2"), "gray16le")
+    write_maps(out / "confidence", trust, "gray")
+    rows = ["timestamp, frame, x, y, z, qx, qy, qz, qw, fx, fy, cx, cy"]
+    for k, i in enumerate(idx):
+        c = scene["c2w"][k]
+        vals = (*c[:3, 3], *quaternion(c[:3, :3]), *intrinsics(scene["K"][k], (w, h), (mw, mh)))
+        rows.append(", ".join([f"{i / fps:.6f}", str(k)] + [f"{float(v):.6f}" for v in vals]))
+    (out / "odometry.csv").write_text("\n".join(rows) + "\n")
+    fx, fy, cx, cy = intrinsics(np.median(scene["K"], 0), (w, h), (mw, mh))
+    (out / "camera_matrix.csv").write_text(f"{fx:.4f},0,{cx:.4f}\n0,{fy:.4f},{cy:.4f}\n0,0,1\n")
+    meta = {"by": "depth model", "made_from": video.name, "model": model, "metric_model": metric_model,
+            "keyframes": len(idx), "duration_s": info.duration, "video": [w, h], "depth": [mw, mh],
+            "metres_per_unit": round(scale, 4), "reach_m": round(float(np.quantile(depth[trust > 0], 0.98)), 2),
+            "sky": round(sky, 4), "seconds": round(time.monotonic() - started, 1)}  # fmt: skip
+    (out / "capture.json").write_text(json.dumps(meta, indent=1))
+    return meta

@@ -223,12 +223,16 @@ def poses_python() -> Path | None:
 class Poses:
     """Depth Anything 3, a child process in its own environment (``services/poses``) that stays
     for the length of a video: called with a shot's pictures (N, H, W, 3), it returns what
-    ``poses.py`` answers (``w2c``, ``K``, ``depth``)."""
+    ``poses.py`` answers (``w2c``, ``K``, ``depth``, and ``conf`` and ``sky`` where the model gives
+    them). ``model`` names another Depth Anything 3 model than the Small one."""
+
+    def __init__(self, model: str = POSES) -> None:
+        self.model = model
 
     def __enter__(self) -> Poses:
         self.folder = tempfile.TemporaryDirectory()
         self.child = subprocess.Popen(
-            [str(poses_python()), str(Path(__file__).with_name("poses.py")), self.folder.name], text=True,
+            [str(poses_python()), str(Path(__file__).with_name("poses.py")), self.folder.name, self.model], text=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )  # fmt: skip
         return self

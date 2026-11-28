@@ -1,0 +1,53 @@
+import type { SceneMesh, SceneSplat } from '@daycube/api-client';
+
+/**
+ * What a scan's depth is called. A LiDAR measures it; a plain video's scan (``depth_by: 'model'`` in
+ * its ``splat`` and ``mesh`` entries) has a depth model's estimate, which the viewer never names a
+ * measurement.
+ */
+type Depth = Pick<SceneSplat, 'depth_by'> | null | undefined;
+
+/** The point preview's name: "LiDAR points", or "depth-model points" ("Depth-model points" at the
+ * start of a line, ``first``). */
+export function pointsName(entry: Depth, first = false): string {
+  if (entry?.depth_by !== 'model') return 'LiDAR points';
+  return first ? 'Depth-model points' : 'depth-model points';
+}
+
+/** The scene switch's name for the point preview. */
+export function pointsTab(entry: Depth): string {
+  return entry?.depth_by === 'model' ? 'Points' : 'LiDAR';
+}
+
+/** The day stage's caption of the point preview. */
+export function pointsCaption(splat: Pick<SceneSplat, 'depth_by' | 'points'>): string {
+  return `${pointsName(splat, true)}, ${splat.points.toLocaleString()}`;
+}
+
+/** ", coloured from 87 frames" for a mesh that is coloured from the video's frames; else nothing. */
+function framesPhrase(mesh: Pick<SceneMesh, 'frames'>): string {
+  const n = mesh.frames?.count;
+  return n ? `, coloured from ${n.toLocaleString()} frame${n === 1 ? '' : 's'}` : '';
+}
+
+/** What a scan's 3D side says, in a line. */
+export function meshSummary(mesh: SceneMesh): string {
+  const off = mesh.check?.median_m;
+  const from = mesh.depth_by === 'model' ? 'the depth-model points' : 'the LiDAR';
+  return `${mesh.triangles.toLocaleString()} triangles` + (off != null ? `, ${(off * 100).toFixed(1)} cm from ${from}` : '') + framesPhrase(mesh);
+}
+
+/** The day stage's caption of the mesh. */
+export function meshCaption(mesh: Pick<SceneMesh, 'frames' | 'triangles'>): string {
+  return `mesh, ${mesh.triangles.toLocaleString()} triangles${framesPhrase(mesh)}`;
+}
+
+export function splatSummary(splat: SceneSplat): string {
+  if (splat.status === 'trained' && splat.training) {
+    const psnr = splat.training.psnr_db ? `, ${splat.training.psnr_db.toFixed(1)} dB on frames it never saw` : '';
+    return `${(splat.splats ?? 0).toLocaleString()} splats, trained in ${Math.round(splat.training.minutes)} min${psnr}`;
+  }
+  if (splat.status === 'training') return `${pointsName(splat, true)} now; training the splat on the GPU`;
+  if (splat.status === 'failed') return `${pointsName(splat, true)}; training failed (${(splat.error ?? '').split('\n')[0].slice(0, 80)})`;
+  return `${splat.points.toLocaleString()} ${pointsName(splat)}; not trained yet`;
+}

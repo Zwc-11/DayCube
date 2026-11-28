@@ -2,8 +2,11 @@ import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'rea
 import { Footprints, X } from 'lucide-react';
 import type { MomentSpeech, SceneMesh, SceneSplat } from '@daycube/api-client';
 import { backendBridge } from '../../lib/backendBridge';
+import { meshSummary, pointsTab, splatSummary } from '../../lib/scanWording';
+import type { Stand } from '../../lib/meshStand';
 import { Dialog } from '../ui';
 import { CameraMap } from './CameraMap';
+import { StandButtons } from './StandButtons';
 
 /** A moment recorded on the phone and imported into the vault (a voice memo, a LiDAR scan): its
  * own media, transcript and camera path, not the sample reconstruction. */
@@ -19,22 +22,6 @@ type Loaded = NonNullable<Awaited<ReturnType<typeof backendBridge.moment>>>;
 // three.js's splat renderer loads only when a scan is opened in 3D.
 const SplatView = lazy(() => import('./SplatView'));
 const MeshView = lazy(() => import('./MeshView'));
-
-/** What a scan's 3D side says, in a line. */
-function meshSummary(mesh: SceneMesh): string {
-  const off = mesh.check?.median_m;
-  return `${mesh.triangles.toLocaleString()} triangles` + (off != null ? `, ${(off * 100).toFixed(1)} cm from the LiDAR` : '');
-}
-
-function splatSummary(splat: SceneSplat): string {
-  if (splat.status === 'trained' && splat.training) {
-    const psnr = splat.training.psnr_db ? `, ${splat.training.psnr_db.toFixed(1)} dB on frames it never saw` : '';
-    return `${(splat.splats ?? 0).toLocaleString()} splats, trained in ${Math.round(splat.training.minutes)} min${psnr}`;
-  }
-  if (splat.status === 'training') return `LiDAR points now; training the splat on the GPU`;
-  if (splat.status === 'failed') return `LiDAR points; training failed (${(splat.error ?? '').split('\n')[0].slice(0, 80)})`;
-  return `${splat.points.toLocaleString()} LiDAR points; not trained yet`;
-}
 
 function clockS(s: number): string {
   const m = Math.floor(s / 60);
@@ -185,6 +172,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   const [t, setT] = useState(0);
   const [view, setView] = useState<'video' | '3d' | null>(null); // null: 3D when there is a scene
   const [following, setFollowing] = useState(true);
+  const [stand, setStand] = useState<Stand>('camera');
   const [source, setSource] = useState<'trained' | 'lidar' | 'mesh' | null>(null);
   const mediaRef = useRef<HTMLMediaElement | null>(null);
   const activeRowRef = useRef<HTMLButtonElement>(null);
@@ -265,7 +253,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   };
   const scenes = [
     ...(splat?.trained ? [['trained', 'Splat'] as const] : []),
-    ...(splat ? [['lidar', 'LiDAR'] as const] : []),
+    ...(splat ? [['lidar', pointsTab(splat)] as const] : []),
     ...(mesh ? [['mesh', 'Mesh'] as const] : []),
   ];
 
@@ -309,9 +297,12 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                   url={meshUrl}
                   cameras={moment.splatCameras}
                   bounds={mesh!.bounds}
+                  frames={moment.meshFrames}
+                  pictures={backendBridge.assetUrl(date, `moments/${meta.id}/mesh/frames/`)}
                   t={t}
                   clock={readVideo}
                   following={following}
+                  stand={stand}
                   onLookAround={() => setFollowing(false)}
                   label={`The scan's surfaces: ${meshSummary(mesh!)}`}
                 />
@@ -332,6 +323,9 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                   <button type="button" className="btn btn--secondary btn--sm" onClick={() => setFollowing(true)}>
                     <Footprints size={14} aria-hidden /> Follow the walk
                   </button>
+                )}
+                {meshUrl && moment.splatCameras && (
+                  <StandButtons stand={stand} following={following} onPick={(picked) => { setStand(picked); setFollowing(true); }} />
                 )}
                 {scenes.length > 1 && (
                   <div className="seg seg--sm" role="group" aria-label="Scene">

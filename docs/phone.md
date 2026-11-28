@@ -22,6 +22,7 @@ it in again once fixed). By hand:
 
     .\capture import-phone "C:\path\to\export.zip" "C:\path\to\memo.m4a" "C:\path\to\scan folder"
     uv run daycube import-phone <files...> [--no-transcribe] [--inbox]
+    uv run daycube scan-video <videos...> [--frames N] [--train]     # a plain video as a scan: splat.md
 
 Importing again replaces exactly what an earlier import wrote: places `ph-HHMMSS`, events `ph_...`,
 moments `mo_voice_...` and `mo_scan_...`, skeleton points with source `sensor-logger`. Anything else
@@ -162,7 +163,8 @@ reconstruction.
 **3D.** With the capture's `depth/` folder, `daycube splat` makes a LiDAR preview at once and then
 trains a Gaussian splat on the GPU ([splat.md](splat.md)). The importer keeps the depth, confidence
 and poses in the moment's `capture/` folder for that. Stray Scanner's poses are in the OpenCV camera
-convention (looking along +z); the scan's heading on the map is read that way.
+convention (looking along +z); the scan's heading on the map is read that way. A video with no LiDAR
+becomes a scan the same way, its depth from models (`daycube scan-video`, [splat.md](splat.md#a-plain-video-as-a-scan)).
 
 ## In the viewer
 

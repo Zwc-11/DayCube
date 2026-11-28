@@ -244,6 +244,9 @@ fn open_main(app: &AppHandle, port: u16, token: &str, visible: bool) -> tauri::R
         .min_inner_size(900.0, 600.0)
         .center()
         .visible(visible)
+        // On Windows the webview hands file drops to Tauri, and the page's own `drop` never fires: the
+        // viewer scans a video dropped on its window (docs/splat.md). The config's `dragDropEnabled`.
+        .disable_drag_drop_handler()
         .initialization_script(bootstrap(&origin, token, env!("CARGO_PKG_VERSION")))
         .on_navigation(move |url| {
             if same_origin(url, &nav_origin) || url.as_str() == "about:blank" {

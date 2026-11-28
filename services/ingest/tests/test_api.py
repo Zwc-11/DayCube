@@ -19,6 +19,40 @@ def test_read_contracts_and_moment(client: TestClient) -> None:
     assert len(moment["transcript"]["segments"]) == 3
 
 
+def test_a_moment_carries_the_frames_its_mesh_is_coloured_from(vault: Vault, client: TestClient) -> None:
+    folder = vault.root / DAY / "moments" / "mo_001"
+    scene = read_json(folder / "scene.json")
+    frames = [
+        {"file": f"{k:06d}.jpg", "t": k, "position": [k, 0, 0], "forward": [0, 0, -1], "up": [0, 1, 0],
+         "fx": 1.2, "fy": 0.9, "cx": 0.5, "cy": 0.5}
+        for k in range(130)
+    ]  # fmt: skip
+    (folder / "mesh" / "frames").mkdir(parents=True)
+    index = folder / "mesh" / "frames" / "index.json"
+    index.write_text(json.dumps({"size": [64, 48], "frames": frames}))
+
+    def opened(mesh: dict | None) -> dict:
+        (folder / "scene.json").write_text(json.dumps({**scene, **({"mesh": mesh} if mesh else {})}))
+        response = client.get(f"/moment/mo_001?date={DAY}")
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    made = {"status": "made", "file": "mesh/scene.glb", "triangles": 2, "vertices": 4, "voxel_m": 0.04, "bounds": None}
+    # An index with no mesh, or a mesh that does not say it has frames, is not sent.
+    assert "mesh_frames" not in opened(None) and "mesh_frames" not in opened(made)
+    listed = {"index": "mesh/frames/index.json", "count": 130, "size": [64, 48], "bytes": 1}
+    # As much as the file holds, at most 120 frames.
+    assert opened({**made, "frames": listed})["mesh_frames"] == {"size": [64, 48], "frames": frames[:120]}
+    index.write_text(json.dumps({"size": [64, 48], "frames": frames[:3]}))
+    assert opened({**made, "frames": listed})["mesh_frames"]["frames"] == frames[:3]
+    # A file that does not parse, or is not an index, leaves the moment openable and the mesh as it was.
+    for broken in ("{torn", "[]", '{"size": [1, 1]}'):
+        index.write_text(broken)
+        assert "mesh_frames" not in opened({**made, "frames": listed})
+    index.unlink()
+    assert "mesh_frames" not in opened({**made, "frames": listed})
+
+
 def test_ask_requires_token(client: TestClient, auth: dict[str, str]) -> None:
     body = {"date": DAY, "question": "demo order"}
     assert client.post("/ask", json=body).status_code == 401

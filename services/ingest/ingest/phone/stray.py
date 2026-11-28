@@ -192,13 +192,14 @@ def heading(scan: Scan) -> np.ndarray:
 def upright(scan: Scan) -> int:
     """How far (degrees clockwise: 0, 90, 180 or 270) the frames must turn to stand upright. The
     sensor is landscape; a phone held upright records sideways, with nothing in the file to say
-    so. ARKit's poses do: where the world's up falls in the camera's own axes (x right, y up)."""
+    so. The poses do: where the world's up falls in the camera's own axes (x right, y down, as the
+    poses are written; see ``heading``), which is row 1 of the rotation matrix."""
     x, y, z, w = scan.rotation.T
     up_x = float(np.median(2 * (x * y + w * z)))
     up_y = float(np.median(1 - 2 * (x * x + z * z)))
     if abs(up_x) > abs(up_y):
         return 90 if up_x < 0 else 270  # up to the left of the frame: turn it clockwise
-    return 0 if up_y >= 0 else 180
+    return 0 if up_y < 0 else 180  # y points down: a frame standing upright has up along -y
 
 
 TURN = {0: "", 90: "transpose=1,", 180: "transpose=1,transpose=1,", 270: "transpose=2,"}
@@ -264,9 +265,10 @@ def keep_capture(files: dict[str, Path], target: Path) -> dict | None:
     for key, name in (("odometry", "odometry.csv"), ("camera", "camera_matrix.csv")):
         if files.get(key) is not None:
             shutil.copyfile(files[key], target / name)
-    imu = files["odometry"].parent / "imu.csv"
-    if imu.is_file():
-        shutil.copyfile(imu, target / "imu.csv")
+    for name in ("imu.csv", "capture.json"):  # capture.json: how a depth model made a capture (``videoscan``)
+        extra = files["odometry"].parent / name
+        if extra.is_file():
+            shutil.copyfile(extra, target / name)
     frames = sum(1 for _ in (target / "depth").glob("*.png"))
     return {"folder": target.name, "depth_frames": frames,
             "bytes": sum(p.stat().st_size for p in target.rglob("*") if p.is_file())}  # fmt: skip

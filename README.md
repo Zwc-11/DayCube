@@ -28,7 +28,8 @@ too. `npm run build && npm run media` makes them again.
 
 - **Days in 3D.** Each place you went becomes a scene, and a character walks your route through
   it: up the stairs to the floor the barometer measured, to the desk, out the door. LiDAR scans
-  from the phone become Gaussian splats trained on your GPU ([splat](docs/splat.md)).
+  from the phone become Gaussian splats trained on your GPU, and so can a plain video, with depth
+  models in place of the LiDAR ([splat](docs/splat.md)).
 - **Notes and the day's summary.** What you read line by line, the pages and apps in front, your
   searches, places and conversations become linked Markdown in `vault/notes`, a folder Obsidian
   opens ([notes](docs/notes.md)). At the end of the day a summary with footnoted sources is written
@@ -130,6 +131,7 @@ npm run test:e2e:viewer        # the interface in a real browser, on the sample 
 npm run schemas                # regenerate the contracts after changing a schema
 uv run daycube index --all     # rebuild the search database from the vault's files
 uv run daycube doctor          # check the vault
+uv run daycube scan-video walk.mp4   # a plain video as a scan, with its 3D (needs services/poses: docs/splat.md)
 uv run daycube mcp --print-config   # the lines an MCP client needs to reach your memory
 .\capture doctor               # check capture on this PC
 npm run media                  # remake the README's screenshots and video (after npm run build)
