@@ -8,6 +8,7 @@ model's estimate, not a measurement.
 
 from __future__ import annotations
 
+import os
 import tempfile
 import time
 from collections.abc import Callable
@@ -17,20 +18,14 @@ from pathlib import Path
 import numpy as np
 
 from ..items.models import Poses, poses_python
+from ..items.poses import METRIC_MODEL, VIDEO_MODEL
 from ..phone.importer import import_phone
 from ..splat import mesh
 from ..splat.run import mesh_moment, splat_moment
 from ..vault import Vault
 from . import capture, join, keyframes, settle
 
-# The poses, depth and confidence of each window of keyframes. DayCube's product path takes Apache and MIT
-# licences only, and the authors state DA3-LARGE-1.1's two ways (its Hugging Face card: Apache-2.0; the
-# Depth-Anything-3 README's model table: CC BY-NC 4.0). So the default is the largest any-view model both
-# sources call Apache-2.0. Against motion capture on an 87 s indoor recording (21.5 m path), this one's path
-# is off by 14.2 cm and its depth by 6.4% (a Kinect's); DA3-LARGE-1.1's by 8.3 cm and 5.8%, DA3-SMALL's
-# by 23.0 cm and 12.2%.
-MODEL = "depth-anything/DA3-BASE"
-METRIC_MODEL = "depth-anything/DA3METRIC-LARGE"  # Apache-2.0: depth in metres, for one scale for the whole capture
+MODEL = VIDEO_MODEL  # the models and why these are in ``ingest.items.poses``, the one list of them
 SIDE = 640  # pixels on the long side of the pictures handed to the models
 SCAN_FPS = 10  # at most this many frames a second are scanned for motion
 STEP = 0.12  # motion between keyframes, as a fraction of the picture's diagonal
@@ -40,8 +35,13 @@ METRIC_FRAMES = 8  # keyframes the metric model looks at
 FEWEST = 6  # fewer keyframes are no world: the pose check in ``splat.dataset.build`` needs 5 pairs of neighbours
 
 # The steps a scan goes through, in plain words for whoever follows it (the viewer's chip), as ``step`` is told them.
-READING, MEASURING, SCALING = "Reading the video", "Measuring depth", "Setting the scale"
-FILING, PREVIEW, MESH = "Filing it", "Making the preview", "Building the world"
+READING, STARTING, MEASURING = "Reading the video", "Starting the depth models", "Measuring depth"
+SCALING, FILING, PREVIEW, MESH = "Setting the scale", "Filing it", "Making the preview", "Building the world"
+# What a scan that cannot start says. The desktop app sets ``DAYCUBE_DESKTOP`` for every Python child
+# (``layout.rs::python_env``), and there the environment is the "3D from video" pack: its name is the one
+# on the tools page (``apps/desktop/ui/tools.html``) and the tray's item is ``tray.rs``'s.
+NO_POSES_APP = 'Install the "3D from video" pack first: the tray icon › Doctor and GPU packs…'
+NO_POSES_CHECKOUT = "The pose models' environment is not installed: uv sync --project services/poses"
 Step = Callable[[str, int, int], None]  # ``step(name, done, total)``: ``total`` is 0 for a step with no count
 
 
@@ -56,8 +56,9 @@ def convert(video: Path, out: Path, *, see: join.Look, metric: join.Look, model:
     answers a window of keyframes (n, h, w, 3) with ``w2c`` (n, 3, 4), ``K``, ``depth`` and ``conf``
     in its own frame and unit; ``metric(pictures)``, one keyframe, with ``depth`` in metres (for a
     focal length of 300 px) and ``sky`` where the model has one. ``model`` and ``metric_model`` are
-    their names, kept in ``capture.json``. ``step`` is told which step it is at (``READING``, ``MEASURING``
-    with the windows done and to do, ``SCALING``); ``say`` has the same in lines for a terminal. Raises
+    their names, kept in ``capture.json``. ``step`` is told which step it is at (``READING``, ``STARTING`` while
+    the first window loads the models, ``MEASURING`` with the windows done and to do, ``SCALING``); ``say``
+    has the same in lines for a terminal. Raises
     ValueError, before a model runs, for a video whose camera does not move enough for ``FEWEST`` keyframes."""
     started = time.monotonic()
     step = step or no_step
@@ -73,7 +74,14 @@ def convert(video: Path, out: Path, *, see: join.Look, metric: join.Look, model:
             f"(a walk, a pan) for the video to show the scene from different places"
         )
     pictures = keyframes.grab(video, fps, info, idx, SIDE)
-    scene = join.join(see, pictures, WINDOW, SHARED, say, lambda finished, windows: step(MEASURING, finished, windows))
+
+    def measured(finished: int, windows: int) -> None:
+        if finished:
+            step(MEASURING, finished, windows)
+        else:  # the first window loads the models, and a load is not "0 of N" for however long it takes
+            step(STARTING, 0, 0)
+
+    scene = join.join(see, pictures, WINDOW, SHARED, say, measured)
     step(SCALING, 0, 0)
     scale, sky, sky_share = settle.metres(metric, pictures, scene, METRIC_FRAMES)
     scene = settle.level(scene, settle.surface_up(scene, settle.up_axis(scene["c2w"])), scale)
@@ -114,7 +122,7 @@ def scan_video(vault: Vault, video: Path, *, frames: int = MOST, model: str = MO
     entries of its scene (``mesh`` is None without Open3D). ``step`` is told the step it is at (the step
     names above, and the depth windows done); ``say`` has the lines for a terminal."""
     if poses_python() is None:
-        raise RuntimeError("The pose models' environment is not installed: uv sync --project services/poses")
+        raise RuntimeError(NO_POSES_APP if os.environ.get("DAYCUBE_DESKTOP") == "1" else NO_POSES_CHECKOUT)
     step = step or no_step
     see, metric = Child(model), Child(METRIC_MODEL)
 

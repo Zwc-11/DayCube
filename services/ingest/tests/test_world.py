@@ -47,7 +47,60 @@ def test_a_world_is_saved_whole_and_listed_newest_first(vault: Vault) -> None:
     assert store.load(vault, DATE, "wd_000000000000") is None
     listed = store.list_worlds(vault)
     assert [(w["id"], w["islands"]) for w in listed] == [(second, 2), (first, 1)]
-    assert set(listed[0]) == {"date", "id", "title", "islands", "origin"}
+    assert set(listed[0]) == {"kind", "date", "id", "title", "islands", "origin"} and listed[0]["kind"] == "video"
+
+
+def scan(
+    vault: Vault, date: str, moment: str, scene: dict, *, title: str = "Video scan", t0: str | None = None
+) -> Path:
+    """A scan moment as the importer writes it (``meta.json``, ``scene.json``), with the scene as given."""
+    folder = vault.root / date / "moments" / moment
+    folder.mkdir(parents=True)
+    (folder / "meta.json").write_text(json.dumps({"id": moment, "title": title, "t0": t0}), encoding="utf-8")
+    (folder / "scene.json").write_text(json.dumps({"kind": "camera-path", **scene}), encoding="utf-8")
+    return folder
+
+
+def test_a_scan_with_a_mesh_or_a_splat_file_is_listed_with_its_title_and_one_without_is_not(vault: Vault) -> None:
+    mesh = {"mesh": {"status": "made", "file": "mesh/scene.glb"}}
+    scan(vault, DATE, "mo_scan_meshed", mesh, title="Hall", t0="2026-11-05T10:00:00-05:00")
+    preview = scan(vault, DATE, "mo_scan_preview", {"splat": {"status": "lidar", "lidar": "splat/lidar.splat"}})
+    (preview / "splat").mkdir()
+    (preview / "splat" / "lidar.splat").write_bytes(bytes(32))
+    trained = scan(vault, DATE, "mo_scan_trained", {"splat": {"status": "trained", "lidar": "splat/lidar.splat",
+                                                              "trained": "splat/scene.splat"}})  # fmt: skip
+    (trained / "splat").mkdir()
+    (trained / "splat" / "scene.splat").write_bytes(bytes(32))  # the preview's file is gone: the trained one is there
+    scan(vault, DATE, "mo_scan_gone", {"splat": {"status": "lidar", "lidar": "splat/lidar.splat"}})  # no such file
+    scan(vault, DATE, "mo_scan_bare", {})  # imported, not made into anything yet
+    (scan(vault, DATE, "mo_scan_broken", mesh) / "scene.json").write_text("{not json", encoding="utf-8")
+    (scan(vault, DATE, "mo_scan_nameless", mesh) / "meta.json").unlink()  # skipped, as an unreadable world is
+    assert sorted((w["id"], w["title"]) for w in store.list_worlds(vault)) == [
+        ("mo_scan_meshed", "Hall"), ("mo_scan_preview", "Video scan"), ("mo_scan_trained", "Video scan"),
+    ]  # fmt: skip
+    assert {w["kind"] for w in store.list_worlds(vault)} == {"scan"}
+
+
+def test_scans_and_videos_worlds_are_one_list_newest_first_by_day_then_when_made(
+    client: TestClient, vault: Vault
+) -> None:
+    mesh = {"mesh": {"status": "made", "file": "mesh/scene.glb"}}
+    scan(vault, "2026-11-06", "mo_scan_next_day", mesh, t0="2026-11-06T08:00:00-05:00")
+    scan(vault, DATE, "mo_scan_evening", mesh, t0="2026-11-05T19:00:00-05:00")
+    scan(vault, DATE, "mo_scan_morning", mesh, t0="2026-11-05T09:00:00-05:00")
+    scan(vault, "2026-11-04", "mo_scan_before", mesh, t0="2026-11-04T09:00:00-05:00")
+    midday = store.new_id()
+    save(vault, world(midday, made="2026-11-05T12:00:00-05:00"))
+    listed = client.get("/worlds").json()
+    assert [(w["kind"], w["date"], w["id"]) for w in listed] == [
+        ("scan", "2026-11-06", "mo_scan_next_day"),
+        ("scan", DATE, "mo_scan_evening"),
+        ("video", DATE, midday),
+        ("scan", DATE, "mo_scan_morning"),
+        ("scan", "2026-11-04", "mo_scan_before"),
+    ]  # fmt: skip
+    assert all("made" not in w for w in listed)
+    assert set(listed[0]) == {"kind", "date", "id", "title"}
 
 
 @pytest.mark.parametrize(

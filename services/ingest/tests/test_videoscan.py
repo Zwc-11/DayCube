@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import json
 import math
+import re
+import runpy
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +19,7 @@ import numpy as np
 import pytest
 from ingest import contracts
 from ingest.cli import build_parser
+from ingest.config import PROJECT_ROOT
 from ingest.items import models, poses
 from ingest.moments.media import probe
 from ingest.phone.importer import import_phone
@@ -246,7 +250,8 @@ def test_a_conversion_tells_its_steps_and_how_many_depth_windows_are_done(walked
     assert windows >= 3
     assert stand_in.steps == [
         (run.READING, 0, 0),
-        *[(run.MEASURING, finished, windows) for finished in range(windows + 1)],  # before the first, and after each
+        (run.STARTING, 0, 0),  # where the first window loads the models: no count, never "0 of N"
+        *[(run.MEASURING, finished, windows) for finished in range(1, windows + 1)],  # after each window
         (run.SCALING, 0, 0),
     ]  # fmt: skip
     # In words for a person: no step carries a number, a path or a model's name.
@@ -421,6 +426,60 @@ def test_the_pose_child_is_told_which_model_to_load(monkeypatch: pytest.MonkeyPa
     assert [(c[1], c[3]) for c in started] == [(child, models.POSES), (child, "depth-anything/DA3METRIC-LARGE")]
 
 
+def run_fetch(monkeypatch: pytest.MonkeyPatch, loaded: list[str], fails: str | None = None) -> None:
+    """``python poses.py --fetch`` with a stand-in for the Depth Anything 3 package (never the real one):
+    the models it was asked to load go into ``loaded``, in order; the one named in ``fails`` cannot be loaded."""
+
+    class DepthAnything3:
+        @staticmethod
+        def from_pretrained(name: str) -> object:
+            loaded.append(name)
+            if name == fails:
+                raise OSError(f"no route to the hub for {name}")
+            return object()
+
+    monkeypatch.setitem(
+        sys.modules, "depth_anything_3", SimpleNamespace(api=SimpleNamespace(DepthAnything3=DepthAnything3))
+    )
+    monkeypatch.setitem(sys.modules, "depth_anything_3.api", sys.modules["depth_anything_3"].api)
+    monkeypatch.setattr(sys, "argv", ["poses.py", "--fetch"])
+    runpy.run_path(poses.__file__, run_name="__main__")
+
+
+def test_every_model_the_app_runs_is_listed_once_in_the_file_that_runs_them() -> None:
+    assert (
+        poses.MODELS
+        == (poses.MODEL, run.MODEL, run.METRIC_MODEL)
+        == (poses.MODEL, poses.VIDEO_MODEL, poses.METRIC_MODEL)
+    )
+    assert len(set(poses.MODELS)) == 3 and run.MODEL == "depth-anything/DA3-BASE"
+
+
+def test_fetch_loads_each_model_once_in_order_and_says_so(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    loaded: list[str] = []
+    run_fetch(monkeypatch, loaded)
+    assert loaded == list(poses.MODELS)
+    lines = capsys.readouterr().out.splitlines()
+    assert [re.fullmatch(r"(\S+): ready \(\d+\.\d s\)", line) is not None for line in lines] == [True] * 3
+    assert [line.split(":")[0] for line in lines] == list(poses.MODELS)
+
+
+def test_fetch_stops_at_the_first_model_that_cannot_be_loaded_and_names_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    loaded: list[str] = []
+    with pytest.raises(SystemExit) as stopped:
+        run_fetch(monkeypatch, loaded, fails=poses.VIDEO_MODEL)
+    assert stopped.value.code == 1
+    assert loaded == [poses.MODEL, poses.VIDEO_MODEL]  # the third is never asked for
+    seen = capsys.readouterr()
+    assert [line.split(":")[0] for line in seen.out.splitlines()] == [poses.MODEL]  # the second never says ready
+    assert f"{poses.VIDEO_MODEL}: no route to the hub for {poses.VIDEO_MODEL}" in seen.err
+    assert poses.METRIC_MODEL not in seen.out + seen.err
+
+
 def test_the_command_takes_videos_and_defaults_to_the_measured_configuration(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -458,8 +517,18 @@ def test_the_two_models_are_used_one_after_the_other_and_the_scan_is_filed_with_
             return (stand_in.see if self.model == run.MODEL else stand_in.metric)(pictures)
 
     monkeypatch.setattr(run, "poses_python", lambda: None)
+    monkeypatch.delenv("DAYCUBE_DESKTOP", raising=False)
     with pytest.raises(RuntimeError, match="uv sync --project services/poses"):
         run.scan_video(vault, tmp_path / "walk.mp4", say=lambda _: None)
+    monkeypatch.setenv("DAYCUBE_DESKTOP", "1")  # the app sets it for every Python child
+    with pytest.raises(RuntimeError) as refused:
+        run.scan_video(vault, tmp_path / "walk.mp4", say=lambda _: None)
+    assert str(refused.value) == 'Install the "3D from video" pack first: the tray icon › Doctor and GPU packs…'
+    monkeypatch.delenv("DAYCUBE_DESKTOP")
+    # The words name the app's own: the pack's row on its tools page, and the tray's item that opens that page.
+    app = PROJECT_ROOT / "apps" / "desktop"
+    assert "<b>3D from video</b>" in (app / "ui" / "tools.html").read_text(encoding="utf-8")
+    assert '"Doctor and GPU packs…"' in (app / "src-tauri" / "src" / "tray.rs").read_text(encoding="utf-8")
     monkeypatch.setattr(run, "poses_python", lambda: Path("python"))
     monkeypatch.setattr(run, "Poses", Child)
     steps: list[tuple[str, int, int]] = []
@@ -473,6 +542,7 @@ def test_the_two_models_are_used_one_after_the_other_and_the_scan_is_filed_with_
     # Each step once, in the order the work goes: the depth windows count up, nothing else has a count.
     expected = [
         run.READING,
+        run.STARTING,
         run.MEASURING,
         run.SCALING,
         run.FILING,
@@ -481,7 +551,7 @@ def test_the_two_models_are_used_one_after_the_other_and_the_scan_is_filed_with_
     ]
     assert list(dict.fromkeys(name for name, _, _ in steps)) == expected
     counted = [(done_, total) for name, done_, total in steps if name == run.MEASURING]
-    assert counted == [(k, len(stand_in.windows)) for k in range(len(stand_in.windows) + 1)]
+    assert counted == [(k, len(stand_in.windows)) for k in range(1, len(stand_in.windows) + 1)]
     assert all(total == 0 for name, _, total in steps if name != run.MEASURING)
     assert done["moment"].startswith("mo_scan_") and done["capture"]["keyframes"] == len(stand_in.keyframes())
     assert done["splat"]["status"] == "lidar" and done["splat"]["depth_by"] == "model"

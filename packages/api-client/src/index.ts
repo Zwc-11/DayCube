@@ -149,7 +149,11 @@ export interface World {
   id: string; date: string; title: string; source?: unknown; made?: string;
   origin: WorldOrigin; islands: WorldIsland[];
 }
-export interface WorldSummary { date: string; id: string; title: string; islands: number; origin: WorldOrigin }
+/** A row of ``GET /worlds``: a world made from a video, or a scan moment that has a world to show. */
+export type WorldSummary = { date: string; id: string; title: string } & (
+  | { kind: 'video'; islands: number; origin: WorldOrigin }
+  | { kind: 'scan' }
+);
 export interface MapsConfig { google_tiles_key: string | null }
 
 export interface Seen {

@@ -10,15 +10,28 @@ back on its output. In the answer is every one of these that the model gives (``
 size the model worked at, and ``sky`` (N, h, w), the sky mask of a model that has one. A metric
 model gives depth and sky only, no poses. Lengths are in the model's own unit, not metres:
 ``ingest.items.frames`` sets the scale, and ``ingest.videoscan`` too, with a metric model.
+
+``python poses.py --fetch`` loads each of ``MODELS`` once, which downloads it into ``HF_HOME``: what the
+desktop app's ``poses`` pack does once its environment is built, so that the first scan waits for no download.
 """
 
 from __future__ import annotations
 
+import contextlib
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
-MODEL = "depth-anything/DA3-SMALL"
+MODEL = "depth-anything/DA3-SMALL"  # items: poses for a video's shots
+# What a video scan runs (``ingest.videoscan``). DayCube's product path takes Apache and MIT licences only, and
+# the authors state DA3-LARGE-1.1's two ways (its Hugging Face card: Apache-2.0; the Depth-Anything-3 README's
+# model table: CC BY-NC 4.0). So the default is the largest any-view model both sources call Apache-2.0. Against
+# motion capture on an 87 s indoor recording (21.5 m path), this one's path is off by 14.2 cm and its depth by
+# 6.4% (a Kinect's); DA3-LARGE-1.1's by 8.3 cm and 5.8%, DA3-SMALL's by 23.0 cm and 12.2%.
+VIDEO_MODEL = "depth-anything/DA3-BASE"  # the poses, depth and confidence of each window of keyframes
+METRIC_MODEL = "depth-anything/DA3METRIC-LARGE"  # Apache-2.0: depth in metres, for one scale for the whole capture
+MODELS = (MODEL, VIDEO_MODEL, METRIC_MODEL)  # every model the app runs
 FIELDS = {"w2c": "extrinsics", "K": "intrinsics", "depth": "depth", "conf": "conf", "sky": "sky"}  # answer: prediction
 
 
@@ -43,5 +56,24 @@ def main(folder: Path, model: str = MODEL) -> None:
         print(line.strip(), file=answers, flush=True)
 
 
+def fetch() -> None:
+    """Load each of ``MODELS`` and let it go, one line each on stdout (the package's own printing goes to
+    stderr). Exits 1, with the exception's text on stderr, at the first that fails. No GPU, no inference."""
+    from depth_anything_3.api import DepthAnything3
+
+    for name in MODELS:
+        started = time.monotonic()
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                DepthAnything3.from_pretrained(name)
+        except Exception as error:
+            print(f"{name}: {error}", file=sys.stderr)
+            raise SystemExit(1) from error
+        print(f"{name}: ready ({time.monotonic() - started:.1f} s)", flush=True)
+
+
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), *sys.argv[2:3])
+    if sys.argv[1:] == ["--fetch"]:
+        fetch()
+    else:
+        main(Path(sys.argv[1]), *sys.argv[2:3])

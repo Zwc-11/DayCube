@@ -39,7 +39,7 @@ The world's frame:
 
 | Method | Route | Answer |
 | --- | --- | --- |
-| GET | `/worlds` | `[{date, id, title, islands, origin}]`, newest first (day, then when made) |
+| GET | `/worlds` | The list, newest first (day, then when made): `{kind: "video", date, id, title, islands, origin}` for a world of this page, and `{kind: "scan", date, id, title}` for a scan that has a world to show (`id` is its moment's; see Viewer) |
 | GET | `/worlds/{date}/{wid}` | `world.json` as stored |
 | GET | `/worlds/{date}/{wid}/{file}` | An island's splat; only a name that an island of that world lists; `application/octet-stream` |
 | GET | `/maps/buildings?lat=&lon=&radius_m=` | OpenStreetMap footprints with heights (radius 50–600 m, default 300) as GeoJSON with an `attribution`. `503` when OSM cannot be reached and the area is not kept yet |
@@ -177,7 +177,15 @@ run on this shot: a walk as a world from its poses is the next step.
 ## Viewer
 
 `?view=world` lists the worlds (Worlds on the calendar); `?view=world&date=<day>&world=<id>` opens
-one (`components/world/WorldPage.tsx`, `CityWorld.tsx`, `lib/world.ts`). One three.js scene in the
+one (`components/world/WorldPage.tsx`, `CityWorld.tsx`, `lib/world.ts`).
+
+The list also holds the scans that have a world to show: each moment whose `scene.json` has a `mesh`, or a
+`splat` that names a file that is there, as a video dropped on the viewer is made ([splat](splat.md)). Its row
+has a box in place of the globe and the day alone for its meta; it opens that day on that moment
+(`?date=<day>&moment=<id>`), as a finished drop does, not in the city. With nothing listed the page says how to
+make a world: drop a video.
+
+A world of this page is one three.js scene in the
 world's frame (x east, y up, z south, metres, the origin on the ground), with four layers, each a
 switch in the bar at the top, kept per viewer in local storage:
 
@@ -213,6 +221,7 @@ change. A tile arriving asks for the next frames.
 kept in the test vault, and a one-tile fixture tileset served in place of Google's):
 - the list opens the world; the island draws in colour; the two kept buildings are drawn with
   their credit; Known off changes the picture and removes the credit; Escape goes back;
+- a scan is in the list beside the worlds, and opening it lands on its day, on the scan; an empty list says to drop a video;
 - without the token Mapped is off, with why;
 - with a key, the root and then the tile are asked for with the key and the root's session; the
   tile's copyright, Google and "today's map" show; Cache Storage and IndexedDB stay empty;
@@ -224,6 +233,7 @@ is blocked or holds junk.
 
 `services/ingest/tests/test_world.py`, with no network:
 - **The store:** a world saved whole and listed newest first; 11 kinds of broken shape refused, nothing written; splats that are not the islands' whole records refused.
+- **The list:** a scan with a mesh, or a splat file that is there, is listed with its title, and one without either, or with unreadable files, is not; scans and worlds are one list, newest first by day and then by when made.
 - **The routes:** a world and only its islands' splats; traversal, unknown ids and other files are 404; `/health` has `world`.
 - **Buildings:** footprints and their heights (`height`, storeys, feet, default; relations' closed outers only); fetched once, then served from the vault offline; 503 for an area never kept; bad parameters are 422.
 - **The key:** `/maps/config` needs the token and is `null` without a key.

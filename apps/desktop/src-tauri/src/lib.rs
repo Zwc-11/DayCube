@@ -16,7 +16,7 @@ mod tray;
 use serde::Serialize;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::webview::NewWindowResponse;
@@ -44,6 +44,8 @@ pub struct Args {
     pub hold_s: u64,
     pub no_capture: bool,
     pub tools: bool,
+    /// ``--install-pack <name>``: install that GPU pack, with no window and no service, and exit.
+    pub install_pack: Option<String>,
 }
 
 pub fn parse_args(argv: impl IntoIterator<Item = String>) -> Args {
@@ -55,6 +57,7 @@ pub fn parse_args(argv: impl IntoIterator<Item = String>) -> Args {
             "--self-test" => args.self_test = true,
             "--no-capture" => args.no_capture = true,
             "--tools" => args.tools = true,
+            "--install-pack" => args.install_pack = it.next(),
             "--report" => args.report = it.next().map(PathBuf::from),
             "--vault" => args.vault = it.next().map(PathBuf::from),
             "--hold" => args.hold_s = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
@@ -87,6 +90,8 @@ pub struct Shell {
     packs: Packs,
     calibration: Mutex<Option<std::process::Child>>,
     starting: AtomicBool,
+    /// The API's port once it is chosen, else 0: the self-test's report says it on every path.
+    api_port: AtomicU16,
 }
 
 impl Shell {
@@ -113,6 +118,10 @@ impl Shell {
                 let _ = writeln!(file, "[{}] {line}", services::now());
             }
         }
+    }
+
+    fn api_port(&self) -> u16 {
+        self.api_port.load(Ordering::SeqCst)
     }
 
     fn capture_wanted(&self) -> bool {
@@ -284,7 +293,8 @@ pub fn start(app: &AppHandle) {
             let log = shell.logs().map(|l| services::tail(&l.join("desktop-api.log"), 6000)).unwrap_or_default();
             shell.set_phase(Phase::Failed { message: message.clone(), log });
             if shell.args.self_test {
-                finish_self_test(&app, &shell, selftest::Report { problems: vec![message], ..Default::default() });
+                let report = selftest::Report { port: shell.api_port(), problems: vec![message], ..Default::default() };
+                finish_self_test(&app, &shell, report);
             } else {
                 show_startup(&app);
             }
@@ -315,6 +325,7 @@ fn startup(app: &AppHandle, shell: &Shell) -> Result<(), String> {
     stop(&shell.api);
     let preferred = shell.config.lock().unwrap().port.unwrap_or(0);
     let port = http::choose_port(&[preferred, API_PORT]).map_err(|e| format!("no free loopback port: {e}"))?;
+    shell.api_port.store(port, Ordering::SeqCst);
     let port_arg = port.to_string();
     let mut spec = shell.python_spec(
         "vault API",
@@ -422,6 +433,7 @@ fn self_test_watchdog(app: AppHandle, limit: Duration) {
         let shell = app.state::<Shell>();
         let phase = format!("{:?}", shell.phase.lock().unwrap());
         let report = selftest::Report {
+            port: shell.api_port(),
             problems: vec![format!("stalled after {} s at: {phase}", limit.as_secs())],
             ..Default::default()
         };
@@ -527,6 +539,7 @@ struct ToolsState {
     receiver: Option<services::State>,
     speech: PackState,
     recon: PackState,
+    poses: PackState,
     calibrating: bool,
     gaze_installed: bool,
 }
@@ -545,6 +558,7 @@ fn tools_state(shell: tauri::State<Shell>) -> ToolsState {
         receiver: shell.receiver.lock().unwrap().as_ref().map(Service::state),
         speech: shell.packs.state(&shell.layout, "speech"),
         recon: shell.packs.state(&shell.layout, "recon"),
+        poses: shell.packs.state(&shell.layout, layout::POSES),
         calibrating,
         gaze_installed: shell.layout.gaze.is_some(),
     }
@@ -596,18 +610,28 @@ fn calibrate(shell: tauri::State<Shell>) -> Result<(), String> {
 
 fn restart_receiver(app: &AppHandle) {
     let shell = app.state::<Shell>();
+    if shell.args.install_pack.is_some() {
+        return; // `--install-pack` starts no service
+    }
     if let (true, Some(vault)) = (shell.capture_wanted(), shell.vault()) {
         start_receiver(&shell, &vault);
     }
 }
 
-#[tauri::command]
-fn install_pack(app: AppHandle, shell: tauri::State<Shell>, name: String) -> Result<(), String> {
+/// Start installing the GPU pack ``name`` in the background: the tools window's button, and ``--install-pack``
+/// given to an app that is already running.
+fn start_install(app: &AppHandle, name: &str) -> Result<(), String> {
+    let shell = app.state::<Shell>();
     let after = app.clone();
     // The receiver looks for the packs when it starts: restart it once one is in.
-    shell.packs.install(&shell.layout, &name, move || {
+    shell.packs.install(&shell.layout, name, move || {
         std::thread::spawn(move || restart_receiver(&after));
     })
+}
+
+#[tauri::command]
+fn install_pack(app: AppHandle, name: String) -> Result<(), String> {
+    start_install(&app, &name)
 }
 
 #[tauri::command]
@@ -654,11 +678,30 @@ fn open_folder(app: AppHandle, shell: tauri::State<Shell>, which: String) -> Res
     app.opener().open_path(path.display().to_string(), None::<&str>).map_err(|e| e.to_string())
 }
 
+/// ``DayCube.exe --install-pack <name>``: the install the tools window starts, to its end, off the main thread
+/// (which keeps the single-instance plugin answering). Prints the log's end and the outcome; the exit code is 0
+/// for an install that worked, else 1.
+fn install_pack_and_exit(app: AppHandle, name: String) {
+    std::thread::spawn(move || {
+        let shell = app.state::<Shell>();
+        let (report, ok) = shell.packs.install_and_wait(&shell.layout, &name);
+        println!("{report}");
+        std::process::exit(if ok { 0 } else { 1 }); // nothing is running to shut down; stdout is flushed on exit
+    });
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _| {
             let args = parse_args(argv.into_iter().skip(1));
-            if args.tools {
+            let shell = app.state::<Shell>();
+            if let Some(name) = args.install_pack {
+                if let Err(why) = start_install(app, &name) {
+                    shell.note(&format!("--install-pack {name}: {why}"));
+                }
+            } else if shell.args.install_pack.is_some() {
+                // This process only installs a pack (`install_pack_and_exit`): another launch gets no window here.
+            } else if args.tools {
                 show_tools(app);
             } else if !args.background {
                 show_main(app);
@@ -702,7 +745,12 @@ pub fn run() {
                 packs: Packs::default(),
                 calibration: Mutex::new(None),
                 starting: AtomicBool::new(false),
+                api_port: AtomicU16::new(0),
             });
+            if let Some(name) = app.state::<Shell>().args.install_pack.clone() {
+                install_pack_and_exit(app.handle().clone(), name);
+                return Ok(()); // no tray, no window, no service
+            }
             tray::build(app.handle())?;
             if let Err(error) = app.global_shortcut().register(morning::SEARCH) {
                 app.state::<Shell>().note(&format!("{} is taken by another app: {error}", morning::SEARCH));
@@ -769,6 +817,11 @@ mod tests {
         assert_eq!(a.hold_s, 15);
         assert!(parse_args(["--background".to_string()]).background);
         assert_eq!(parse_args(["--hold".to_string()]).hold_s, 0);
+        assert_eq!(a.install_pack, None);
+        let install = parse_args(["--install-pack", "poses", "--no-capture"].map(String::from));
+        assert_eq!(install.install_pack.as_deref(), Some("poses"));
+        assert!(install.no_capture && !install.tools);
+        assert_eq!(parse_args(["--install-pack".to_string()]).install_pack, None);
     }
 
     #[test]

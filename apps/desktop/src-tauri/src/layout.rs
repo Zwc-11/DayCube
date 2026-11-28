@@ -15,12 +15,15 @@ pub struct Layout {
     pub viewer: PathBuf,
     pub extension: PathBuf,
     pub uv: Option<PathBuf>,
-    /// Where GPU packs (speech, recon) are installed: outside the install folder, so updates keep them.
+    /// Where GPU packs (``PACKS``) are installed: outside the install folder, so updates keep them.
     pub packs: PathBuf,
     pub checkout: bool,
 }
 
-pub const PACKS: [&str; 2] = ["speech", "recon"];
+/// The pack for scans of dropped videos and the items' camera poses: Depth Anything 3 in its own environment
+/// (``services/poses``), and its models, downloaded once the environment is built (``packs::after_sync``).
+pub const POSES: &str = "poses";
+pub const PACKS: [&str; 3] = ["speech", "recon", POSES];
 
 fn exe(name: &str) -> String {
     if cfg!(windows) {
@@ -74,12 +77,39 @@ impl Layout {
         }
     }
 
-    /// An installed GPU pack's interpreter (None in a checkout: the receiver finds its own .venv).
+    /// The interpreter pack ``name`` has once it is installed (``Scripts\python.exe`` on Windows,
+    /// ``bin/python`` elsewhere), whether or not it exists yet.
+    pub fn pack_interpreter(&self, name: &str) -> PathBuf {
+        let venv = self.packs.join(name);
+        if cfg!(windows) {
+            venv.join("Scripts").join("python.exe")
+        } else {
+            venv.join("bin").join("python")
+        }
+    }
+
+    /// An installed GPU pack's interpreter (None in a checkout: the receiver finds its own .venv), or the
+    /// one without a console window where the pack has it (``windowless``: ``pythonw.exe``).
     pub fn pack_python(&self, name: &str, windowless: bool) -> Option<PathBuf> {
         if self.checkout {
             return None;
         }
-        venv_python(&self.packs.join(name), windowless)
+        let python = self.pack_interpreter(name);
+        let quiet = python.with_file_name("pythonw.exe");
+        [quiet].into_iter().filter(|_| windowless).chain([python]).find(|p| p.is_file())
+    }
+
+    /// Where downloaded models live (``HF_HOME``, ``FASTEMBED_CACHE_PATH``): beside the packs, not in the
+    /// install folder (an update replaces it) and not in the system temp folder (cleaned up). Every Python
+    /// child gets it (``python_env``), and so does the fetch of a pack's models (``packs::after_sync``).
+    pub fn model_cache(&self) -> Vec<(String, OsString)> {
+        let Some(data) = self.packs.parent() else {
+            return Vec::new();
+        };
+        vec![
+            ("HF_HOME".into(), data.join("cache").join("huggingface").into()),
+            ("FASTEMBED_CACHE_PATH".into(), data.join("cache").join("fastembed").into()),
+        ]
     }
 
     /// What is missing for the app to run at all, in words.
@@ -113,12 +143,7 @@ impl Layout {
             env.push(("DAYCUBE_ENV_FILE".into(), parent.join(".env").into()));
         }
         if !self.checkout {
-            // Downloaded models (speech, embeddings) live beside the packs, not in the install
-            // folder (an update replaces it) and not in the system temp folder (cleaned up).
-            if let Some(data) = self.packs.parent() {
-                env.push(("HF_HOME".into(), data.join("cache").join("huggingface").into()));
-                env.push(("FASTEMBED_CACHE_PATH".into(), data.join("cache").join("fastembed").into()));
-            }
+            env.extend(self.model_cache());
             if let Some(gaze) = &self.gaze {
                 env.push(("DAYCUBE_GAZE_PYTHON".into(), gaze.into()));
             }
@@ -128,6 +153,10 @@ impl Layout {
             if let Some(recon) = self.pack_python("recon", false) {
                 env.push(("DAYCUBE_RECON_PYTHON".into(), recon.into()));
             }
+            // Always, where the interpreter will be once the pack is installed: the API, which runs the scans, is
+            // not restarted by an install, and ``environment_python`` (ingest/config.py) looks for the file at each
+            // call, so a pack installed while the app runs is used by the next scan.
+            env.push(("DAYCUBE_POSES_PYTHON".into(), self.pack_interpreter(POSES).into()));
         }
         env
     }
@@ -173,6 +202,38 @@ mod tests {
         assert!(env.contains_key("DAYCUBE_GAZE_PYTHON"));
         assert!(!env.contains_key("DAYCUBE_RECON_PYTHON"));
         assert_eq!(env["HF_HOME"], OsString::from(root.join("cache").join("huggingface")));
+        assert_eq!(env["FASTEMBED_CACHE_PATH"], OsString::from(root.join("cache").join("fastembed")));
+        assert_eq!(layout.model_cache().len(), 2, "the models' folders are named in one place");
+
+        // The poses pack is named before it exists, so one installed while the app runs is found by the next scan.
+        let poses = if cfg!(windows) {
+            root.join("packs").join("poses").join("Scripts").join("python.exe")
+        } else {
+            root.join("packs").join("poses").join("bin").join("python")
+        };
+        assert!(!poses.exists() && layout.pack_python("poses", false).is_none());
+        assert_eq!(env["DAYCUBE_POSES_PYTHON"], OsString::from(&poses));
+        assert_eq!(layout.pack_interpreter("poses"), poses);
+        touch(&poses);
+        assert_eq!(layout.pack_python("poses", false), Some(poses.clone()));
+        let later: std::collections::HashMap<_, _> = layout.python_env(&vault).into_iter().collect();
+        assert_eq!(later["DAYCUBE_POSES_PYTHON"], OsString::from(&poses));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_poses_pack_is_one_of_the_packs_and_a_windowless_interpreter_is_preferred_where_there_is_one() {
+        assert_eq!(PACKS, ["speech", "recon", "poses"]);
+        let root = std::env::temp_dir().join(format!("daycube-layout-quiet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = Layout::installed(&root.join("res"), root.join("packs"));
+        let python = layout.pack_interpreter("speech");
+        let quiet = python.with_file_name("pythonw.exe");
+        touch(&python);
+        assert_eq!(layout.pack_python("speech", true), Some(python.clone()));
+        touch(&quiet);
+        assert_eq!(layout.pack_python("speech", true), Some(quiet));
+        assert_eq!(layout.pack_python("speech", false), Some(python));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -190,6 +251,7 @@ mod tests {
         let layout = Layout::checkout(Path::new("/repo"), PathBuf::from("/packs"));
         let env: std::collections::HashMap<_, _> = layout.python_env(Path::new("/repo/vault")).into_iter().collect();
         assert!(!env.contains_key("DAYCUBE_GAZE_PYTHON"));
+        assert!(!env.contains_key("DAYCUBE_POSES_PYTHON") && !env.contains_key("HF_HOME"));
         assert_eq!(layout.viewer, PathBuf::from("/repo/apps/viewer/dist"));
     }
 }

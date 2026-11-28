@@ -2,6 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { DAY as SCAN_DAY, MOMENT as SCAN_MOMENT, giveSceneToScan } from './fixtures/scanScene';
 
 // A FICTIONAL world in the test vault, as ingest/world writes one: an island of splats (a short
 // street of coloured walls) at made-up coordinates, the open map's answer kept in vault/maps/osm
@@ -189,6 +190,37 @@ test('a world opens from its list: the island in colour, the open map around it,
   await page.keyboard.press('Escape');
   await expect(page).toHaveURL(/view=world$/);
   await expect(view).toHaveCount(0);
+});
+
+test('a scan is listed beside the worlds, and opening it lands on its day, on the scan', async ({ page }) => {
+  test.setTimeout(120_000);
+  const restore = await giveSceneToScan(); // a scan with a splat to show is a row of the API's list
+  try {
+    await page.goto('/?view=world');
+    const listed: { kind: string; date: string; id: string; title: string }[] = await (await page.request.get('/api/worlds')).json();
+    const row = listed.find((w) => w.id === SCAN_MOMENT);
+    expect(row).toMatchObject({ kind: 'scan', date: SCAN_DAY });
+    expect(listed.map((w) => w.kind)).toContain('video');
+    const scan = page.getByRole('button', { name: `Scan of ${SCAN_DAY}` });
+    await expect(scan).toHaveCount(1);
+    await expect(scan).toHaveText(`${row!.title}${SCAN_DAY}`); // its title, and the day alone: a scan has no islands to count
+    await expect(page.getByTestId('world-item').filter({ hasText: 'A made-up street' })).toHaveCount(1); // the video's world too
+    await expect(scan.locator('svg')).toHaveClass(/lucide-box/);
+    await scan.click();
+    await expect(page).toHaveURL(new RegExp(`\\?date=${SCAN_DAY}&moment=${SCAN_MOMENT}$`)); // as a finished drop lands
+    const stage = page.getByRole('main', { name: 'Diorama' });
+    await expect(stage.getByTestId('scan-stage')).toHaveAttribute('data-state', 'ready');
+    await expect(stage.getByRole('group', { name: 'Scene' }).getByRole('button', { name: '3D scan' })).toHaveAttribute('aria-pressed', 'true');
+  } finally {
+    await restore();
+  }
+});
+
+test('with no worlds the list says how to make one', async ({ page }) => {
+  await page.route('**/api/worlds', (route) => route.fulfill({ json: [] }));
+  await page.goto('/?view=world');
+  await expect(page.getByText('No worlds yet. Drop a video to make one.')).toBeVisible();
+  await expect(page.getByTestId('world-item')).toHaveCount(0);
 });
 
 test("with a key the Mapped layer streams tiles, credits Google and the tiles, and keeps none", async ({ page }) => {

@@ -211,7 +211,8 @@ export const Root: React.FC = () => {
   if (route.page === 'world') {
     return shell(
       <Suspense fallback={<Loading />}>
-        <WorldPage open={route.world} onOpen={(world) => go({ page: 'world', world })} onHome={openDayPage} onGraph={() => openDate(null)} />
+        <WorldPage open={route.world} onOpen={(world) => go({ page: 'world', world })} onScan={(day, moment) => openScan({ day, moment })}
+                   onHome={openDayPage} onGraph={() => openDate(null)} />
       </Suspense>
     );
   }

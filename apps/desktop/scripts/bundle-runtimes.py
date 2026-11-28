@@ -2,7 +2,7 @@
 
     runtime/core/   CPython 3.11 + the receiver's locked packages (with the API's), daycube.pth
     runtime/gaze/   CPython 3.11 + the eye tracker's locked packages (numpy<2 apart from the rest)
-    runtime/uv.exe  installs the GPU packs (speech, recon) from their own lockfiles on request
+    runtime/uv.exe  installs the GPU packs (speech, recon, poses) from their own lockfiles on request
     src/            the Python sources, schemas, venues, the sample day, and each pack's lockfile
     viewer/         the built viewer (npm run build first)
     extension/      the Opera extension, to load unpacked
@@ -36,7 +36,7 @@ SKIP = shutil.ignore_patterns(
 )
 # Source folders the Python code reads at run time through PROJECT_ROOT.
 DATA = ["packages/schemas", "venues", "fixtures/sample-day"]
-SERVICES = ["ingest", "capture-win", "gaze", "speech", "recon"]
+SERVICES = ["ingest", "capture-win", "gaze", "speech", "recon", "poses"]
 # In every environment: test suites, type stubs, C sources and headers, link libraries, IDLE, and
 # the installers python-build-standalone ships (the packs are installed by uv).
 UNUSED = ["**/tests", "**/test", "**/*.pyi", "**/*.pxd", "**/*.pyx", "**/*.[ch]", "**/*.[ch]pp", "**/*.lib",

@@ -179,12 +179,14 @@ recorded (its creation time; a file with none, the time it was last written), ti
 and its depth is recorded as estimated by the model.
 
 A video can also be dropped on the viewer's window, on any page: the viewer sends the file to the API
-(`POST /videos`), follows the scan in a chip that names the step it is at (Reading the video, Measuring depth with
-the windows done, Setting the scale, Filing it, Making the preview, Building the world), and opens the new world
+(`POST /videos`), follows the scan in a chip that names the step it is at (Reading the video, Starting the depth models
+while the first window loads them, Measuring depth with the windows done, Setting the scale, Filing it, Making the preview,
+Building the world), and opens the new world
 on its place when it is done (it takes the first video of a drop, and later drops wait, one scan at a time). The copy is kept in `vault/inbox/videos` only
 while its job runs and is deleted when the job ends, whichever way it ends (the file you dropped is not touched; a
 process stopped mid-scan leaves its copy behind). It needs the depth model's environment, as the command does
-(`uv sync --project services/poses`, below).
+(`uv sync --project services/poses`, below; in the Windows app, the **3D from video** pack, [desktop](desktop.md#gpu-packs)).
+The scan is also a row of the Worlds page ([worlds](world.md#viewer)).
 
 In the order `ingest/videoscan/run.py` does it:
 

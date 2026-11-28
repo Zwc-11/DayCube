@@ -39,13 +39,12 @@ export interface World {
   islands: WorldIsland[];
 }
 
-export interface WorldSummary {
-  date: string;
-  id: string;
-  title: string;
-  islands: number;
-  origin: WorldOrigin;
-}
+/** A row of the Worlds page: a world made from a video, or a scan (``id`` is its moment's) that has a world to
+ *  show, which opens as its day. */
+export type WorldSummary = { date: string; id: string; title: string } & (
+  | { kind: 'video'; islands: number; origin: WorldOrigin }
+  | { kind: 'scan' }
+);
 
 export interface BuildingFeature {
   type: 'Feature';

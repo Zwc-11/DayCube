@@ -13,6 +13,8 @@ use crate::http;
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
     pub pass: bool,
+    /// The API's port (the production test reads it to drive the app); 0 where the app stopped before it chose one.
+    pub port: u16,
     pub api_health: bool,
     pub page_loaded: bool,
     pub scripts_loaded: usize,
@@ -54,7 +56,7 @@ pub const PROBE: &str = "fetch('/__desktop/token',{cache:'no-store',headers:{Aut
 
 pub fn run(port: u16, receiver_required: bool, limit: Duration, probe: impl Fn()) -> Report {
     let started = Instant::now();
-    let mut report = Report { receiver_required, ..Report::default() };
+    let mut report = Report { port, receiver_required, ..Report::default() };
     let short = Duration::from_secs(3);
     while started.elapsed() < limit {
         report.api_health = http::get(port, "/api/health", short).is_ok_and(|r| r.status == 200);
@@ -118,6 +120,13 @@ mod tests {
         assert_eq!(report.api_reads, 1, "health checks are the app's, not the viewer's");
         assert!(report.token_accepted);
         assert!(complete(&report));
+    }
+
+    #[test]
+    fn the_report_says_the_apis_port_and_zero_where_it_is_not_known() {
+        let report = |port| serde_json::to_value(Report { port, ..Report::default() }).unwrap();
+        assert_eq!(report(7701)["port"], 7701);
+        assert_eq!(report(Report::default().port)["port"], 0);
     }
 
     #[test]

@@ -54,7 +54,8 @@ class StandIn:
         try:
             say(f"{video.name}: 12.3 s, 120 scanned, 40 keyframes")
             step(run.READING, 0, 0)
-            for finished in (0, 2):
+            step(run.STARTING, 0, 0)
+            for finished in (1, 2):
                 say(f"window {finished}:{finished + 6} of 24")
                 step(run.MEASURING, finished, 4)
             if self.hold is not None:
@@ -137,7 +138,8 @@ def test_the_job_says_the_step_it_is_at_and_never_a_terminal_line(
     # Every message the job was given is a step, in the order they came, and none holds a path.
     assert scan.messages == [
         run.READING,
-        f"{run.MEASURING} 0 of 4",
+        run.STARTING,
+        f"{run.MEASURING} 1 of 4",
         HALFWAY,
         f"{run.MEASURING} 4 of 4",
         run.SCALING,

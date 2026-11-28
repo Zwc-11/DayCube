@@ -58,7 +58,7 @@ for actions. Do not paste external provider keys there.
 | GET | `/memories/{date}/{id}/{file}` | `photo.jpg`, `memory.splat`, and a kept film (`film-portrait.mp4`, `film-landscape.mp4`) |
 | PATCH | `/memories/{date}/{id}` | `{caption}` (at most 280 characters; empty removes it) → `{caption}` |
 | PUT | `/memories/{date}/{id}/film-portrait.mp4` or `film-landscape.mp4` | The MP4 body (at most 512 MB), kept beside the memory; 422 for anything not an MP4 |
-| GET | `/worlds`, `/worlds/{date}/{id}`, `/worlds/{date}/{id}/{file}` | Worlds made from videos: the list, one world, and an island's splat ([worlds](world.md)) |
+| GET | `/worlds`, `/worlds/{date}/{id}`, `/worlds/{date}/{id}/{file}` | Worlds made from videos: the list (with the scans that have a world to show), one world, and an island's splat ([worlds](world.md)) |
 | GET | `/items`, `/items/{date}/{id}`, `/items/{date}/{id}/crops/{file}` | The things found in a scan or video: every set, one set (each item's name, place in 3D, size, sightings), and an item's picture ([items](items.md)) |
 | GET | `/items/find?q=&top=` | Items by name, then by the caption and writing of a frame that shows them, over the whole vault: where and when each was seen |
 | GET | `/maps/buildings?lat=&lon=&radius_m=` | OpenStreetMap footprints with heights, fetched once and kept in the vault |

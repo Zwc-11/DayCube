@@ -41,12 +41,37 @@ packs, and opens the vault, logs and extension folders.
 
 ## GPU packs
 
-Speech (transcripts, speakers, emotion) and 3D memories (SHARP, recon) are CUDA PyTorch environments
-of 3–4 GB each. NSIS installers and GitHub release files are limited to 2 GB, so they are not in the
-installer: **Install** in the tools window runs the bundled `uv sync --locked` on each service's own
-`pyproject.toml` and `uv.lock` into `%LOCALAPPDATA%\app.daycube.desktop\packs\<name>`, then restarts
-the receiver, which finds them. The 3D pack pulls SHARP from GitHub, so it needs git on the PATH.
-Models download on first use to `%LOCALAPPDATA%\app.daycube.desktop\cache`, not the install folder.
+Speech (transcripts, speakers, emotion), 3D memories (SHARP, recon) and 3D from video (poses) are CUDA
+PyTorch environments of 3–5 GB each. NSIS installers and GitHub release files are limited to 2 GB, so they
+are not in the installer: **Install** in the tools window runs the bundled `uv sync --locked` on each
+service's own `pyproject.toml` and `uv.lock` into `%LOCALAPPDATA%\app.daycube.desktop\packs\<name>`, then
+restarts the receiver, which finds them. uv's output is in `packs\<name>.log`, and the tools window shows its
+end. The 3D pack pulls SHARP from GitHub, so it needs git on the PATH. Models download on first use to
+`%LOCALAPPDATA%\app.daycube.desktop\cache` (`HF_HOME`, `FASTEMBED_CACHE_PATH`), not the install folder.
+
+**3D from video** (`poses`, `services/poses`) is Depth Anything 3 in an environment of its own (numpy 1 and
+OpenCV 4; the rest of DayCube has numpy 2 and OpenCV 5). It scans a video dropped on the viewer into a world
+([splat](splat.md)) and gives the items their camera poses ([items](items.md)). It is about 7 GB: the
+environment about 5 GB (PyTorch for CUDA 12.8; `torch\lib` alone is 4.2 GB), the two models a scan runs
+(DA3-BASE and DA3METRIC-LARGE) 1.8 GB, measured on an RTX 5070.
+- **The models are fetched at install time.** After the sync, the app runs the pack's interpreter on
+  `src\services\ingest\ingest\items\poses.py --fetch`, which loads each of the app's depth models once
+  (`MODELS` in that file: DA3-SMALL for the items, DA3-BASE and DA3METRIC-LARGE for scans) and so downloads
+  them into the cache above: no GPU, no inference, and the first scan waits for no download. Its lines
+  (`<model>: ready (<seconds> s)`) are added to the same `packs\poses.log`. If it fails, the install fails:
+  `the depth models could not be fetched; see <log>`.
+- **It is found without a restart.** The app always sets `DAYCUBE_POSES_PYTHON` to where the pack's
+  interpreter will be (`packs\poses\Scripts\python.exe`), installed or not. The API runs the scans and is
+  not restarted by an install; it looks for the file at each scan, so a pack installed while the app runs is
+  used by the next scan.
+- **Without it** a dropped video fails with `Install the "3D from video" pack first: the tray icon › Doctor
+  and GPU packs…`.
+
+`DayCube.exe --install-pack <speech|recon|poses>` installs a pack with the code of the tools window's button
+and the fetch above. It opens no window and starts no service, prints the end of the pack's log and the
+outcome on stdout, and exits 0 when the pack is installed and 1 when it is not (also for an unknown name or a
+build without the bundled uv). It works with no other DayCube running. With one running, the running app starts
+the install, as its tools window does, and the new process ends at once.
 
 ## How it fits together
 
@@ -58,7 +83,7 @@ DayCube.exe (Tauri) ── tray, settings.json, job objects (children die with t
  │    /api   the vault API, unchanged (its lifespan is run by the parent app)
  └─ runtime\core\python -m capture run --receive --gaze   (127.0.0.1:7700)
       ├─ runtime\gaze\pythonw -m gaze track
-      └─ packs\speech, packs\recon (when installed)
+      └─ packs\speech, packs\recon, packs\poses (when installed)
 ```
 
 - One origin: the viewer already calls `/api/...` (the Vite dev server proxies that prefix), so
@@ -85,7 +110,7 @@ DayCube.exe (Tauri) ── tray, settings.json, job objects (children die with t
   own sources stay sources.
 - Variables the app sets for every Python child: `DAYCUBE_VAULT_ROOT`, `DAYCUBE_ENV_FILE`,
   `DAYCUBE_AUTO_RESTART=false` (code changes only with an app update), `DAYCUBE_GAZE_PYTHON`,
-  `DAYCUBE_SPEECH_PYTHON`, `DAYCUBE_RECON_PYTHON`, `HF_HOME`, `FASTEMBED_CACHE_PATH`,
+  `DAYCUBE_SPEECH_PYTHON`, `DAYCUBE_RECON_PYTHON`, `DAYCUBE_POSES_PYTHON`, `HF_HOME`, `FASTEMBED_CACHE_PATH`,
   `PYTHONNOUSERSITE=1`; `PYTHONHOME` and `PYTHONPATH` are removed.
 - Logs, in `vault\logs`: `desktop.log` (what the app did), `desktop-api.log`,
   `desktop-receiver.log`, plus the receiver's own `capture.log` and `gaze.log` as before.
@@ -110,18 +135,23 @@ Development against a checkout's own environments: `DAYCUBE_DEV_ROOT=C:\DAYCUBE`
 - `cargo test` in `apps/desktop/src-tauri`: process trees end with their parent (job objects on
   Windows), restart and back-off, loopback HTTP, ports, the install layout and the variables passed to
   Python, settings and vault choice, the sign-in entry (Windows), the token script and navigation
-  guard, packs, the self-test's judgement, the tray's status text.
+  guard, packs (the poses pack's model fetch and its log, the `--install-pack` outcome), the self-test's
+  judgement, the tray's status text.
 - `services/ingest/tests/test_desktop.py`: one origin, route fallback, cache headers and 304s, loopback
   `Host` only, token rules under `/api`, the API's lifespan when mounted, the token probe, the request record.
 - `apps/viewer/e2e/desktop.spec.ts`: an injected token is bound at load and authorizes Ask.
 - `DayCube.exe --self-test --vault <dir> --report <file>`: starts as usual, then checks that the API
   answers, the window loaded the viewer and read its data, the injected token is on the page and
   accepted (a probe the app runs inside the window), and the receiver answers. A watchdog ends a
-  stalled run with a report naming the last step. Exit code 0 only when all hold.
+  stalled run with a report naming the last step. Exit code 0 only when all hold. The report says the API's
+  `port` (0 where the app stopped before it chose one).
 - CI (`.github/workflows/desktop.yml`): builds the installer on `windows-latest`, installs it silently,
   seeds a vault with the installed Python, starts a receiver the way the checkout does, runs the
   self-test, checks the app took over that receiver, screenshots the window, and checks that no
   process from the install is left running after it exits.
+  It then runs `apps/desktop/scripts/video-test.ps1`: it installs the `poses` pack with `DayCube.exe --install-pack poses`,
+  drops `fixtures/video-walk/walk.mp4` on the installed app's window with a real OLE drag and drop, and checks the
+  world; the evidence is in the `daycube-windows` artifact under `smoke/video` (details: [the app's README](../apps/desktop/README.md)).
 
 ## Updates
 

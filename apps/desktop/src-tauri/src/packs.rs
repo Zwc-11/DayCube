@@ -1,8 +1,8 @@
-//! GPU packs: the speech worker's and the 3D/memories (recon) environments. Each is CUDA PyTorch,
-//! 3–4 GB, over the 2 GB that an installer or a release file may hold, so the app installs them on
-//! request with its bundled uv, from the same pyproject.toml and uv.lock the repository uses
-//! (``uv sync --locked``), into ``%LOCALAPPDATA%\app.daycube.desktop\packs\<name>``. uv's output
-//! goes to ``packs\<name>.log``; the tools page shows its end.
+//! GPU packs: the speech worker's, the 3D/memories (recon) and the 3D from video (poses) environments.
+//! Each is CUDA PyTorch, 3–5 GB, over the 2 GB that an installer or a release file may hold, so the app
+//! installs them on request with its bundled uv, from the same pyproject.toml and uv.lock the repository
+//! uses (``uv sync --locked``), into ``%LOCALAPPDATA%\app.daycube.desktop\packs\<name>``. A pack may have a
+//! step after that (``after_sync``). Their output goes to ``packs\<name>.log``; the tools page shows its end.
 
 use serde::Serialize;
 use std::collections::HashMap;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use crate::layout::{Layout, PACKS};
+use crate::layout::{Layout, PACKS, POSES};
 use crate::process::Tree;
 use crate::services::tail;
 
@@ -52,6 +52,31 @@ pub fn sync_command(layout: &Layout, uv: &Path, name: &str) -> Command {
     command
 }
 
+/// What a failed ``after_sync`` says: the only one there is fetches the depth models.
+const FETCH_FAILED: &str = "the depth models could not be fetched";
+
+/// The command that runs once ``uv sync`` has built the pack ``name``, with the same log; None for a pack with
+/// nothing more to do. ``poses`` downloads its models now (``poses.py --fetch``, into the model cache, 1.8 GB), so
+/// that the first scan of a dropped video does not wait for them.
+pub fn after_sync(layout: &Layout, name: &str) -> Option<Command> {
+    if name != POSES {
+        return None;
+    }
+    let script = layout.src.join("services").join("ingest").join("ingest").join("items").join("poses.py");
+    let mut command = Command::new(layout.pack_interpreter(name));
+    command
+        .arg(script)
+        .arg("--fetch")
+        .envs(layout.model_cache())
+        .env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONUTF8", "1")
+        .env("NO_COLOR", "1")
+        .env("HF_HUB_DISABLE_PROGRESS_BARS", "1") // the log's end is shown on the tools page: lines, not progress updates
+        .env_remove("VIRTUAL_ENV")
+        .stdin(Stdio::null());
+    Some(command)
+}
+
 fn log_path(layout: &Layout, name: &str) -> PathBuf {
     layout.packs.join(format!("{name}.log"))
 }
@@ -70,7 +95,7 @@ impl Packs {
         }
     }
 
-    /// Start installing ``name`` in the background; ``done`` runs after a success.
+    /// Start installing ``name`` in the background (``uv sync``, then its ``after_sync``); ``done`` runs after a success.
     pub fn install(&self, layout: &Layout, name: &str, done: impl FnOnce() + Send + 'static) -> Result<(), String> {
         if !PACKS.contains(&name) {
             return Err(format!("no pack named {name}"));
@@ -83,9 +108,15 @@ impl Packs {
             return Err(format!("{name} is already installing"));
         }
         let (log, mut command) = (log_path(layout, name), sync_command(layout, &uv, name));
+        let then = after_sync(layout, name);
         let (jobs, name) = (self.0.clone(), name.to_string());
         std::thread::spawn(move || {
-            let outcome = run(&mut command, &log);
+            let outcome = run(&mut command, &log, false).and_then(|()| match then {
+                Some(mut then) => {
+                    run(&mut then, &log, true).map_err(|_| format!("{FETCH_FAILED}; see {}", log.display()))
+                }
+                None => Ok(()),
+            });
             let ok = outcome.is_ok();
             jobs.lock().unwrap().insert(name, outcome.map_or_else(Install::Failed, |()| Install::Done));
             if ok {
@@ -94,19 +125,41 @@ impl Packs {
         });
         Ok(())
     }
+
+    /// ``DayCube.exe --install-pack``: the install above, waited for. What to print (the log's end, then the
+    /// outcome) and whether it worked; an unknown pack, or a build with no uv, is a failure with its reason.
+    pub fn install_and_wait(&self, layout: &Layout, name: &str) -> (String, bool) {
+        if let Err(why) = self.install(layout, name, || {}) {
+            return (why, false);
+        }
+        while self.state(layout, name).installing {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let state = self.state(layout, name);
+        match state.failed {
+            Some(why) => (format!("{}\n{why}", state.log), false),
+            None => (format!("{}\n{name}: installed", state.log), true),
+        }
+    }
 }
 
-fn run(command: &mut Command, log: &Path) -> Result<(), String> {
+/// Run ``command`` to its end with its output in ``log``: replacing what was there, or (``append``) after it.
+fn run(command: &mut Command, log: &Path, append: bool) -> Result<(), String> {
     if let Some(dir) = log.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let file = std::fs::File::create(log).map_err(|e| e.to_string())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true);
+    let file = if append { options.append(true) } else { options.write(true).truncate(true) }
+        .open(log)
+        .map_err(|e| e.to_string())?;
     command.stdout(file.try_clone().map_err(|e| e.to_string())?).stderr(file);
-    let mut tree = Tree::spawn(command).map_err(|e| format!("could not start uv: {e}"))?;
+    let program = Path::new(command.get_program()).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let mut tree = Tree::spawn(command).map_err(|e| format!("could not start {program}: {e}"))?;
     loop {
         match tree.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => return Err(format!("uv failed ({status}); see {}", log.display())),
+            Ok(Some(status)) => return Err(format!("{program} failed ({status}); see {}", log.display())),
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
             Err(e) => return Err(e.to_string()),
         }
@@ -116,7 +169,9 @@ fn run(command: &mut Command, log: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
+    #[cfg(unix)]
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn sync_command_is_locked_and_kept_out_of_the_install_folder() {
@@ -133,36 +188,156 @@ mod tests {
     }
 
     #[test]
+    fn only_the_poses_pack_has_a_step_after_its_sync_and_it_fetches_the_models_into_the_cache() {
+        let layout = Layout::installed(Path::new("/app/res"), PathBuf::from("/data/packs"));
+        assert!(after_sync(&layout, "speech").is_none() && after_sync(&layout, "recon").is_none());
+        let fetch = after_sync(&layout, "poses").unwrap();
+        assert_eq!(Path::new(fetch.get_program()), layout.pack_interpreter("poses"));
+        let args: Vec<_> = fetch.get_args().collect();
+        let script = Path::new("/app/res").join("src").join("services").join("ingest").join("ingest");
+        assert_eq!(args.len(), 2);
+        assert_eq!(Path::new(args[0]), script.join("items").join("poses.py"));
+        assert_eq!(args[1], "--fetch");
+        let envs: HashMap<_, _> = fetch.get_envs().collect();
+        let var = |name: &str| envs[OsStr::new(name)].map(Path::new);
+        let cache = Path::new("/data").join("cache");
+        assert_eq!(var("HF_HOME"), Some(cache.join("huggingface").as_path()));
+        assert_eq!(var("FASTEMBED_CACHE_PATH"), Some(cache.join("fastembed").as_path()));
+        for name in ["PYTHONNOUSERSITE", "PYTHONUTF8", "NO_COLOR", "HF_HUB_DISABLE_PROGRESS_BARS"] {
+            assert_eq!(var(name), Some(Path::new("1")), "{name}");
+        }
+        assert_eq!(var("VIRTUAL_ENV"), None, "removed, not inherited");
+    }
+
+    #[test]
     fn unknown_pack_and_missing_uv_are_refused() {
         let layout = Layout::installed(Path::new("/nonexistent"), PathBuf::from("/nonexistent/packs"));
         let packs = Packs::default();
         assert!(packs.install(&layout, "bitcoin", || {}).unwrap_err().contains("no pack"));
         assert!(packs.install(&layout, "speech", || {}).unwrap_err().contains("uv"));
         assert!(!packs.state(&layout, "speech").installed);
+        // The same words, on the command line, with a failing exit code's reason.
+        assert_eq!(packs.install_and_wait(&layout, "bitcoin"), ("no pack named bitcoin".to_string(), false));
+    }
+
+    #[cfg(unix)]
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("daycube-pack-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A stand-in program: a shell script.
+    #[cfg(unix)]
+    fn script(path: &Path, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn wait(packs: &Packs, layout: &Layout, name: &str) -> PackState {
+        let start = std::time::Instant::now();
+        while packs.state(layout, name).installing {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        packs.state(layout, name)
     }
 
     #[cfg(unix)]
     #[test]
     fn a_failed_install_is_reported_with_its_log() {
-        let dir = std::env::temp_dir().join(format!("daycube-pack-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp("fail");
         // A stand-in uv that prints to both streams and fails.
-        let uv = dir.join("uv");
-        std::fs::write(&uv, "#!/bin/sh\necho resolving\necho 'error: no network' >&2\nexit 2\n").unwrap();
-        std::fs::set_permissions(&uv, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        script(&dir.join("uv"), "echo resolving\necho 'error: no network' >&2\nexit 2");
         let mut layout = Layout::installed(&dir, dir.join("packs"));
-        layout.uv = Some(uv);
+        layout.uv = Some(dir.join("uv"));
         let packs = Packs::default();
         packs.install(&layout, "speech", || panic!("must not run after a failure")).unwrap();
         assert!(packs.install(&layout, "speech", || {}).unwrap_err().contains("already"));
-        let start = std::time::Instant::now();
-        while packs.state(&layout, "speech").installing {
-            assert!(start.elapsed() < std::time::Duration::from_secs(10));
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        let state = packs.state(&layout, "speech");
+        let state = wait(&packs, &layout, "speech");
         assert!(state.failed.unwrap().contains("uv failed"));
         assert!(state.log.contains("resolving") && state.log.contains("error: no network"), "{}", state.log);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_is_replaced_by_the_first_command_and_added_to_by_the_next() {
+        let dir = temp("log");
+        let log = dir.join("poses.log");
+        let sh = |echo: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", &format!("echo {echo}; echo {echo}-err >&2")]);
+            command
+        };
+        std::fs::write(&log, "last run\n").unwrap();
+        run(&mut sh("sync"), &log, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "sync\nsync-err\n");
+        run(&mut sh("fetch"), &log, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "sync\nsync-err\nfetch\nfetch-err\n");
+        let mut failing = Command::new("sh");
+        failing.args(["-c", "exit 3"]);
+        let failed = run(&mut failing, &log, true).unwrap_err();
+        assert!(failed.contains("sh failed") && failed.contains("poses.log"), "{failed}");
+    }
+
+    /// A layout whose uv and poses interpreter are stand-ins: uv succeeds, the interpreter runs ``fetch``.
+    #[cfg(unix)]
+    fn poses_layout(dir: &Path, fetch: &str) -> Layout {
+        script(&dir.join("uv"), "echo \"synced $UV_PROJECT_ENVIRONMENT\"");
+        let mut layout = Layout::installed(dir, dir.join("packs"));
+        layout.uv = Some(dir.join("uv"));
+        script(&layout.pack_interpreter("poses"), fetch);
+        layout
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_poses_pack_fetches_its_models_after_the_sync_into_the_same_log() {
+        let dir = temp("fetch");
+        let layout = poses_layout(&dir, "echo \"fetching $2 into $HF_HOME\"");
+        let packs = Packs::default();
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let after = done.clone();
+        packs.install(&layout, "poses", move || after.store(true, Ordering::SeqCst)).unwrap();
+        let state = wait(&packs, &layout, "poses");
+        assert!(state.failed.is_none() && state.installed, "{state:?}");
+        // uv's lines, then the fetch's, in the one log.
+        let synced = state.log.find("synced").expect(&state.log);
+        let cache = dir.join("cache").join("huggingface");
+        let fetched = state.log.find(&format!("fetching --fetch into {}", cache.display())).expect(&state.log);
+        assert!(synced < fetched);
+        assert!(done.load(Ordering::SeqCst), "what follows an install (the receiver's restart) ran");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn models_that_cannot_be_fetched_fail_the_install_and_name_the_log() {
+        let dir = temp("nofetch");
+        let layout = poses_layout(&dir, "echo 'poses: no route to the hub' >&2\nexit 1");
+        let packs = Packs::default();
+        packs.install(&layout, "poses", || panic!("must not run after a failure")).unwrap();
+        let state = wait(&packs, &layout, "poses");
+        let why = state.failed.unwrap();
+        assert_eq!(
+            why,
+            format!("the depth models could not be fetched; see {}", dir.join("packs").join("poses.log").display())
+        );
+        assert!(state.log.contains("synced") && state.log.contains("no route to the hub"), "{}", state.log);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_command_line_install_waits_and_reports_the_log_and_the_outcome() {
+        let dir = temp("cli");
+        let packs = Packs::default();
+        let layout = poses_layout(&dir, "echo fetched");
+        let (printed, ok) = packs.install_and_wait(&layout, "poses");
+        assert!(ok && printed.contains("fetched") && printed.ends_with("poses: installed"), "{printed}");
+        let layout = poses_layout(&temp("cli-bad"), "echo nope >&2\nexit 1");
+        let (printed, ok) = Packs::default().install_and_wait(&layout, "poses");
+        assert!(!ok && printed.contains("nope") && printed.contains("could not be fetched"), "{printed}");
     }
 }

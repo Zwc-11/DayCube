@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react';
-import { Globe2, Waypoints } from 'lucide-react';
+import { Box, Globe2, Waypoints } from 'lucide-react';
 import { BrandMark } from '../shell/TopBar';
 import { type World, type WorldSummary, listWorlds, worldKey } from '../../lib/world';
 
@@ -9,12 +9,15 @@ interface WorldPageProps {
   /** The world open, as ``date/id``; null for the list. */
   open: string | null;
   onOpen: (key: string | null) => void;
+  /** A scan in the list: its day, opened on that moment. */
+  onScan: (date: string, moment: string) => void;
   onHome: () => void;
   onGraph: () => void;
 }
 
-/** Videos made into worlds: newest first, each opening as its islands in the city. */
-const WorldPage: React.FC<WorldPageProps> = ({ open, onOpen, onHome, onGraph }) => {
+/** Videos made into worlds, newest first, each opening as its islands in the city; and the scans that have a
+ *  world to show (a video dropped on the app is one), each opening as its day. */
+const WorldPage: React.FC<WorldPageProps> = ({ open, onOpen, onScan, onHome, onGraph }) => {
   const [worlds, setWorlds] = useState<WorldSummary[] | null | undefined>(undefined);
   const [world, setWorld] = useState<World | null>(null);
   useEffect(() => {
@@ -48,13 +51,14 @@ const WorldPage: React.FC<WorldPageProps> = ({ open, onOpen, onHome, onGraph }) 
       </header>
       <main className="worlds__list" aria-label="Worlds">
         {worlds === null && <p className="cal__empty">The vault isn't reachable</p>}
-        {worlds?.length === 0 && <p className="cal__empty">No worlds yet</p>}
+        {worlds?.length === 0 && <p className="cal__empty">No worlds yet. Drop a video to make one.</p>}
         {worlds?.map((w) => (
-          <button key={worldKey(w)} type="button" className="worlds__item" onClick={() => onOpen(worldKey(w))} data-testid="world-item"
-                  aria-label={`World of ${w.date}`}>
-            <Globe2 size={18} aria-hidden />
+          <button key={worldKey(w)} type="button" className="worlds__item" data-testid="world-item"
+                  onClick={() => (w.kind === 'scan' ? onScan(w.date, w.id) : onOpen(worldKey(w)))}
+                  aria-label={`${w.kind === 'scan' ? 'Scan' : 'World'} of ${w.date}`}>
+            {w.kind === 'scan' ? <Box size={18} aria-hidden /> : <Globe2 size={18} aria-hidden />}
             <span className="worlds__title">{w.title}</span>
-            <span className="worlds__meta">{w.date} · {w.islands}</span>
+            <span className="worlds__meta">{w.kind === 'scan' ? w.date : `${w.date} · ${w.islands}`}</span>
           </button>
         ))}
       </main>

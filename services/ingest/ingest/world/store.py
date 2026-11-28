@@ -33,6 +33,7 @@ ISLAND = re.compile(r"is_\d{2,3}")
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 LOCATED_BY = frozenset({"gps", "landmark", "landmark+footprints", "manual"})
 KINDS = frozenset({"seen", "imagined"})
+SPLAT_FILES = ("trained", "lidar")  # what a scan's ``scene.json`` ``splat`` calls its files (``splat.run``)
 RECORD = 32  # bytes per splat
 
 
@@ -121,16 +122,38 @@ def load(vault: Vault, date: str, wid: str) -> Record | None:
     return read_json(path) if path.is_file() else None
 
 
-def list_worlds(vault: Vault) -> list[Record]:
-    """Newest first (day, then when made): what a list needs without opening each world."""
+def _shows(moment: Path, scene: Record) -> bool:
+    """Whether a scan moment has a world to show: a ``mesh`` in its scene, or a ``splat`` naming a file that is there."""
+    splat = scene.get("splat")
+    files = (splat.get(key) for key in SPLAT_FILES) if isinstance(splat, dict) else ()
+    return isinstance(scene.get("mesh"), dict) or any(isinstance(f, str) and (moment / f).is_file() for f in files)
+
+
+def _scans(vault: Vault) -> list[Record]:
+    """The scan moments that have a world to show (``_shows``); they open in their day."""
     out = []
+    for path in vault.root.glob("????-??-??/moments/*/scene.json"):
+        try:
+            scene, meta = read_json(path), read_json(path.with_name("meta.json"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(scene, dict) and isinstance(meta, dict) and _shows(path.parent, scene):
+            out.append({"kind": "scan", "date": path.parents[2].name, "id": path.parent.name,
+                        "title": meta.get("title"), "made": meta.get("t0")})  # fmt: skip
+    return out
+
+
+def list_worlds(vault: Vault) -> list[Record]:
+    """What the Worlds page lists, newest first (day, then when made): the worlds made from videos
+    (``kind`` "video") and the scans that have a world to show (``kind`` "scan", ``id`` the moment's)."""
+    out = _scans(vault)
     for path in vault.root.glob("????-??-??/world/wd_*/world.json"):
         try:
             world = read_json(path)
         except (OSError, ValueError):
             continue
-        out.append({"date": path.parents[2].name, "id": path.parent.name, "title": world.get("title"),
+        out.append({"kind": "video", "date": path.parents[2].name, "id": path.parent.name, "title": world.get("title"),
                     "islands": len(world.get("islands") or []), "origin": world.get("origin"),
                     "made": world.get("made")})  # fmt: skip
-    out.sort(key=lambda w: (w["date"], str(w["made"])), reverse=True)
+    out.sort(key=lambda w: (w["date"], str(w["made"] or "")), reverse=True)
     return [{k: v for k, v in w.items() if k != "made"} for w in out]

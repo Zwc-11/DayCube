@@ -14,7 +14,7 @@ on:
 jobs:
   installer:
     runs-on: windows-latest
-    timeout-minutes: 100
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -43,6 +43,9 @@ jobs:
         run: |
           $installer = Get-ChildItem apps/desktop/src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
           ./apps/desktop/scripts/smoke-test.ps1 -Installer $installer.FullName -Out "$env:RUNNER_TEMP/smoke"
+      - name: Scan a dropped video in the installed app
+        shell: pwsh
+        run: ./apps/desktop/scripts/video-test.ps1 -Video fixtures/video-walk/walk.mp4 -Out "$env:RUNNER_TEMP/smoke/video"
       - name: Keep the installer and the smoke test's evidence
         if: always()
         uses: actions/upload-artifact@v4
