@@ -26,7 +26,7 @@ npm run build --workspace @daycube/desktop                       # src-tauri\tar
 
 After the smoke test, the workflow step **Scan a dropped video in the installed app** runs
 `scripts/video-test.ps1` on the same runner, with `fixtures/video-walk/walk.mp4` (a synthetic 20 s walk,
-[its README](../../fixtures/video-walk/README.md)). It proves the whole path a user takes:
+[its README](../../fixtures/video-walk/README.md)). It runs in Windows PowerShell 5.1 (`shell: powershell`), because its C# is compiled by the .NET Framework's compiler against `System.dll` and `System.Windows.Forms.dll`; pwsh 7's Roslyn compile does not see all the WinForms types by name. It proves the whole path a user takes:
 
 1. `DayCube.exe --install-pack poses` installs the pose models' pack with the app's own code (the
    bundled uv, the locked environment, the depth models), and the app's `--self-test` starts on a new vault.

@@ -1,3 +1,9 @@
+# RUNS IN WINDOWS POWERSHELL 5.1 (the workflow step is `shell: powershell`), not pwsh 7: DropFile.cs and the probe
+# below are plain C# 5 that the .NET Framework's csc compiles against System.dll and System.Windows.Forms.dll. pwsh 7
+# compiles with Roslyn against .NET 9's split reference set (System.Collections.Specialized, WinForms'
+# Primitives assemblies are separate there), which `-ReferencedAssemblies System.Windows.Forms` does not cover.
+# The script uses nothing newer than 5.1: no ternary, no ??, no &&, no -Parallel, no ConvertFrom-Json -AsHashtable.
+#
 # The installed app turns a video dropped on its window into a world (CI, windows-latest, after smoke-test.ps1
 # has installed the app):
 #  1. install the poses GPU pack with the app's own code (DayCube.exe --install-pack poses): the bundled uv, the
@@ -15,6 +21,7 @@ param(
   [Parameter(Mandatory = $true)][string]$Out
 )
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'   # 5.1 draws Invoke-WebRequest's progress bar, which slows it down
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Out = (Resolve-Path -LiteralPath $Out).Path
 $Video = (Resolve-Path -LiteralPath $Video).Path
@@ -26,8 +33,13 @@ $vault = $null
 $port = 0
 $headers = @{}
 
+# UTF-8 without a byte order mark (5.1's Set-Content -Encoding UTF8 writes one).
+function Write-Text([string]$Path, [string]$Text) {
+  [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false)))
+}
+
 function Save-Result {
-  $result | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $Out 'video-test.json')
+  Write-Text (Join-Path $Out 'video-test.json') ($result | ConvertTo-Json -Depth 8)
 }
 
 # taskkill without /F asks the process's windows to close (WM_CLOSE); with /F it ends the tree.
@@ -363,7 +375,7 @@ try {
       } | Select-Object -First 1
       if (-not $post) { Start-Sleep -Seconds 1 }
     } while (-not $post -and (Get-Date) -lt $until)
-    if ($seen) { $seen | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $Out 'window-requests.json') }
+    if ($seen) { Write-Text (Join-Path $Out 'window-requests.json') ($seen | ConvertTo-Json -Depth 5) }
     $result['drop'] = [ordered]@{ how = 'OLE drop on the window'; attempts = $attempts; post_seen_s = $null }
     if (-not $post) {
       $posts = @($seen.requests) | Where-Object { $_.method -eq 'POST' } | ForEach-Object { "$($_.method) $($_.path) bearer=$($_.bearer) status=$($_.status)" }
@@ -445,7 +457,7 @@ try {
 
   $worlds = Get-Json '/api/worlds'
   $worldList = if ($worlds -and $worlds.worlds) { @($worlds.worlds) } else { @($worlds) }
-  $worldList | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $Out 'worlds.json')
+  Write-Text (Join-Path $Out 'worlds.json') (ConvertTo-Json -InputObject $worldList -Depth 5)
   $listed = $worldList | Where-Object { $_.kind -eq 'scan' -and $_.date -eq $day -and $_.id -eq $world.Moment } | Select-Object -First 1
   if (-not $listed) {
     $found = @($worldList | ForEach-Object { "$($_.kind) $($_.date) $($_.id)" }) -join '; '
