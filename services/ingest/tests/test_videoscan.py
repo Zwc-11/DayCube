@@ -276,6 +276,16 @@ def context(folder: Path, stand_in: StandIn, meta: dict | None = None, odo: data
     return "\n".join(lines)
 
 
+def up_error_deg(walk: Walk, order: np.ndarray, odo: dataset.Odometry) -> float:
+    """How far the output's y axis is from the world's up, in the frame the fit finds from the cameras' own turns."""
+    opengl = walk.c2w[order].copy()
+    opengl[:, :3, 1:3] *= -1  # the odometry is read in OpenGL's axes
+    U, _, Vt = np.linalg.svd(sum(b[:3, :3] @ a[:3, :3].T for a, b in zip(opengl, odo.c2w, strict=True)))
+    turn = U @ np.diag([1.0, 1.0, np.sign(np.linalg.det(U @ Vt))]) @ Vt
+    up = turn @ [0.0, 1.0, 0.0]  # the world's up, as the output sees it
+    return math.degrees(math.acos(np.clip(up[1], -1, 1)))
+
+
 def test_a_video_becomes_a_capture_in_metres_with_up_and_depth(walked: tuple[Path, dict, StandIn]) -> None:
     out, meta, stand_in = walked
     order = stand_in.keyframes()
@@ -295,12 +305,7 @@ def test_a_video_becomes_a_capture_in_metres_with_up_and_depth(walked: tuple[Pat
     assert meta["metres_per_unit"] == pytest.approx(UNITS[0], rel=0.02), why()
 
     # Up: the output's y axis is the world's up, in the frame the fit finds from the cameras' own turns.
-    opengl = walk.c2w[order].copy()
-    opengl[:, :3, 1:3] *= -1  # the odometry is read in OpenGL's axes
-    U, _, Vt = np.linalg.svd(sum(b[:3, :3] @ a[:3, :3].T for a, b in zip(opengl, odo.c2w, strict=True)))
-    turn = U @ np.diag([1.0, 1.0, np.sign(np.linalg.det(U @ Vt))]) @ Vt
-    up = turn @ [0.0, 1.0, 0.0]  # the world's up, as the output sees it
-    assert math.degrees(math.acos(np.clip(up[1], -1, 1))) < 2.0, why()
+    assert up_error_deg(walk, order, odo) < 2.0, why()
 
     # Depth: within 2% of the truth, where the capture trusts it; the sky the metric model called is not trusted.
     names = sorted((out / "depth").glob("*.png"))
@@ -326,6 +331,70 @@ def test_a_video_becomes_a_capture_in_metres_with_up_and_depth(walked: tuple[Pat
     assert 0 < meta["reach_m"] <= math.ceil(walk.depth.max()), why()
     # the median over the frames the metric model saw
     assert meta["sky"] == round(float(np.median(sky.mean((1, 2)))), 4) > 0, why()
+
+
+CI_KEYFRAMES = [1, 16, 23, 27, 33, 36, 43, 59, 66, 71, 73, 78]  # what FFmpeg 8's decoder led the picking to
+
+
+def test_the_up_of_a_conversion_holds_for_the_keyframes_another_ffmpeg_picks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # On CI the keyframes were these, not 24 and 42 for 23 and 43: the picture then had too few sure, flat normals in
+    # the cone, and a handful of tilted ones moved up by 18 degrees. Forced, so that every FFmpeg runs it.
+    monkeypatch.setattr(keyframes, "pick", lambda *_args, **_kw: np.array(CI_KEYFRAMES))
+    out, meta, stand_in = convert_walk(tmp_path, make_walk())
+    odo = dataset.read_odometry(out, *meta["video"])
+    why = lambda: context(out.parent, stand_in, meta, odo)  # noqa: E731
+    assert stand_in.keyframes().tolist() == CI_KEYFRAMES, why()
+    assert up_error_deg(stand_in.walk, stand_in.keyframes(), odo) < 2.0, why()
+
+
+UP = np.array([0.0, 0.0, 1.0])  # the cameras' up, which the scenes below are made around (camera axes, identity pose)
+SIDE_PX, FOCAL_PX = 96, 300.0
+
+
+def plane(tilt_deg: float) -> np.ndarray:
+    """The depth map of a flat surface whose normal is ``tilt_deg`` from ``UP``, in a SIDE_PX picture."""
+    t = math.radians(tilt_deg)
+    normal = np.array([math.sin(t), 0.0, math.cos(t)])
+    u, v = np.meshgrid(np.arange(SIDE_PX) + 0.5, np.arange(SIDE_PX) + 0.5)
+    rays = np.stack([(u - SIDE_PX / 2) / FOCAL_PX, (v - SIDE_PX / 2) / FOCAL_PX, np.ones_like(u)], -1)
+    return (5.0 / (rays @ normal)).astype(np.float32)
+
+
+def scene_of(depth: list[np.ndarray], conf: list[np.ndarray]) -> dict:
+    n = len(depth)
+    K = np.array([[FOCAL_PX, 0, SIDE_PX / 2], [0, FOCAL_PX, SIDE_PX / 2], [0, 0, 1.0]])
+    return {
+        "c2w": np.tile(np.eye(4), (n, 1, 1)),
+        "K": np.tile(K, (n, 1, 1)),
+        "depth": np.stack(depth),
+        "conf": np.stack(conf),
+    }
+
+
+def test_up_stays_the_cameras_when_only_a_handful_of_the_pictures_positions_are_tilted_level_ground() -> None:
+    rng = np.random.default_rng(3)
+    clutter = lambda: plane(60) * (1 + 0.3 * rng.random((SIDE_PX, SIDE_PX)))  # noqa: E731  (rough: nothing flat in it)
+    patch = np.s_[40:56, 40:56]  # 16 px square: about 12 of the 1058 sampled positions of two pictures
+    first, second = clutter(), clutter()
+    first[patch] = plane(20)[patch]  # sure, flat and within the cone, but tilted
+    sure = [rng.random((SIDE_PX, SIDE_PX)), rng.random((SIDE_PX, SIDE_PX))]
+    sure[0][patch] = 2.0  # above the median: it passes the confidence filter
+    # Nearly every normal that passes the filters is in the patch: judged against those it would be all the evidence,
+    # judged against the pictures' positions it is about 1% of them.
+    assert settle.surface_up(scene_of([first, second], sure), UP).tolist() == UP.tolist()
+
+
+def test_up_is_corrected_by_a_few_degrees_when_level_ground_fills_a_real_share_of_the_pictures() -> None:
+    tilt = 5.0
+    depth = plane(60)
+    depth[:, : SIDE_PX * 2 // 5] = plane(tilt)[:, : SIDE_PX * 2 // 5]  # two fifths of each picture: the floor
+    sure = np.ones((SIDE_PX, SIDE_PX)) + np.random.default_rng(4).random((SIDE_PX, SIDE_PX)) * 0.1
+    up = settle.surface_up(scene_of([depth, depth.copy()], [sure, sure]), UP)
+    floor = np.array([math.sin(math.radians(tilt)), 0.0, math.cos(math.radians(tilt))])
+    assert math.degrees(math.acos(np.clip(up @ floor, -1, 1))) < 1.0
+    assert math.degrees(math.acos(np.clip(up @ UP, -1, 1))) > 3.0  # it moved, to the floor and not by luck
 
 
 def test_a_conversion_tells_its_steps_and_how_many_depth_windows_are_done(walked: tuple[Path, dict, StandIn]) -> None:

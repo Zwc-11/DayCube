@@ -60,18 +60,21 @@ def up_axis(c2w: np.ndarray) -> np.ndarray:
 def surface_up(scene: dict, up: np.ndarray, cone: float = 0.5, rounds: int = 6) -> np.ndarray:
     """Up from what the scene shows: floors, tables and ground face up, so of all the surface
     directions within a wide cone (radians) of the cameras' up, the one most of them share, the cone
-    narrowing each round. Kept as it was when too little of the picture is level ground."""
-    normals = []
+    narrowing each round. Kept as it was when too little of the picture is level ground: fewer than 2% of
+    the sampled positions of all the pictures (the ``[::4, ::4]`` grid, before the confidence and flatness
+    filters) share a direction, not 2% of the normals that passed them, which can be a handful."""
+    normals, total = [], 0
     for i in range(len(scene["c2w"])):
         d, c = scene["depth"][i], scene["conf"][i]
         p = lift(d, scene["K"][i], scene["c2w"][i])[::4, ::4]
         n = np.cross(p[1:, :-1] - p[:-1, :-1], p[:-1, 1:] - p[:-1, :-1])
         ok = (c[::4, ::4][:-1, :-1] > np.median(c)) & (edges(d)[::4, ::4][:-1, :-1] < 0.02)  # sure and flat
+        total += ok.size
         n = n[ok]
         normals.append(n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12))
     n = np.concatenate(normals)
     n = n * np.sign(n @ up)[:, None]  # both faces of a level surface count
-    total, u = len(n), up
+    u = up
     n = n[n @ up > np.cos(cone)]
     for k in range(rounds):
         near = n[n @ u > np.cos(cone / (k + 1))]
