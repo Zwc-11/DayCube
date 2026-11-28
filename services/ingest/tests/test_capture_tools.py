@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
-from capture import autostart
+from capture import autostart, supervise
 from capture import history as history_module
 from capture.history import EPOCH, Exclusions, _PauseIndex, import_history, paused_spans
 from capture.supervise import GazeSupervisor
@@ -209,6 +209,23 @@ def test_the_sign_in_entry_runs_the_windowless_interpreter(tmp_path: Path, monke
     assert autostart.uninstall() is True and autostart.current() is None and autostart.uninstall() is False
 
 
+def test_the_tracker_is_told_where_an_interpreter_with_pytorch_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The eye network trains in the speech worker's environment (gaze.netfit): the tracker is
+    given its interpreter, unless one was set already."""
+    python = tmp_path / "python.exe"
+    python.write_text("")
+    monkeypatch.delenv("DAYCUBE_TORCH_PYTHON", raising=False)
+    monkeypatch.setattr(supervise, "speech_python", lambda: python)
+    assert supervise.tracker_environment()["DAYCUBE_TORCH_PYTHON"] == str(python)
+    monkeypatch.setenv("DAYCUBE_TORCH_PYTHON", "elsewhere")
+    assert supervise.tracker_environment()["DAYCUBE_TORCH_PYTHON"] == "elsewhere"
+    monkeypatch.delenv("DAYCUBE_TORCH_PYTHON")
+    monkeypatch.setattr(supervise, "speech_python", lambda: None)
+    assert "DAYCUBE_TORCH_PYTHON" not in supervise.tracker_environment()
+
+
 def test_the_supervisor_waits_for_calibration_then_runs_and_stops_the_tracker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -255,3 +272,18 @@ def test_old_capture_command_line_still_starts_the_receiver(monkeypatch: pytest.
     monkeypatch.setattr(cli, "run", lambda args: seen.update(vars(args)))
     cli.main(["--receive"])
     assert seen["receive"] is True and seen["gaze"] is False and seen["dwell_seconds"] == 8.0
+
+
+def test_the_doctor_says_what_the_eye_network_waits_for() -> None:
+    from capture.doctor import _eye_network
+
+    def line(net: dict) -> str:
+        return _eye_network({"tracking": True, "learning": {"eye_network": net}})[0][2]
+
+    assert "not installed" in line({"pictures": 40, "needs": 300, "trainer": None})
+    assert "40 of 300" in line({"pictures": 40, "needs": 300, "trainer": "ready"})
+    held = {"outcome": "rejected", "error_px": {"network": 230.0, "in_use": 210.0}}
+    assert "230.0 px against 210.0" in line({"pictures": 400, "needs": 300, "trainer": "ready", "last": held})
+    live = {"clicks": 120, "network_px": 150.0, "ridge_px": 205.0}
+    assert "150.0 px against the ridge's 205.0" in line({"in_use": True, "live": live})
+    assert _eye_network({"tracking": False}) == []

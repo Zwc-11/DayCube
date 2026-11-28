@@ -463,6 +463,7 @@ the dwell is detected. The program runs at once; one runs at a time.
 | `windows.jsonl` | The app in front each time it changes (program, window title and `app://` address; only the program for a browser or a private app), `away` (locked, idle with `since`, asleep with `since`, paused, reading turned off, no window, stopped; idle is time since a real keyboard or mouse was used; `input` says what decided: `devices`, `software` when only programs' input kept Windows from idling, `unseen` when Windows saw input the counter could not and its time was taken), and `still` every 5 minutes while the reader records |
 | `inputs.jsonl` | Typing and mouse counts per 10 s, only for buckets with input: keys pressed (a held key once), mouse buttons, wheel notches, mouse distance in pixels, and `injected` (input sent by software, not counted as typing). Never which keys; nothing while a password manager, the lock or sign-in screen or an excluded app is in front ([review](review.md#beside-the-timeline)) |
 | `doing.jsonl` | Lines saying what you are doing, from the `Alt+Shift+N` box, `python -m capture doing "..."` or `POST /doing` |
+| `buddy.jsonl` | Questions asked with `Alt+Shift+A` or `POST /buddy/ask` and the buddy's answers (`"by": "buddy"`: not something you read or wrote), with the ids they cite and the page or window that was on screen. The answer is written from the screen's text and your records by `DAYCUBE_BUDDY_LLM` (`anthropic` or `local`; off by default, then the answer is your records' own words); each send to a model is logged in `capture/buddy-sends.jsonl` (sizes and sources, not the text). Paused: nothing is answered or kept |
 | `phone-events.jsonl` | Apps opened and closed on the phone, from iOS Shortcuts ([phone](phone.md)) |
 | `history.jsonl` | Visits imported from Opera's history |
 
@@ -672,8 +673,10 @@ Clicks are kept in `vault/calibration/clicks.jsonl` (time, the pixel, the look's
 measurements as numbers, both errors, the model version in use, whether it passed the gate),
 lines read in `lines.jsonl` (the same, with the line's extent; no text), each fit, each update's
 first frame and each tuning in `learning.jsonl`, what was learned in `gaze-learned.json` and the
-tuned settings in `gaze-tuned.json`, all for the current calibration only: a new calibration
-starts over. The receiver's click correction (the offsets of
+tuned settings in `gaze-tuned.json`, each click's two 60×36 grey eye pictures in `eyes.u8` (the
+newest 3,000, 13 MB; no other image) and the eye network trained on them in `gaze-net.npz`
+([gaze-training.md](gaze-training.md#in-the-tracker)), all for the current calibration only: a new
+calibration starts over. The receiver's click correction (the offsets of
 [How gaze is placed on a page](#how-gaze-is-placed-on-a-page)) starts over at each update, since
 it was measured on the old model. `doctor` reports it: `learning: from clicks: update 3 at 17:40
 UTC; on clicks it had not seen, 168 px with the calibration alone, 121 px now; 260 clicks since

@@ -47,7 +47,7 @@ def local(value: float) -> str:
         ("this week", "2026-10-19 00:00", "2026-10-23 15:30", "this week"),
         ("since Tuesday", "2026-10-20 00:00", "2026-10-23 15:30", "since tuesday"),
         ("on October 22", "2026-10-22 00:00", "2026-10-23 00:00", "2026-10-22"),
-        ("Dec 3", "2025-12-03 00:00", "2025-12-04 00:00", "2025-12-03"),  # in the future this year: last year
+        ("Feb 3", "2026-02-03 00:00", "2026-02-04 00:00", "2026-02-03"),  # over 3 months ahead this year: last year
         ("2026-10-01", "2026-10-01 00:00", "2026-10-02 00:00", "2026-10-01"),
         ("last night", "2026-10-22 18:00", "2026-10-23 05:00", "last night"),
         ("2 days ago", "2026-10-21 00:00", "2026-10-22 00:00", "2 days ago"),
@@ -57,6 +57,24 @@ def local(value: float) -> str:
 def test_time_words(question: str, since: str, until: str, label: str) -> None:
     q = parse(question, NOW)
     assert (local(q.since), local(q.until), q.labels[0]) == (since, until, label)
+
+
+def test_a_coming_date_is_what_the_record_says_not_when_it_was_made() -> None:
+    """Asked on 23 October, "December 14" is the coming one: no record was made then, so the date
+    stays in the search ("14 December 21:30" on a booking page is found by its words)."""
+    q = parse("when does my train on Dec 14 leave", NOW)
+    assert q.since is None and q.until is None and "Dec 14" in q.text
+
+
+def test_the_kind_is_the_one_named_first() -> None:
+    """ "What did I google to convert a file into a pdf" is a search for "video"; "the video I
+    searched for" is media; "in the conversation ... video" is what was said."""
+    q = parse("what did I google to convert a file into a pdf", NOW)
+    assert q.types == ("web.search",) and "file" in q.text and "google" not in q.text
+    assert parse("the video I searched for", NOW).types == ("web.media", "web.visit")
+    talk = parse("in the conversation, what did we say about video taking space", NOW)
+    assert talk.types == ("said.quote", "moment.audio") and "video" in talk.text
+    assert parse("the google doc I read", NOW).types == READ  # "google" alone is not the verb
 
 
 def test_kinds_sites_and_what_is_left() -> None:
@@ -98,3 +116,16 @@ def test_ask_reports_its_filters_and_a_miss(vault: Vault) -> None:
     miss = ask(store, None, "what did I read about quantum yesterday", now=now)
     assert miss["message"] == "Nothing matched “quantum”; showing yesterday, reading instead."
     assert miss["day"] == CAPTURE_DAY
+
+
+def test_meaning_search_is_left_out_where_its_model_cannot_read_the_question() -> None:
+    from types import SimpleNamespace
+
+    from ingest.ask.retrieve import _readable
+
+    english = SimpleNamespace(embedder=SimpleNamespace(name="BAAI/bge-small-en-v1.5"))
+    assert not _readable(english, "上周看的那篇关于咖啡的文章")
+    assert _readable(english, "the coffee article 咖啡") and _readable(english, "hash tables")
+    many = SimpleNamespace(embedder=SimpleNamespace(name="intfloat/multilingual-e5-small"))
+    assert _readable(many, "上周看的那篇关于咖啡的文章")
+    assert _readable(SimpleNamespace(embedder=None), "咖啡")

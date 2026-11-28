@@ -66,6 +66,31 @@ one: the released tracker can train on a person's own clicks (the middle column)
 network for the right-hand column has to come from eye pictures whose owners agreed to that use.
 Anyone may train the base network for their own research with the commands below.
 
+## In the tracker
+
+The released tracker trains the middle column's network on your own clicks (`gaze/eyes.py`,
+`gaze/netfit.py`, `gaze/learn.py`):
+
+- **Pictures with clicks.** With each click the learner uses, the steady look's mean 60×36 grey
+  picture of each eye (levelled, scaled by the eye's width, the left one mirrored) goes to
+  `vault/calibration/eyes.u8`: 4,320 bytes a click, the newest 3,000 (13 MB). Nothing else of the
+  camera's image is kept, and the pictures never leave the PC.
+- **Training.** Once 300 usable clicks have pictures, and again when a quarter more have come (at
+  least 100, at most every 3 hours), the learner writes them, but the newest 20%, to
+  `eyes-train.npz` and runs `python -m gaze.netfit` with an interpreter that has PyTorch: the
+  receiver passes the speech worker's (`DAYCUBE_TORCH_PYTHON`). It trains on the processor at idle
+  priority, never on the GPU; on two cores 336 clicks take about 20 seconds. The tracker's own
+  environment stays without PyTorch: it runs the trained network in numpy, its batch norms folded
+  into the convolutions (`tests/test_eyes.py` checks it against PyTorch to 1e-4).
+- **The gate.** The network is used only if, on the held-out clicks, its median error is 3% under
+  both the error each click had when it was made (the model then in use, which had not seen it)
+  and the calibration's, and under half the fixed guess's. While it is in use each click records
+  the ridge's error beside the network's; if over 100 clicks the network is not ahead, it is
+  dropped until the next training. The ridge keeps learning underneath.
+- **Report.** The tracker's report carries `eye_network`: pictures kept, whether a trainer is
+  available, the last training's held-out errors and outcome, and the live network-against-ridge
+  medians.
+
 ## Run it
 
 ```powershell

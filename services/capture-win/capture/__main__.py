@@ -131,6 +131,17 @@ def run(args: argparse.Namespace) -> None:
         doing, problem = doing_box(receiver)
         if doing is None:
             log.warning("no Alt+Shift+N box: %s", problem)
+    if args.receive and not args.no_inputs:
+        from .buddy import start as buddy_box
+
+        _box, problem = buddy_box(receiver)
+        if problem:
+            log.warning("no Alt+Shift+A buddy box: %s", problem)
+    microphone = None
+    if args.receive and not args.no_microphone:
+        from .microphone import start as listen
+
+        receiver.microphone = microphone = listen(receiver, settings.vault_root)  # only while switched on
     updater = None
     if args.receive and settings.auto_restart:
         from .api import CODE
@@ -155,6 +166,9 @@ def run(args: argparse.Namespace) -> None:
             speech.stop()
         if receiver.screen is not None:
             receiver.screen.stop()
+        if microphone is not None:
+            microphone.stop()
+            microphone.join(30)  # an open recording is closed and kept
         log.info("receiver stopped")
 
 
@@ -173,6 +187,39 @@ def import_phone(args: argparse.Namespace) -> None:
 
 def screen_file(vault_root: Path) -> Path:
     return vault_root / "capture" / "screen.json"
+
+
+def microphone(args: argparse.Namespace) -> None:
+    """Switch the desk microphone on or off, or pick its device; a running receiver picks the
+    change up within seconds. Without a state, print the setting and the input devices."""
+    import json
+
+    from ingest.vault import atomic_text
+
+    from .microphone import SETTINGS
+    from .microphone import settings as current_settings
+
+    vault_root = Settings().vault_root
+    current = current_settings(vault_root)
+    if args.state is not None:
+        current["enabled"] = args.state == "on"
+    if args.device is not None:
+        current["device"] = args.device or None
+    if args.state is not None or args.device is not None:
+        (vault_root / SETTINGS).parent.mkdir(parents=True, exist_ok=True)
+        atomic_text(vault_root / SETTINGS, json.dumps(current) + "\n")
+    on = "on" if current.get("enabled") else "off"
+    device = current.get("device") or "Windows' default input"
+    print(f"Desk microphone: {on}, device: {device}.")
+    try:
+        import sounddevice as sd  # type: ignore[import-not-found]
+
+        default = sd.default.device[0]
+        for index, device in enumerate(sd.query_devices()):
+            if device["max_input_channels"] > 0:
+                print(f"  {'*' if index == default else ' '} {device['name']}")
+    except Exception as error:  # noqa: BLE001 - the setting is written either way
+        print(f"  input devices not listed: {error}")
 
 
 def screen(args: argparse.Namespace) -> None:
@@ -468,6 +515,9 @@ def main(argv: list[str] | None = None) -> None:
         "--no-inputs", action="store_true",
         help="Do not count typing and mouse input, and no Alt+Shift+N doing-now box",
     )  # fmt: skip
+    start.add_argument(
+        "--no-microphone", action="store_true", help="Do not listen to the desk microphone, even when switched on"
+    )
     start.add_argument("--port", type=int, default=PORT, help=argparse.SUPPRESS)
     start.set_defaults(handler=run)
 
@@ -502,6 +552,13 @@ def main(argv: list[str] | None = None) -> None:
     count = commands.add_parser("inputs", help="Print typing and mouse counts for a while (Windows), to check them")
     count.add_argument("--seconds", type=float, default=30.0)
     count.set_defaults(handler=inputs)
+
+    mic = commands.add_parser(
+        "mic", help="Turn the desk microphone on or off (it listens only while you are at the computer)"
+    )
+    mic.add_argument("state", nargs="?", choices=["on", "off"])
+    mic.add_argument("--device", help="Listen to the input device whose name holds this (default: Windows' default)")
+    mic.set_defaults(handler=microphone)
 
     read = commands.add_parser(
         "screen", help="Turn reading the window under your gaze (any app) on or off, or never read an app"

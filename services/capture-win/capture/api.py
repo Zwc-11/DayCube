@@ -132,6 +132,8 @@ class Receiver:
         self.inputs: Any = None
         self.inputs_problem: str | None = "not started"
         self.doing: Any = None  # the Alt+Shift+N box (doingnow.py)
+        self.buddy: Any = None  # the Alt+Shift+A buddy box (buddy.py)
+        self.microphone: Any = None  # the desk microphone (microphone.py), started by `python -m capture run`
         self.updater: Any = None  # restarts on the checkout's new code when you are away (update.py)
         self.watched_at = -1e9  # when the extension last asked for the live point
         # The gaze ring's path, for doctor: when live points arrived, when the page asked, and
@@ -245,6 +247,11 @@ class Receiver:
                 "last": self.last.get("doing"),
             },
             "update": self.updater.state() if self.updater is not None else {"running": False},
+            "microphone": self.microphone.state() if self.microphone is not None else {"running": False},
+            "buddy": {
+                **(self.buddy.state() if self.buddy is not None else {"running": False}),
+                "last": self.last.get("buddy"),
+            },
             "capabilities": ["browser", "gaze", "attention"] + (["screen"] if self.screen is not None else []),
         }
 
@@ -420,6 +427,58 @@ class Receiver:
             self.vault.append_lines(self.vault.root / "capture" / self._day(moment) / "doing.jsonl", [record])
             self.last["doing"] = datetime.now(UTC).isoformat()
         return record
+
+    def buddy_screen(self) -> tuple[Any, tuple[float, float] | None]:
+        """What is on screen for the buddy (``ingest.buddy.Screen``: the page or window the eyes
+        were last placed on, its paragraphs, the one being read) and where the eyes are (fractions
+        of the monitor), or an empty screen while paused."""
+        from ingest.buddy import Screen
+
+        at = self.gaze_now(10.0)
+        with self.lock:
+            a = self.attention
+            front = a.front or a.fronts.get(a.focused)  # where the eyes were placed, else the focused tab
+            if self.paused or front is None:
+                return Screen(), at
+            around = []
+            for block in front.blocks:
+                cached = a.texts.get((front.doc, block.id))
+                if cached and cached[1].strip():
+                    around.append(cached[1].strip())
+            reading = a.reading or {}
+            focus_id = a.run.block if a.run is not None and a.run.doc == front.doc else None
+            if focus_id is None and reading.get("doc") == front.doc:
+                focus_id = reading.get("block")
+            cached = a.texts.get((front.doc, focus_id)) if focus_id else None
+            return Screen(front.title, front.url, cached[1].strip() if cached else "", around), at
+
+    def buddy_ask(self, question: str, screen: Any) -> dict:
+        """The buddy's answer to ``question`` about ``screen`` (``ingest.buddy.answer``), kept in
+        ``capture/<date>/buddy.jsonl``; nothing while paused."""
+        from ingest.buddy import answer, record
+        from ingest.integrations.models import language_model
+        from ingest.store import LifeStore
+
+        asked = datetime.now(UTC).astimezone(self.zone)
+        with self.lock:
+            if self.paused:
+                return {"answer": "Recording is paused: the buddy answers nothing and keeps nothing.",
+                        "mode": "paused", "cites": []}  # fmt: skip
+        model, _why = language_model(Settings().buddy_llm, "DAYCUBE_BUDDY_LLM")
+
+        def log_send(entry: dict) -> None:
+            self.vault.append_lines(
+                self.vault.root / "capture" / "buddy-sends.jsonl", [{"t": asked.isoformat(), **entry}]
+            )
+
+        store = LifeStore(self.vault, zone=self.zone.key)
+        reply = answer(question, screen, store, model, now=asked, log_send=log_send)
+        with self.lock:
+            if not self.paused:
+                path = self.vault.root / "capture" / self._day(asked) / "buddy.jsonl"
+                self.vault.append_lines(path, [record(asked, reply)])
+                self.last["buddy"] = datetime.now(UTC).isoformat()
+        return reply
 
     def gaze_now(self, fresh_s: float) -> tuple[float, float] | None:
         """Where the eyes are now, in fractions of the tracker's monitor, corrected by clicks like
@@ -630,6 +689,18 @@ def create_capture_app(
         if record is None:
             raise HTTPException(409, "Recording is paused")
         return record
+
+    @app.post("/buddy/ask", dependencies=[Depends(authorize)])
+    def buddy_ask(body: dict[str, Any] = Body(...)) -> dict:
+        """Ask the buddy about what is on screen now (as Alt+Shift+A does): its answer and what it cites."""
+        question = body.get("question")
+        if not isinstance(question, str) or not question.strip():
+            raise HTTPException(422, "question: a non-empty line")
+        screen, _ = receiver.buddy_screen()
+        reply = receiver.buddy_ask(question, screen)
+        if reply.get("mode") == "paused":
+            raise HTTPException(409, "Recording is paused")
+        return reply
 
     @app.post("/events", dependencies=[Depends(authorize)])
     def events(records: list[dict[str, Any]] = Body(...)) -> dict:

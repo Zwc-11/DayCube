@@ -260,6 +260,8 @@ class Tracker:
         self.overlay: Any = None
         # Learning from clicks (gaze.learn): the frames before each click, and the click.
         self.learner = learner
+        if learner is not None and hasattr(estimator, "keep_crops"):
+            estimator.keep_crops = True  # pictures of the eyes with clicks, for the eye network (gaze.eyes)
         # None, not the model's version: an update loaded at start (gaze.learn) is recorded as
         # applied on the first frame too, or doctor waits for one until the next fit.
         self._model_version: int | None = None
@@ -522,6 +524,12 @@ class Tracker:
                     self.learner.maybe_tune(now)  # its own process, at idle priority
                 except Exception:  # noqa: BLE001 - tuning must never stop tracking
                     log.exception("starting tuning failed")
+                try:
+                    maybe_net = getattr(self.learner, "maybe_net", None)
+                    if maybe_net is not None:
+                        maybe_net(now)  # the eye network: its own process too
+                except Exception:  # noqa: BLE001 - the network must never stop tracking
+                    log.exception("training the eye network failed")
             reason = self._reason(now)
             if reason != self.hold:
                 log.info("tracking %s", f"held: {reason}" if reason else "resumed")
@@ -593,7 +601,11 @@ class Tracker:
             ):
                 self._prediction_input = np.empty((1, values.size), dtype=values.dtype)
             self._prediction_input[0] = values
-            x, y = (float(v) for v in self.estimator.predict(self._prediction_input)[0])
+            eyes = getattr(self.estimator, "last_crops", None)
+            if eyes is not None and getattr(self.estimator, "net", None) is not None:
+                x, y = (float(v) for v in self.estimator.predict(self._prediction_input, crops=eyes[None])[0])
+            else:
+                x, y = (float(v) for v in self.estimator.predict(self._prediction_input)[0])
             predicted = self.timer()
             self._applied(now)
             # A gaze ray that never meets the screen's plane (a bad frame's landmarks) is nan,
@@ -602,7 +614,10 @@ class Tracker:
             if math.isfinite(x) and math.isfinite(y):
                 outcome = "gaze"
                 if self.learner is not None:
-                    self.learner.frame(now, values, x, y)
+                    if eyes is None:
+                        self.learner.frame(now, values, x, y)
+                    else:
+                        self.learner.frame(now, values, x, y, eyes)
                 self._gaze(now, x, y)
                 if values.ndim == 1:
                     self.drift.add(now, self.stabilizer.since, x, y, values)

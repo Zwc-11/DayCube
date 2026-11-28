@@ -23,7 +23,7 @@ NUMBERS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5
 
 READ = ("web.read", "web.dwell", "web.look", "ocr.block", "screen.read", "screen.page")
 KINDS: list[tuple[str, tuple[str, ...], str]] = [
-    (r"\b(?:search(?:ed|es|ing)?|googled|looked up)\b(?: for)?", ("web.search",), "searches"),
+    (r"\b(?:search(?:ed|es|ing)?|googled|looked up)\b(?: for)?|(?<=\bi )google\b", ("web.search",), "searches"),
     (r"\b(?:read|reading)\b", READ, "reading"),
     (r"\b(?:stared at|stuck on|stayed on|dwell(?:ed)?)\b", ("web.dwell",), "long looks"),
     (r"\b(?:clicked|click(?:s)?)\b(?: on)?", ("web.click",), "clicks"),
@@ -31,6 +31,7 @@ KINDS: list[tuple[str, tuple[str, ...], str]] = [
     (r"\b(?:watched|watching|videos?|listened to)\b", ("web.media", "web.visit"), "media"),
     (r"\b(?:visited|opened|browsed)\b", ("web.visit", "place.visit", "screen.page", "screen.app"), "visits"),
     (r"\b(?:apps?|programs?|worked in)\b", ("screen.app",), "apps"),
+    (r"\b(?:asked (?:the )?)?buddy\b", ("buddy.ask",), "questions to the buddy"),
     (r"\b(?:said|talked about|discussed|mentioned|conversation)\b", ("said.quote", "moment.audio"), "conversations"),
 ]
 SITES = {
@@ -143,20 +144,9 @@ def _parse(question: str, now: datetime) -> Query:
         elif m := take(r"\b(\d{4})-(\d{2})-(\d{2})\b"):
             day = date(int(m[1]), int(m[2]), int(m[3]))
             label = day.isoformat()
-        elif m := take(
-            r"\b(?:on )?(?:(\d{1,2})(?:st|nd|rd|th)? (" + "|".join(x[:3] for x in MONTHS) + r")[a-z]*\.?"
-            r"|(" + "|".join(x[:3] for x in MONTHS) + r")[a-z]*\.? (\d{1,2})(?:st|nd|rd|th)?)(?:,? (\d{4}))?\b"
-        ):
-            month = [x[:3] for x in MONTHS].index((m[2] or m[3]).lower()[:3]) + 1
-            number = int(m[1] or m[4])
-            year = int(m[5]) if m[5] else today.year
-            try:
-                day = date(year, month, number)
-            except ValueError:
-                day = None
-            if day is not None and not m[5] and day > today:
-                day = date(year - 1, month, number)
-            label = day.isoformat() if day else None
+        elif (m := re.search(MONTH_DAY, text, flags=re.IGNORECASE)) and (day := _month_day(m, today)) is not None:
+            take(MONTH_DAY)
+            label = day.isoformat()
         if day is not None:
             window = day_window(day)
             if part := take(r"\b(?:in the |this |that )?(morning|afternoon|evening|night)\b"):
@@ -170,12 +160,15 @@ def _parse(question: str, now: datetime) -> Query:
     if window is not None:
         query.since, query.until = window[0].timestamp(), window[1].timestamp()
         query.labels.append(label or "")
-    # Kinds of record: the first that matches.
-    for pattern, types, name in KINDS:
-        if take(pattern):
-            query.types = types
-            query.labels.append(name)
-            break
+    # Kinds of record: the one named first ("what did I google to convert a file into a pdf" is a
+    # search; "the video I watched" is media), its word taken out of the search.
+    found = [(m.start(), pattern, types, name) for pattern, types, name in KINDS
+             if (m := re.search(pattern, text, flags=re.IGNORECASE))]  # fmt: skip
+    if found:
+        _, pattern, types, name = min(found, key=lambda f: f[0])
+        take(pattern)
+        query.types = types
+        query.labels.append(name)
     # A site: "on YouTube", "in D2L", "on example.com".
     names = sorted(SITES, key=len, reverse=True)
     if m := take(r"\b(?:on|in|from|at) (" + "|".join(re.escape(n) for n in names) + r")\b"):
@@ -186,6 +179,36 @@ def _parse(question: str, now: datetime) -> Query:
         query.labels.append(query.site)
     query.text = " ".join(text.split())
     return query
+
+
+MONTH_DAY = (
+    r"\b(?:on )?(?:(\d{1,2})(?:st|nd|rd|th)? (" + "|".join(x[:3] for x in MONTHS) + r")[a-z]*\.?"
+    r"|(" + "|".join(x[:3] for x in MONTHS) + r")[a-z]*\.? (\d{1,2})(?:st|nd|rd|th)?)(?:,? (\d{4}))?\b"
+)
+UPCOMING_DAYS = 92  # a date without a year up to this far ahead is the coming one
+
+
+def _month_day(m: re.Match, today: date) -> date | None:
+    """The day a "14 December" / "Nov 27, 2026" names, or None when it cannot be a day records
+    were made on: no such date, or one without a year in the next ``UPCOMING_DAYS`` ("when does
+    my train on December 14 leave", asked on the 21st, is about the coming 14th, so the words
+    stay in the search). A date further ahead without a year is last year's ("December 25" asked
+    in January)."""
+    month = [x[:3] for x in MONTHS].index((m[2] or m[3]).lower()[:3]) + 1
+    number = int(m[1] or m[4])
+    year = int(m[5]) if m[5] else today.year
+    try:
+        day = date(year, month, number)
+    except ValueError:
+        return None
+    if not m[5] and day > today:
+        if (day - today).days <= UPCOMING_DAYS:
+            return None
+        try:
+            day = date(year - 1, month, number)
+        except ValueError:  # 29 February
+            return None
+    return day
 
 
 def _last(today: date, weekday: int, include_today: bool) -> date:

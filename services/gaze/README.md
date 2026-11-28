@@ -64,8 +64,11 @@ alone: their ratio over the last 300 clicks is the live loss ratio (in the track
 fitted and when the first frame used it. Clicks are kept in `vault/calibration/clicks.jsonl` as
 numbers (head pose, eye measurements, the pixel clicked, both errors, the model version), lines read
 in `lines.jsonl`, fits, updates and tunings in `learning.jsonl`, the tuned settings in
-`gaze-tuned.json`, and what was learned in `gaze-learned.json`, for the current
-calibration only.
+`gaze-tuned.json`, what was learned in `gaze-learned.json`, each click's two 60×36 grey eye
+pictures in `eyes.u8` and the eye network trained on them (`gaze/netfit.py`, run with an
+interpreter that has PyTorch; used only while it beats the ridge on clicks it never saw:
+[docs/gaze-training.md](../../docs/gaze-training.md#in-the-tracker)) in `gaze-net.npz`, for the
+current calibration only.
 
 The webcam is released while recording is paused, the session is locked, another app uses the
 camera, or you are away.

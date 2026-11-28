@@ -36,7 +36,15 @@ from urllib.parse import urlsplit
 from ..time import instant
 from ..vault import Record, Vault, file_stamp, stored, text_lines
 
-LOGS = ("browser.jsonl", "blocks.jsonl", "gaze.jsonl", "attention.jsonl", "reading.jsonl", "windows.jsonl")
+LOGS = (
+    "browser.jsonl",
+    "blocks.jsonl",
+    "gaze.jsonl",
+    "attention.jsonl",
+    "reading.jsonl",
+    "windows.jsonl",
+    "buddy.jsonl",
+)
 MIN_VISIT_S = 3.0  # shorter spans in front are tab flipping, not visits
 MERGE_GAP_S = 60.0  # the same page back in front within this long continues the visit
 LOOK_S = 3.0  # gaze on a block this long (without a line-by-line read) is a look worth keeping
@@ -222,6 +230,7 @@ class CaptureDay:
     media: list[Record] = field(default_factory=list)
     pages: list[Record] = field(default_factory=list)  # navigations, with how each was reached
     apps: list[AppSpan] = field(default_factory=list)  # apps other than the browser in front
+    asks: list[Record] = field(default_factory=list)  # questions to the buddy and its answers (buddy.jsonl)
     # Of the blocks the day's looks and dwells name: (doc, block) -> (tag, text), and doc -> (url, title).
     texts: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
     docs: dict[str, tuple[str, str]] = field(default_factory=dict)
@@ -261,6 +270,7 @@ def read_capture(vault: Vault, day: str) -> CaptureDay:
     out.media = _media(browser)
     out.reads = [r for r in _records(folder / "reading.jsonl") if r.get("kind") == "read"]
     out.looks = _looks(fixations, out)
+    out.asks = [r for r in _records(folder / "buddy.jsonl") if r.get("question") and r.get("t")]
     windows = sorted(_records(folder / "windows.jsonl"), key=lambda r: instant(r["t"]))
     if windows:
         # The last thing heard that day closes the app in front at the end.
@@ -515,5 +525,10 @@ def capture_units(vault: Vault, day: str, capture: CaptureDay | None = None) -> 
         spent = f"{minutes:.0f} min" if minutes >= 1 else f"{a.seconds:.0f} s"
         units.append(_unit(day, a.t0, a.t1, "screen.app", f"Used {app_name(a.app)} for {spent}" + (f": {a.title}" if a.title else ""),
                            f"capture:app:{a.first_id}", log + "windows.jsonl"))  # fmt: skip
+    for n, q in enumerate(c.asks):
+        # Found by what was asked, and by the answer, marked as the buddy's (not something read).
+        answer = f" · the buddy answered: {q['answer']}" if q.get("answer") else ""
+        units.append(_unit(day, q["t"], None, "buddy.ask", f"Asked the buddy: {q['question']}{answer}",
+                           f"capture:buddy:{q.get('id') or n}", log + "buddy.jsonl"))  # fmt: skip
     units.sort(key=lambda u: (instant(u["t"]), u["type"], u["evidence_id"]))
     return units

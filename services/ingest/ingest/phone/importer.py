@@ -170,6 +170,12 @@ def _days(t0: float, t1: float, zone: ZoneInfo) -> list[str]:
     return [(first + timedelta(days=k)).isoformat() for k in range((last - first).days + 1)]
 
 
+def keep_sound(vault: Vault, path: Path, device: str, start: datetime, say: Any = print) -> dict:
+    """Keep a recording of sound of the day that began at ``start`` (the desk microphone's:
+    ``capture/microphone.py``) as the app's hours are kept, and queue its conversations job."""
+    return _hour(vault, voice.read(path, start=start), device, say)
+
+
 def _hour(vault: Vault, audio: voice.Audio, device: str, say: Any) -> dict:
     """Keep sound of the day (the app's hour, a recorder's long file) and queue the job that finds
     the conversations in it."""
@@ -198,6 +204,9 @@ def add_talks(vault: Vault, inputs: dict, spans: list[list[float]], say: Any = p
 
     source = vault.root / inputs["audio"]
     start = datetime.fromisoformat(inputs["t0"])
+    # sources/audio/<device>/: the desk microphone's, or the phone app's (and a recorder's) hours
+    kind, who = ("desk-microphone", "the desk microphone") if source.parent.name == "desk" else (
+        "daycube-capture", "DayCube Capture")  # fmt: skip
     zone_name = Settings().timezone
     zone = ZoneInfo(zone_name)
     by_day: dict[str, list[Moment]] = defaultdict(list)
@@ -212,7 +221,7 @@ def add_talks(vault: Vault, inputs: dict, spans: list[list[float]], say: Any = p
                  "-i", str(source), "-c", "copy", "-map_metadata", "-1", str(target)],
                 check=True, capture_output=True, timeout=600,
             )  # fmt: skip
-            return {"kind": "audio", "audio": target.name, "stamped": "the recording's start (DayCube Capture), plus the offset",
+            return {"kind": "audio", "audio": target.name, "stamped": f"the recording's start ({who}), plus the offset",
                     "clip": {"of": inputs["audio"], "start_s": round(a, 3), "end_s": round(b, 3)}}  # fmt: skip
 
         minutes = (b - a) / 60
@@ -225,7 +234,7 @@ def add_talks(vault: Vault, inputs: dict, spans: list[list[float]], say: Any = p
                 f"Conversation · {minutes:.0f} min" if minutes >= 1 else "Conversation",
                 60.0,
                 write,
-                source={"kind": "daycube-capture", "ref": f"daycube-capture:{source.name}@{a:.0f}"},
+                source={"kind": kind, "ref": f"{kind}:{source.name}@{a:.0f}"},
                 file={"name": f"{source.name}@{a:.1f}-{b:.1f}", "bytes": source.stat().st_size},
             )  # fmt: skip
         )

@@ -8,6 +8,7 @@ and stops it on exit, so one autostart entry covers both.
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 import sys
 import threading
@@ -61,7 +62,7 @@ class GazeSupervisor(threading.Thread):
                 flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
                 self.process = subprocess.Popen(
                     self.command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    creationflags=flags,
+                    creationflags=flags, env=tracker_environment(),
                 )  # fmt: skip
             except OSError as error:
                 log.error("eye tracker failed to start: %s", error)
@@ -100,6 +101,15 @@ class GazeSupervisor(threading.Thread):
                 process.wait(5)
             except subprocess.TimeoutExpired:
                 process.kill()
+
+
+def tracker_environment() -> dict[str, str]:
+    """The tracker's environment: this one, and where an interpreter with PyTorch is (the speech
+    worker's), which trains the eye network on the clicks' eye pictures (gaze.netfit)."""
+    env = dict(os.environ)
+    if "DAYCUBE_TORCH_PYTHON" not in env and (python := speech_python()) is not None:
+        env["DAYCUBE_TORCH_PYTHON"] = str(python)
+    return env
 
 
 def speech_python(root: Path = PROJECT_ROOT) -> Path | None:

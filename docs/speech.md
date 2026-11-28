@@ -112,6 +112,28 @@ on the CPU and without waiting for the GPU, then:
 The receiver, the vault's one writer of days, makes each span a talk moment (`ingest/phone/importer.py`
 `add_talks`) and queues its `speech` job.
 
+## The desk microphone (`services/capture-win/capture/microphone.py`)
+
+The receiver can listen to the computer's microphone the same way, so what is said at the desk
+joins the day as the phone's hours do:
+
+- **When.** Only while it is switched on (`python -m capture mic on`; `--device <part of a name>`
+  picks a device, else Windows' default input) and you are at the computer: not paused, and not
+  away (no input and no gaze for five minutes, or the lock screen). Otherwise the microphone is
+  closed, and Windows' own microphone-in-use icon goes away with it.
+- **What opens a recording.** Sound 10 dB over the room's quietest tenth of the last minute (and
+  above -60 dBFS), or above -30 dBFS whatever the room. It starts 2 s before that sound; two quiet
+  minutes, an hour, leaving or a pause close it. A recording with under 8 s of such sound is
+  dropped. This is a loudness gate, not a speech detector: typing or music can open a recording,
+  and the `conversations` job's speech detector then finds nothing in it.
+- **What is kept.** A closed recording becomes `sources/audio/desk/<UTC start>.m4a` (16 kHz mono
+  AAC, 32 kbps: about 14 MB an hour) and a `conversations` job, then talk moments and their
+  `speech` jobs as above. While open, its samples are in `vault/capture/microphone/`; a recording a
+  crash left there is kept at the next start.
+- **Others.** Anyone talking near the desk is recorded too. Tell them, or pause.
+- **Checks.** `doctor` shows `desk microphone: listening on <device> while you are here` (or
+  recording since, off, away) with the recordings kept today; `/status` has `microphone`.
+
 ## What is written
 
 | Path | What |

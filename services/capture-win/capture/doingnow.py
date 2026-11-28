@@ -96,8 +96,10 @@ def ask_apart(timeout_s: float = ANSWER_S) -> str | None:
 class DoingBox(threading.Thread):
     """Waits for the hotkey and opens the box. ``save`` gets each line; ``ask`` shows the box."""
 
+    hotkey_id, key, hotkey, title = HOTKEY_ID, VK_N, "Alt+Shift+N", "doing-now box"
+
     def __init__(self, save: Callable[[str], Any], ask: Callable[[], str | None] = ask_apart) -> None:
-        super().__init__(name="doing-now box", daemon=True)
+        super().__init__(name=self.title, daemon=True)
         self.save, self.ask = save, ask
         self.error: str | None = None
         self.ready = threading.Event()
@@ -111,7 +113,7 @@ class DoingBox(threading.Thread):
         if not self._open.acquire(blocking=False):
             return None
         self.opened += 1
-        thread = threading.Thread(target=self._ask, name="doing-now prompt", daemon=True)
+        thread = threading.Thread(target=self._ask, name=f"{self.title} prompt", daemon=True)
         thread.start()
         return thread
 
@@ -122,7 +124,7 @@ class DoingBox(threading.Thread):
                 self.save(text)
                 self.saved += 1
         except Exception:  # noqa: BLE001 - a failed box must not stop the hotkey
-            log.exception("the doing-now box failed")
+            log.exception("the %s failed", self.title)
         finally:
             self._open.release()
 
@@ -131,7 +133,7 @@ class DoingBox(threading.Thread):
             self._run()
         except Exception as error:  # noqa: BLE001
             self.error = f"{type(error).__name__}: {error}"
-            log.warning("no Alt+Shift+N box: %s", self.error)
+            log.warning("no %s box: %s", self.hotkey, self.error)
         finally:
             self.ready.set()
 
@@ -142,18 +144,18 @@ class DoingBox(threading.Thread):
 
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        if not user32.RegisterHotKey(None, HOTKEY_ID, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_N):
-            raise ctypes.WinError(ctypes.get_last_error())  # 1409: another program has Alt+Shift+N
+        if not user32.RegisterHotKey(None, self.hotkey_id, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, self.key):
+            raise ctypes.WinError(ctypes.get_last_error())  # 1409: another program has the hotkey
         self.thread_id = kernel32.GetCurrentThreadId()
         self.ready.set()
-        log.info("Alt+Shift+N opens the doing-now box")
+        log.info("%s opens the %s", self.hotkey, self.title)
         msg = wintypes.MSG()
         try:
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
+                if msg.message == WM_HOTKEY and msg.wParam == self.hotkey_id:
                     self.on_hotkey()
         finally:
-            user32.UnregisterHotKey(None, HOTKEY_ID)
+            user32.UnregisterHotKey(None, self.hotkey_id)
 
     def stop(self) -> None:
         if self.thread_id is not None:

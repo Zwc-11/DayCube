@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     # up to about 150 of its records (titles, lines read, searches, transcript lines), then the
     # review is checked against them; without it, or when its answer fails twice, a template does.
     summary_llm: str = ""
+    # buddy_llm writes the buddy's answers (ingest/buddy.py, Alt+Shift+A) from the question, the
+    # screen's title, address and up to 4,000 characters of its text, and up to 8 of your records;
+    # each send is logged in vault/capture/buddy-sends.jsonl. Without it the answer is your records.
+    buddy_llm: str = ""
     # Yesterday's review pushed to the phone in the morning (ingest/review/push.py): "", "ntfy" or
     # "telegram". Off by default; what leaves the PC is the headline, three sentences, one change
     # and two items for tomorrow.

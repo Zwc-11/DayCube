@@ -18,6 +18,7 @@ from collections.abc import Hashable, Mapping, Sequence
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from ..index.embed import english_only
 from ..store import LifeStore, cjk
 from ..time import tod
 from ..vault import DaySnapshot, Record
@@ -45,6 +46,16 @@ def _words(text: str) -> list[str]:
     pairs of characters (store/cjk.py), a lone character as itself."""
     words = [part for word in re.findall(r"[^\W_]+", text.casefold(), flags=re.UNICODE) for part in cjk.split(word)]
     return [w for w in words if (len(w) > 1 or cjk.RUN.fullmatch(w)) and w not in STOP_WORDS]
+
+
+def _readable(store: LifeStore, text: str) -> bool:
+    """Whether the meaning model can read the question: an English-only one cannot read a question
+    mostly in Chinese, Japanese or Korean, and its nearest records for one are noise."""
+    embedder = store.embedder
+    if embedder is None or not english_only(embedder.name):
+        return True
+    letters = [c for c in text if not c.isspace()]
+    return not letters or sum(len(run) for run in cjk.RUN.findall(text)) * 2 < len(letters)
 
 
 def retrieve(
@@ -87,7 +98,7 @@ def retrieve(
             # Meaning search reads the question without its filter words, and filters kinds and sites after.
             meaning = [
                 unit for unit, similarity in store.nearest(q.text or question, **scope) if similarity >= MIN_SIMILARITY
-            ]
+            ] if _readable(store, q.text or question) else []  # fmt: skip
             if q.types or q.site:
                 allowed = store.allowed(meaning, types=q.types, site=q.site, db=db)
                 meaning = [unit for unit in meaning if unit in allowed]

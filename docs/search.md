@@ -128,10 +128,10 @@ A question's time, kind and site words narrow the search and are taken out of it
 
 | Words | Filter |
 | --- | --- |
-| today, tonight, yesterday, last night, *N* days ago, on Monday, last Friday, October 22, Oct 22nd, 2026-10-22 | that day (a date ahead of today means last year) |
+| today, tonight, yesterday, last night, *N* days ago, on Monday, last Friday, October 22, Oct 22nd, 2026-10-22 | that day. A date without a year up to 3 months ahead is the coming one: no record can be from then, so its words stay in the search ("when does my train on December 14 leave" finds the booking page's "14 December"); further ahead, last year's ("December 25" asked in January) |
 | morning, afternoon, evening, night after a day; this morning | 5-12, 12-17, 17-24, 18-24 h of it |
 | this week, last week, this month, last month, since Tuesday, past 3 days, past 2 hours | the range up to now |
-| read / searched, googled, looked up / stared at / clicked / copied / watched, videos / visited, opened / said, talked about | reads, dwells, looks, on-screen text and pages read; searches; dwells; clicks; copies; media; visits; conversations |
+| read / searched, googled, did I google, looked up / stared at / clicked / copied / watched, videos / visited, opened / said, talked about / asked the buddy | reads, dwells, looks, on-screen text and pages read; searches; dwells; clicks; copies; media; visits; conversations; questions to the buddy. The kind is the one named first, and only its word leaves the search: "what did I google to convert a file into a pdf" is a search for "video", "in the conversation, what did we say about video" is what was said |
 | on YouTube, in D2L, on Wikipedia, on GitHub, on example.com | records on that site (or its subdomains), through the site's mentions |
 
 "What did I read about hash tables yesterday on Wikipedia" searches for "hash tables" in reads,
@@ -158,7 +158,11 @@ are searched only by questions without filters, since they have no time, kind or
      slice. This costs 64 bytes a unit, 125 MB for a year.
    - The best 40× the wanted count are re-scored by int8 cosine, fetched by primary key.
 
-   Only results with similarity of at least 0.55 count.
+   Only results with similarity of at least 0.55 count. A question mostly in Chinese, Japanese
+   or Korean skips this step while the model is English-only (bge-small-en): its nearest records
+   for such a question are unrelated text in the same script (3 of 7 such questions on a real
+   vault ranked the right record out of the first three because of it; keyword search alone found
+   all 7 in the first three).
 3. **Fusion.** Reciprocal-rank fusion (k = 60). Each keyword hit is weighted by the share of
    the question's words it contains, so a record that shares one common word ("day") cannot tie
    a close meaning match.

@@ -31,6 +31,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -267,6 +268,10 @@ class GazeModel:
         """(n, 2, 3): each eye's gaze direction in camera coordinates, from head rotations
         (n, 3, 3), eye measurements (n, 2, k) and, for weights with head terms, the eyeball
         centres (n, 2, 3)."""
+        return np.matmul(directions(self.eye_xy(R, F, eyes)), R.transpose(0, 2, 1))
+
+    def eye_xy(self, R: np.ndarray, F: np.ndarray, eyes: np.ndarray | None = None) -> np.ndarray:
+        """(n, 2, 2): each eye's direction in the head (x, y components), as the regression gives it."""
         mean, sd, weights = self._stacked()
         k = F.shape[-1]
         Z = (F - mean) / sd
@@ -275,13 +280,16 @@ class GazeModel:
         if weights.shape[1] > 1 + k and eyes is not None and self.pose_ref is not None:
             P = pose_terms(R, eyes, self.pose_ref)  # (n, 6)
             xy = xy + np.einsum("nj,ejc->nec", P, weights[:, 1 + k :])
-        return np.matmul(directions(xy), R.transpose(0, 2, 1))
+        return xy
 
-    def predict_arrays(self, R: np.ndarray, eyes: np.ndarray, F: np.ndarray) -> np.ndarray:
+    def predict_arrays(
+        self, R: np.ndarray, eyes: np.ndarray, F: np.ndarray, xy: np.ndarray | None = None
+    ) -> np.ndarray:
         """Screen pixels (n, 2) from head rotations, eyeball centres (n, 2, 3) and eye measurements:
         each eye's ray met with the screen, the two points averaged (one eye alone when the other's
-        ray misses the screen, nan when both do)."""
-        rays = self.directions_of(R, F, eyes)
+        ray misses the screen, nan when both do). ``xy``: the eyes' directions in the head from
+        elsewhere (the eye network, ``gaze.eyes``) instead of the regression's."""
+        rays = self.directions_of(R, F, eyes) if xy is None else np.matmul(directions(xy), R.transpose(0, 2, 1))
         s = self.screen
         n = s.normal
         # Each eye's ray met with the screen's plane: k along the ray, only in front of the eye.
@@ -582,6 +590,11 @@ class HeadEstimator:
         self.calibrated_head: tuple[np.ndarray, np.ndarray] | None = None  # mean (R, t) while calibrating
         self.last: Head | None = None
         self.timing: tuple[float, float] | None = None  # the last frame's (landmarks, model) ms
+        # Pictures of the eyes (gaze.eyes), cut from each frame while learning wants them: for the
+        # clicks they go with, and for the eye network when it is in use (``net``).
+        self.keep_crops = False
+        self.last_crops: np.ndarray | None = None
+        self.net: Any = None
 
     def measure(self, face: Face) -> Head:
         if self._poser is None or (self._poser.camera.cx, self._poser.camera.cy) != (
@@ -614,6 +627,14 @@ class HeadEstimator:
             self.timing = None
             return None, False
         self.last = self.measure(face)
+        self.last_crops = None
+        if self.keep_crops and frame is not None:
+            import cv2
+
+            from .eyes import crop
+
+            gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            self.last_crops = crop(gray, face.points)
         out = pack(self.last), self._blinks(face.points)
         self.timing = ((found - started) * 1000, (time.perf_counter() - found) * 1000)  # landmarks, model
         return out
@@ -625,11 +646,16 @@ class HeadEstimator:
         u, _, vt = np.linalg.svd(Rs)
         self.calibrated_head = (u @ vt, np.array([h.t for h in heads]).mean(0))
 
-    def predict(self, X: np.ndarray) -> np.ndarray:
+    def predict(self, X: np.ndarray, crops: np.ndarray | None = None) -> np.ndarray:
+        """Screen pixels for frame vectors; with the eyes' pictures (n, 2, H, W) and an eye network
+        in use (``net``), the network gives the eyes' directions in the head instead of the ridge."""
         X = np.atleast_2d(np.asarray(X, dtype=float))
-        return self.model.predict_arrays(
-            X[:, :9].reshape(-1, 3, 3), X[:, 12:18].reshape(-1, 2, 3), X[:, 18:].reshape(-1, 2, FEATURES)
-        )
+        R, eyes, F = X[:, :9].reshape(-1, 3, 3), X[:, 12:18].reshape(-1, 2, 3), X[:, 18:].reshape(-1, 2, FEATURES)
+        net = self.net
+        if net is not None and crops is not None:
+            pairs = np.asarray(crops).reshape(len(X), 2, *np.shape(crops)[-2:])
+            return self.model.predict_arrays(R, eyes, F, net.directions(pairs, F, R, eyes))
+        return self.model.predict_arrays(R, eyes, F)
 
     @staticmethod
     def mirrored(X: np.ndarray, targets_px: np.ndarray) -> bool:

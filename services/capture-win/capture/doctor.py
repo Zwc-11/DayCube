@@ -169,6 +169,35 @@ def _learning(gaze: dict) -> list[tuple[str, str, str]]:
     )]  # fmt: skip
 
 
+def _eye_network(gaze: dict) -> list[tuple[str, str, str]]:
+    """The eye network trained on the clicks' eye pictures (services/gaze/gaze/eyes.py), from the
+    tracker's report; older trackers report none."""
+    net = (gaze.get("learning") or {}).get("eye_network") if gaze.get("tracking") else None
+    if not net:
+        return []
+    pictures, needs = net.get("pictures", 0), net.get("needs", 300)
+    last, live = net.get("last") or {}, net.get("live") or {}
+    if net.get("in_use"):
+        detail = "in use"
+        if live:
+            detail += (
+                f": last {live['clicks']} clicks {live['network_px']} px against the ridge's {live['ridge_px']} px"
+            )
+        return [(PASS, "eye network", detail)]
+    if net.get("trainer") is None:
+        return [(WARN if pictures >= needs else INFO, "eye network", f"{pictures} clicks with eye pictures; it trains "
+                 "with the speech pack's PyTorch, which is not installed (tools window: Doctor and GPU packs)")]  # fmt: skip
+    if pictures < needs:
+        return [(INFO, "eye network", f"{pictures} of {needs} clicks with eye pictures before the first training")]
+    if net.get("training"):
+        return [(INFO, "eye network", "training now (on the processor, idle priority)")]
+    errors = last.get("error_px") or {}
+    outcome = last.get("outcome") or "not trained yet"
+    if errors:
+        outcome += f": {errors.get('network')} px against {errors.get('in_use')} px in use on held-out clicks"
+    return [(INFO, "eye network", outcome)]
+
+
 def _drift(gaze: dict) -> list[tuple[str, str, str]]:
     """Whether the gaze slides while the eyes rest, and what slides with it (services/gaze/gaze/drift.py)."""
     drift = gaze.get("drift") if gaze.get("tracking") else None
@@ -223,6 +252,24 @@ def _no_gaze(gaze: dict) -> list[tuple[str, str, str]]:
         share = 1 - (closed or 0) - (missed or 0)
         out.append((PASS, "gaze from the face", f"{share:.0%} of frames with a face give a gaze point"))
     return out
+
+
+def _microphone(status: dict) -> list[tuple[str, str, str]]:
+    """The desk microphone (microphone.py; older receivers have none)."""
+    mic = status.get("microphone")
+    if not mic or not mic.get("running"):
+        return []
+    state, device = mic.get("state"), mic.get("device") or "the default input"
+    kept = f"{mic.get('kept_today', 0)} recordings kept today ({(mic.get('kept_today_s') or 0) / 60:.0f} min)"
+    if mic.get("error"):
+        return [(WARN, "desk microphone", f"{state} on {device}: {mic['error']}; {kept}")]
+    if state == "off":
+        return [(INFO, "desk microphone", "off (python -m capture mic on)")]
+    if state == "recording":
+        return [(PASS, "desk microphone", f"recording on {device} since {mic['recording_since'][11:16]} UTC; {kept}")]
+    if state == "listening":
+        return [(PASS, "desk microphone", f"listening on {device} while you are here; {kept}")]
+    return [(INFO, "desk microphone", f"{state}: not listening; {kept}")]
 
 
 def _inputs(status: dict) -> list[tuple[str, str, str]]:
@@ -637,6 +684,7 @@ def checks(status: dict | None, vault: Path, zone: ZoneInfo, now: datetime, auto
 
     out += _screen(status)
     out += _inputs(status)
+    out += _microphone(status)
 
     saved = _calibration(vault)
     model = (saved or {}).get("model") or gaze.get("model")
@@ -671,6 +719,7 @@ def checks(status: dict | None, vault: Path, zone: ZoneInfo, now: datetime, auto
             out.append((WARN, "calibration", "the tracker still uses the calibration from before: " + RESTART))
 
     out += _learning(gaze)
+    out += _eye_network(gaze)
     out += _drift(gaze)
     if gaze.get("tracking") and gaze.get("learning"):
         out += _tuning(vault)

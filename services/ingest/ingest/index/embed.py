@@ -34,6 +34,13 @@ DEFAULT_MODEL = "BAAI/bge-small-en-v1.5"
 QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
 
+def english_only(model: str) -> bool:
+    """Whether a model reads English alone (bge ``-en``): its similarities on Chinese, Japanese or
+    Korean text are noise. On the 7 mostly-Chinese questions of two 30-question sets on a real
+    vault, bge-small-en's nearest records were unrelated Chinese text for 3 of them."""
+    return "-en-" in model.casefold() or model.casefold().endswith("-en")
+
+
 class Embedder(Protocol):
     name: str
 

@@ -25,7 +25,8 @@ dependencies = [
 desktop = ["fastembed>=0.7,<1"]
 windows = [
   "pywin32>=308; sys_platform == 'win32'", "psutil>=6,<8", "mss>=10,<11",
-  "pillow>=11,<13", "pystray>=0.19,<1", "pynput>=1.8,<2"
+  "pillow>=11,<13", "pystray>=0.19,<1", "pynput>=1.8,<2",
+  "sounddevice>=0.5,<0.6",  # the desk microphone (capture/microphone.py): PortAudio, MIT
 ]
 ocr = ["rapidocr-onnxruntime>=1.4,<2", "rapidfuzz>=3,<4"]
 
