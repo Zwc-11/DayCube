@@ -10,6 +10,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -142,11 +143,14 @@ class StandIn:
     def __init__(self, walk: Walk) -> None:
         self.walk, self.rng, self.windows = walk, np.random.default_rng(7), []
         self.steps: list[tuple[str, int, int]] = []  # as ``convert`` told them
+        self.margins: list[tuple[float, float]] = []  # per picture identified: the best and second-best distance
         self.signatures = signature(walk.frames)
 
     def identify(self, pictures: np.ndarray) -> np.ndarray:
         seen = signature(pictures)
-        return np.array([int(np.argmin(((self.signatures - s) ** 2).sum(1))) for s in seen])
+        distances = [((self.signatures - s) ** 2).sum(1) for s in seen]
+        self.margins += [tuple(map(float, np.sort(d)[:2])) for d in distances]
+        return np.array([int(np.argmin(d)) for d in distances])
 
     def see(self, pictures: np.ndarray) -> dict[str, np.ndarray]:
         ks = self.identify(pictures)
@@ -175,10 +179,14 @@ def convert_walk(folder: Path, walk: Walk, **video: object) -> tuple[Path, dict,
     encode(walk.frames, folder / "walk.mp4", **video)
     stand_in = StandIn(walk)
     out = folder / "capture"
-    meta = run.convert(
-        folder / "walk.mp4", out, see=stand_in.see, metric=stand_in.metric, say=lambda _: None,
-        step=lambda *told: stand_in.steps.append(told),
-    )  # fmt: skip
+    try:
+        meta = run.convert(
+            folder / "walk.mp4", out, see=stand_in.see, metric=stand_in.metric, say=lambda _: None,
+            step=lambda *told: stand_in.steps.append(told),
+        )  # fmt: skip
+    except Exception as error:
+        error.add_note(context(folder, stand_in))
+        raise
     return out, meta, stand_in
 
 
@@ -195,20 +203,96 @@ def rigid(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return R, cb - ca @ R.T
 
 
+def context(folder: Path, stand_in: StandIn, meta: dict | None = None, odo: dataset.Odometry | None = None) -> str:
+    """What differs between machines, in lines, for the message of a failed assert: FFmpeg, the video as it
+    decodes, the keyframes picked and how surely the stand-ins identified them, and (with ``odo``) where the
+    cameras' up went. Each part that cannot be had says why instead of raising."""
+    lines: list[str] = []
+
+    def part(name: str, make: Callable[[], str]) -> None:
+        try:
+            lines.append(f"{name}: {make()}")
+        except Exception as error:
+            lines.append(f"{name}: unavailable ({type(error).__name__}: {error})")
+
+    video = folder / "walk.mp4"
+    fps = min(run.SCAN_FPS, FPS)
+    info = None
+
+    def ffmpeg() -> str:
+        return subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout.splitlines()[0]
+
+    def describe() -> str:
+        nonlocal info
+        info = keyframes.describe(video)
+        return f"{info.w}x{info.h} at {info.fps} fps, {info.duration:.2f} s (the walk: {FRAMES} frames at {FPS})"
+
+    def decoded() -> str:
+        assert info is not None
+        n = sum(1 for _ in keyframes.frames(video, fps, info.w, info.h))
+        return f"{n} frames at {fps} fps (the walk has {FRAMES})"
+
+    def picked() -> str:
+        order = stand_in.keyframes()
+        return f"{len(order)} identified in order {order.tolist()}, strictly increasing: {bool((np.diff(order) > 0).all())}"
+
+    def windows() -> str:
+        return "; ".join(str(w.tolist()) for w in stand_in.windows)
+
+    def margin() -> str:
+        gaps = [f"{best:.0f}/{second:.0f}" for best, second in stand_in.margins]
+        worst = min((second - best) / max(second, 1e-9) for best, second in stand_in.margins)
+        return f"best/second signature distance per picture {gaps}; smallest relative gap {worst:.3f}"
+
+    def chosen() -> str:
+        return f"capture.json keyframes {meta['keyframes']}, metres_per_unit {meta['metres_per_unit']}"
+
+    def tilt() -> str:
+        order = stand_in.keyframes()
+        truth = stand_in.walk.c2w[order].copy()
+        truth[:, :3, 1:3] *= -1  # OpenGL, as the odometry
+        U, _, Vt = np.linalg.svd(sum(b[:3, :3] @ a[:3, :3].T for a, b in zip(truth, odo.c2w, strict=True)))
+        fit = U @ np.diag([1.0, 1.0, np.sign(np.linalg.det(U @ Vt))]) @ Vt
+        angle = lambda a, b: np.degrees(np.arccos(np.clip((a * b).sum(-1), -1, 1)))  # noqa: E731
+        y_off = angle(odo.c2w[:, :3, 1], truth[:, :3, 1] @ fit.T)  # each camera's y against the truth's, after the fit
+        seen_up = settle.up_axis(
+            odo.c2w * np.array([1, -1, -1, 1])
+        )  # the odometry in OpenCV axes, as ``convert`` met it
+        truth_up = settle.up_axis(stand_in.walk.c2w[order])
+        return (f"up_axis alone: the odometry's {angle(seen_up, np.array([0.0, 1.0, 0.0])):.2f} deg from y, the truth's "
+                f"{angle(truth_up, np.array([0.0, 1.0, 0.0])):.2f} deg from the true up {np.array([0, 1, 0]).tolist()}; "
+                f"cameras' y off the truth after the fit: median {np.median(y_off):.2f}, max {y_off.max():.2f} deg")  # fmt: skip
+
+    part("ffmpeg", ffmpeg)
+    part("video", describe)
+    part("decoded", decoded)
+    if meta is not None:
+        part("capture", chosen)
+    part("keyframes", picked)
+    part("windows", windows)
+    part("identification", margin)
+    if odo is not None:
+        part("tilt", tilt)
+    return "\n".join(lines)
+
+
 def test_a_video_becomes_a_capture_in_metres_with_up_and_depth(walked: tuple[Path, dict, StandIn]) -> None:
     out, meta, stand_in = walked
     order = stand_in.keyframes()
-    assert len(order) == meta["keyframes"] and len(stand_in.windows) >= 3  # joined from several windows, none whole
-    walk = stand_in.walk
     odo = dataset.read_odometry(out, *meta["video"])
-    assert len(odo.t) == len(order) and (np.diff(odo.t) > 0).all()
+    why = lambda: context(out.parent, stand_in, meta, odo)  # noqa: E731  (evaluated only by a failed assert)
+    assert len(order) == meta["keyframes"] and len(stand_in.windows) >= 3, (
+        why()
+    )  # joined from several windows, none whole
+    walk = stand_in.walk
+    assert len(odo.t) == len(order) and (np.diff(odo.t) > 0).all(), why()
 
     # The path, after a rigid fit and no scale: metres are right (the first window's unit is 0.8 m).
     truth = walk.c2w[order, :3, 3]
     R, t = rigid(truth, odo.c2w[:, :3, 3])
     length = np.linalg.norm(np.diff(truth, axis=0), axis=1).sum()
-    assert np.abs(truth @ R.T + t - odo.c2w[:, :3, 3]).max() < 0.02 * length
-    assert meta["metres_per_unit"] == pytest.approx(UNITS[0], rel=0.02)
+    assert np.abs(truth @ R.T + t - odo.c2w[:, :3, 3]).max() < 0.02 * length, why()
+    assert meta["metres_per_unit"] == pytest.approx(UNITS[0], rel=0.02), why()
 
     # Up: the output's y axis is the world's up, in the frame the fit finds from the cameras' own turns.
     opengl = walk.c2w[order].copy()
@@ -216,32 +300,32 @@ def test_a_video_becomes_a_capture_in_metres_with_up_and_depth(walked: tuple[Pat
     U, _, Vt = np.linalg.svd(sum(b[:3, :3] @ a[:3, :3].T for a, b in zip(opengl, odo.c2w, strict=True)))
     turn = U @ np.diag([1.0, 1.0, np.sign(np.linalg.det(U @ Vt))]) @ Vt
     up = turn @ [0.0, 1.0, 0.0]  # the world's up, as the output sees it
-    assert math.degrees(math.acos(np.clip(up[1], -1, 1))) < 2.0
+    assert math.degrees(math.acos(np.clip(up[1], -1, 1))) < 2.0, why()
 
     # Depth: within 2% of the truth, where the capture trusts it; the sky the metric model called is not trusted.
     names = sorted((out / "depth").glob("*.png"))
     depth = dataset.read_maps(names, "gray16le", "<u2") / 1000.0
     trust = dataset.read_maps(sorted((out / "confidence").glob("*.png")), "gray", "u1")
-    assert depth.shape[1:] == walk.depth.shape[1:] == tuple(meta["depth"][::-1]) and set(np.unique(trust)) <= {0, 1, 2}
+    assert depth.shape[1:] == walk.depth.shape[1:] == tuple(meta["depth"][::-1]), why()
+    assert set(np.unique(trust)) <= {0, 1, 2}, why()
     sure = trust > 0
-    assert np.median(np.abs(depth[sure] - walk.depth[order][sure]) / walk.depth[order][sure]) < 0.02
+    assert np.median(np.abs(depth[sure] - walk.depth[order][sure]) / walk.depth[order][sure]) < 0.02, why()
     picked = np.unique(np.linspace(0, len(order) - 1, run.METRIC_FRAMES).round().astype(int))
     sky = walk.depth[order][picked] > SKY_M
-    assert sky.any() and (trust[picked][sky] == 0).all()
+    assert sky.any() and (trust[picked][sky] == 0).all(), why()
 
     # The pipeline takes it: its poses agree with its depth, and everything the capture says about itself is there.
     report = dataset.build(out, out.parent / "train", target=40, long_side=256, say=lambda _: None)
-    assert report["check"]["ok"] is True and report["frames"] == len(order)
+    assert report["check"]["ok"] is True and report["frames"] == len(order), why()
     assert list(meta) == ["by", "made_from", "model", "metric_model", "keyframes", "duration_s", "video", "depth",
                           "metres_per_unit", "reach_m", "sky", "seconds"]  # fmt: skip
-    assert meta == json.loads((out / "capture.json").read_text())
+    assert meta == json.loads((out / "capture.json").read_text()), why()
     assert (meta["by"], meta["made_from"], meta["model"], meta["metric_model"]) == (
-        "depth model", "walk.mp4", run.MODEL, run.METRIC_MODEL)  # fmt: skip
-    assert meta["video"] == [256, 192] and meta["duration_s"] == pytest.approx(FRAMES / FPS, abs=0.1)
-    assert 0 < meta["reach_m"] <= math.ceil(walk.depth.max())
-    assert (
-        meta["sky"] == round(float(np.median(sky.mean((1, 2)))), 4) > 0
-    )  # the median over the frames the metric model saw
+        "depth model", "walk.mp4", run.MODEL, run.METRIC_MODEL), why()  # fmt: skip
+    assert meta["video"] == [256, 192] and meta["duration_s"] == pytest.approx(FRAMES / FPS, abs=0.1), why()
+    assert 0 < meta["reach_m"] <= math.ceil(walk.depth.max()), why()
+    # the median over the frames the metric model saw
+    assert meta["sky"] == round(float(np.median(sky.mean((1, 2)))), 4) > 0, why()
 
 
 def test_a_conversion_tells_its_steps_and_how_many_depth_windows_are_done(walked: tuple[Path, dict, StandIn]) -> None:
