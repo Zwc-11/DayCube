@@ -5334,6 +5334,40 @@ button.np-link:hover {
   transition: width 0.4s var(--ease-out);
 }
 
+/* The world of a video being scanned (components/live/LiveWorld.tsx): the whole window, above the page and the
+   dialogs (100) and under the chips (110), so that the scan's messages stay in view. */
+.live-world {
+  position: fixed;
+  inset: 0;
+  z-index: 105;
+  background: #0b0d10;
+  animation: fade-in 0.14s ease-out;
+}
+
+.live-world canvas {
+  display: block;
+  touch-action: none;
+}
+
+.live-world__badge {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  padding: 3px 9px;
+  border-radius: var(--radius-l);
+  background: var(--overlay);
+  color: var(--fg-2);
+  font-size: 11.5px;
+  pointer-events: none;
+}
+
+.live-world__close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  background: var(--overlay);
+}
+
 @keyframes video-drop-slide {
   from {
     background-position: -60% 0;
@@ -5345,7 +5379,8 @@ button.np-link:hover {
 
 @media (prefers-reduced-motion: reduce) {
   .video-drop,
-  .video-drop__bar {
+  .video-drop__bar,
+  .live-world {
     animation: none;
   }
 }

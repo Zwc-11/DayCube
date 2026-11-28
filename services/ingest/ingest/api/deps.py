@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict
 from ..config import Settings
 from ..store import LifeStore
 from ..vault import Vault
+from ..videoscan.warm import Depth
 
 
 def state(name: str) -> Any:
@@ -30,6 +31,7 @@ def state(name: str) -> Any:
 TheVault = Annotated[Vault, state("vault")]
 TheStore = Annotated[LifeStore, state("store")]
 TheSettings = Annotated[Settings, state("settings")]
+TheDepth = Annotated[Depth | None, state("depth")]  # the depth models the API keeps loaded; None where it keeps none
 
 
 def authorize(

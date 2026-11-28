@@ -3,7 +3,8 @@ import { rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const cwd = fileURLToPath(new URL('../', import.meta.url));
-const env = { ...process.env, DAYCUBE_VAULT_ROOT: '.daycube-e2e-vault' };
+// DAYCUBE_DEPTH_WARM=0: the API must not load the real depth models at start (it does wherever services/poses has a venv); the tests never need them.
+const env = { ...process.env, DAYCUBE_VAULT_ROOT: '.daycube-e2e-vault', DAYCUBE_DEPTH_WARM: '0' };
 for (const command of ['ffmpeg', 'ffprobe']) {
   const result = spawnSync(command, ['-version'], { cwd, env, stdio: 'pipe', windowsHide: true, timeout: 10_000 });
   if (result.error || result.status !== 0) {

@@ -1,7 +1,7 @@
 # Local API
 
 The routes live in `services/ingest/ingest/api/`, one module per area (days, search, notes, review,
-forget, scenes, recall, jobs, system); `create_app` in its `__init__.py` puts them together.
+forget, scenes, recall, jobs, videos, live, system); `create_app` in its `__init__.py` puts them together.
 
 Run `npm run api`, then open <http://127.0.0.1:7701/docs>. FastAPI publishes the live OpenAPI
 contract at <http://127.0.0.1:7701/openapi.json>. Use its Authorize button with `vault/.token`
@@ -9,7 +9,7 @@ for actions. Do not paste external provider keys there.
 
 | Method | Route | Current behavior |
 | --- | --- | --- |
-| GET | `/health` | Health and honest capability flags |
+| GET | `/health` | Health and honest capability flags; `depth` is the video scan's models (`state` `loading`, `ready`, `failed` or `off`, the `device`, `load_s`, `warm_s`, `error`; [splat](splat.md#the-live-world-the-warm-models-and-the-timeline)) |
 | GET | `/days` | Day summaries, newest first: `date`, `stats`, place `kinds` in visit order, `capture` (has computer capture; a day with no places has only that), `records` once indexed |
 | GET | `/day/{date}` | Validated-file data with derived `layers[]`; `ETag`, `304` on `If-None-Match` |
 | GET | `/day/{date}/events?t0=...&t1=...&type=...` | Event slice; both offset timestamps or neither |
@@ -36,8 +36,11 @@ for actions. Do not paste external provider keys there.
 | POST | `/events` | `{date, events:[canonical Event]}` → accepted count |
 | POST | `/ingest/{date}` | `{steps:["index"]}` → process-local job id |
 | POST | `/videos?name=&modified=` | A video to scan into a world: its bytes are the body (at most 8 GB; `name` is the file's name, of which a safe base name is kept, and `modified` its `lastModified` in ms), kept in `vault/inbox/videos` until the job ends → 202 `{job_id}`; one scan runs at a time, the others wait as `queued` ([splat](splat.md#a-plain-video-as-a-scan)) |
-| GET | `/jobs/{id}` | Job snapshot (`status`, `stage`, `message`, `pct`). A video scan's `message` is the step it is at ("Measuring depth 2 of 16"); `pct` is how far that step is when `total` is over 0 and is left as it was by a step with no count; its `result` is its `day` and `moment` |
+| GET | `/jobs/{id}` | Job snapshot (`status`, `stage`, `message`, `pct`). A video scan's `message` is the step it is at ("Measuring depth 2 of 16"); `pct` is how far that step is when `total` is over 0 and is left as it was by a step with no count; its `result` is its `day` and `moment`; its `timeline` is the milliseconds since the POST arrived at which each stage was reached (`received_ms`, `first_live_ms`, `first_window_ms`, `complete_ms`, `first_3d_ms`) with the `device` and `model_call_s` ([splat](splat.md#the-live-world-the-warm-models-and-the-timeline)) |
 | GET | `/jobs/{id}?stream=1` | SSE `progress` events |
+| GET | `/jobs/{id}/live` | What a video scan has seen so far: `{version, stage, frames}`, `stage` `none` (version 0, no frames, before the first), `first` (the video's first picture) or `windows` (every keyframe so far); `version` grows by one on each write. A frame is `{key, index, t, K, c2w, image, depth}`: `key` is unique and stable, `index` the keyframe's order (0 for the first frame), `t` seconds into the video, `K` 3 x 3 at the JPEG's size, `c2w` 4 x 4 camera to world (OpenCV axes: x right, y down, z forward), `image` and `depth` `{name, w, h}`. 404 for an unknown job, one that is not a video's, and once the job has ended |
+| GET | `/jobs/{id}/live/{name}` | A file `frames.json` lists, nothing else (404): `image/jpeg`, or `application/octet-stream` for a `.f16` depth map (little-endian float16, row-major, `w` x `h`, depth along the camera's z in the live frame's unit, 0 where unknown) |
+| POST | `/jobs/{id}/seen` | `{first_3d_ms}` (a number of milliseconds, 0 or more): the viewer's own measure from the drop to the first 3D frame drawn → 204; it goes in the job's `timeline`, or, after the job's line in `vault/logs/scans.jsonl` is written, is a line of its own |
 | POST | `/places/rename` | `{place_id,name}` → global name override |
 | POST | `/speakers/confirm` | `{date,moment_id,diar_label,person_id}` (`person:<letters, digits, -, _>`) → the speaker map saved, and the name spread to every recording of the same voice (docs/speech.md) |
 | POST | `/pause`, `/resume` | Forward to receiver; 503 if absent |

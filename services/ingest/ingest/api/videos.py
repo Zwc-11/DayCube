@@ -1,5 +1,6 @@
 """A video dropped on the viewer: kept in the vault's inbox while it is scanned into a world, then
-removed. The scan is a job (``api.jobs``), followed at ``GET /jobs/{id}``."""
+removed. The scan is a job (``api.jobs``), followed at ``GET /jobs/{id}``; what it has seen so far is at
+``/jobs/{id}/live`` (``api.live``). Each scan leaves a line in ``vault/logs/scans.jsonl``: its timeline."""
 
 from __future__ import annotations
 
@@ -9,6 +10,9 @@ import logging
 import os
 import re
 import shutil
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
@@ -17,21 +21,27 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 from ..store import LifeStore
 from ..vault import Record, Vault
-from .deps import AUTHORIZED, TheStore, TheVault
-from .jobs import Step, TheJobs
+from ..videoscan.live import Live
+from ..videoscan.warm import Depth
+from .deps import AUTHORIZED, TheDepth, TheStore, TheVault
+from .jobs import Jobs, Step, TheJobs
 
 log = logging.getLogger("daycube.api")
 router = APIRouter()
 MAX_BYTES = 8 * 1024**3  # the most the phone receiver takes of one file
 NAME_MAX = 128  # and of a file's name
 UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
+LIVE = "live"  # the folder in the copy's own that holds the scan's live view (``videoscan.live``)
+SCANS = Path("logs") / "scans.jsonl"  # a line a scan: its timeline (docs/splat.md); ``api.live`` adds the viewer's
 
 
 def safe_name(name: str) -> str:
     """The file's base name (whichever slash it was written with), with letters, digits and ``._-`` kept, at
-    most ``NAME_MAX`` long from its end (so the extension stays), and never empty, hidden or a step up."""
+    most ``NAME_MAX`` long from its end (so the extension stays), and never empty, hidden, a step up or the
+    name of the live view's folder, which is beside it."""
     base = name.replace("\\", "/").rsplit("/", 1)[-1]
-    return UNSAFE.sub("_", base)[-NAME_MAX:].lstrip(".") or "video"
+    kept = UNSAFE.sub("_", base)[-NAME_MAX:].lstrip(".")
+    return "video" if kept in ("", LIVE) else kept
 
 
 async def save(request: Request, path: Path) -> None:
@@ -50,14 +60,17 @@ def log_line(line: str) -> None:
     log.info("%s", line)
 
 
-def scan(vault: Vault, store: LifeStore, folder: Path, video: Path, step: Step) -> Record:
+def scan(
+    vault: Vault, store: LifeStore, folder: Path, video: Path, step: Step, depth: Depth | None, live: Live
+) -> Record:
     """The saved ``video`` as a scan moment, then its day's search records brought up to date as an index
     job does. ``step`` hears the steps; ``folder``, the copy, goes either way: the moment keeps what it
-    needs (its capture)."""
+    needs (its capture). ``depth`` is the API's models, ``live`` takes what the scan sees as it goes.
+    Returns the ``day`` and ``moment`` and the scan's ``capture``."""
     try:
         from ..videoscan.run import scan_video  # numpy and the 3D code load with the first video, not with the API
 
-        done = scan_video(vault, video, say=log_line, step=step)
+        done = scan_video(vault, video, say=log_line, step=step, depth=depth, live=live)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     day = done["day"]
@@ -66,7 +79,41 @@ def scan(vault: Vault, store: LifeStore, folder: Path, video: Path, step: Step) 
         store.update(day)
     except Exception:
         log.exception("Indexing %s after a video scan failed", day)  # the world is made; search catches up later
-    return {"day": day, "moment": done["moment"]}
+    return {"day": day, "moment": done["moment"], "capture": done["capture"]}
+
+
+def stamped(jobs: Jobs, job_id: str, depth: Depth | None) -> Callable[[str], None]:
+    """What the job's timeline hears of the live view: when its first frame and its first window were published
+    (``Live``'s ``published``) and, of the API's own models, the device they run on and the first frame's call."""
+
+    def told(stage: str) -> None:
+        jobs.stamp(job_id, "first_live_ms" if stage == "first" else "first_window_ms")
+        if stage == "first" and depth is not None:
+            jobs.stamp(job_id, "device", depth.status()["device"])
+            jobs.stamp(job_id, "model_call_s", None if depth.last_call_s is None else round(depth.last_call_s, 3))
+
+    return told
+
+
+def timed(vault: Vault, store: LifeStore, jobs: Jobs, depth: Depth | None, job_id: str, folder: Path, video: Path,
+          step: Step) -> Record:  # fmt: skip
+    """``scan``, with its timeline (``Jobs.stamp``) kept and its line written to ``SCANS`` whichever way it ends."""
+    capture: Record = {}
+    try:
+        live = Live(folder / LIVE, stamped(jobs, job_id, depth), say=log_line)
+        done = scan(vault, store, folder, video, step, depth, live)
+        capture = done["capture"]
+        jobs.stamp(job_id, "complete_ms")
+        return {"day": done["day"], "moment": done["moment"]}
+    finally:
+        timeline = jobs.close_timeline(job_id)
+        line = {"at": datetime.now(UTC).isoformat(), "name": video.name, "video_s": capture.get("duration_s"),
+                "keyframes": capture.get("keyframes"), "timeline": timeline, "device": timeline.get("device"),
+                "status": "complete" if "complete_ms" in timeline else "failed"}  # fmt: skip
+        try:
+            vault.append_lines(vault.root / SCANS, [line])
+        except OSError:
+            log.exception("Writing %s failed", SCANS)  # the log never stops a scan
 
 
 @router.post("/videos", dependencies=AUTHORIZED, status_code=202)
@@ -75,12 +122,14 @@ async def drop_video(
     vault: TheVault,
     store: TheStore,
     jobs: TheJobs,
+    depth: TheDepth,
     name: str = "",
     modified: Annotated[int | None, Query(ge=0)] = None,
 ) -> Record:
     """The body is the video's bytes. ``name`` is the file's name, of which only a safe base name is kept;
     ``modified`` is its last-modified time in milliseconds since the epoch (the browser's ``lastModified``),
     given to the saved copy: the day of a scan whose container has no creation time."""
+    started = time.monotonic()  # the job's timeline counts from the POST's arrival
     folder = vault.root / "inbox" / "videos" / uuid4().hex  # one folder an upload: the name cannot collide
     video = folder / safe_name(name)
     try:
@@ -90,7 +139,9 @@ async def drop_video(
             seconds = modified / 1000
             with contextlib.suppress(OverflowError, OSError):  # a time the platform cannot hold: the upload's own
                 os.utime(video, (seconds, seconds))
-        job_id = jobs.admit_video(lambda step: scan(vault, store, folder, video, step))
+        job_id = jobs.admit_video(
+            lambda job_id, step: timed(vault, store, jobs, depth, job_id, folder, video, step), folder, started
+        )
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)  # a refused or broken upload leaves nothing behind
         raise

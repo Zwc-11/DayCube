@@ -8,8 +8,11 @@ import json
 import logging
 import queue
 import threading
+import time
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
 
@@ -27,7 +30,18 @@ router = APIRouter()
 MAX_JOBS = 100
 ACTIVE, FINISHED = {"queued", "running"}, {"complete", "failed"}
 Step = Callable[[str, int, int], None]  # ``step(name, done, total)``: which step a scan is at; 0 total, no count
-Scan = Callable[[Step], Record]  # ``scan(step)``: the work, telling its steps
+Scan = Callable[[str, Step], Record]  # ``scan(job_id, step)``: the work, telling its steps
+
+
+@dataclass
+class Upload:
+    """What the API keeps of a dropped video beside its job: where its copy is (the scan's live view is a folder
+    in it) and its timeline: milliseconds since the POST arrived, by name (docs/splat.md)."""
+
+    folder: Path
+    started: float  # ``time.monotonic()`` when the POST arrived
+    marks: dict[str, float | str | None] = field(default_factory=dict)
+    closed: bool = False  # True once the scan's line is in ``logs/scans.jsonl``: a mark after it is a line of its own
 
 
 class IngestRequest(RequestModel):
@@ -39,6 +53,7 @@ class Jobs:
 
     def __init__(self) -> None:
         self.jobs: dict[str, Record] = {}
+        self.uploads: dict[str, Upload] = {}  # the video jobs' (``api.videos``), kept as long as their jobs
         self.lock = threading.Lock()
         self.scans: queue.SimpleQueue[tuple[str, Scan]] = queue.SimpleQueue()  # in the order they were admitted
         self.scanner: threading.Thread | None = None  # started with the first video
@@ -50,6 +65,7 @@ class Jobs:
             if finished is None:
                 raise HTTPException(429, "Too many active jobs")
             del self.jobs[finished]
+            self.uploads.pop(finished, None)
         job_id = uuid4().hex
         self.jobs[job_id] = {
             "id": job_id,
@@ -73,17 +89,41 @@ class Jobs:
             tasks.add_task(self.run, job_id, date, store)
             return job_id
 
-    def admit_video(self, scan: Scan) -> str:
-        """A video scan: ``scan(step)`` runs after the ones admitted before it, one at a time (each loads
-        two models into the GPU's memory), and the job is queued until then. Its ``result`` is what
-        ``scan`` returns; ``message`` is the step it is at (see ``tell``)."""
+    def admit_video(self, scan: Scan, folder: Path, started: float) -> str:
+        """A video scan: ``scan(job_id, step)`` runs after the ones admitted before it, one at a time (the
+        models are one set), and the job is queued until then. Its ``result`` is what ``scan`` returns;
+        ``message`` is the step it is at (see ``tell``). ``folder`` holds the dropped copy and ``started`` is
+        when its POST arrived (``time.monotonic()``): the job's ``timeline`` counts from it."""
         with self.lock:
             job_id = self.register("video", None)  # the day is the video's own, known when it is scanned
+            self.uploads[job_id] = Upload(folder, started)
             if self.scanner is None:
                 self.scanner = threading.Thread(target=self.scan_videos, name="video-scans", daemon=True)
                 self.scanner.start()
+        self.stamp(job_id, "received_ms")  # the body is all on disk
         self.scans.put((job_id, scan))
         return job_id
+
+    def stamp(self, job_id: str, name: str, value: float | str | None = None) -> bool:
+        """Put ``name`` in a video job's timeline, once: ``value``, or the milliseconds since its POST arrived.
+        False, and nothing put, for a job with no timeline or one that is closed (``close_timeline``)."""
+        with self.lock:
+            upload = self.uploads.get(job_id)
+            if upload is None or upload.closed:
+                return False
+            upload.marks.setdefault(name, round(1000 * (time.monotonic() - upload.started)) if value is None else value)
+            return True
+
+    def close_timeline(self, job_id: str) -> dict[str, float | str | None]:
+        """The timeline as it is, and no more marks in it: the scan's line is about to be logged."""
+        with self.lock:
+            upload = self.uploads[job_id]
+            upload.closed = True
+            return dict(upload.marks)
+
+    def upload(self, job_id: str) -> Upload | None:
+        with self.lock:
+            return self.uploads.get(job_id)
 
     def scan_videos(self) -> None:
         while True:
@@ -101,7 +141,7 @@ class Jobs:
     def run_scan(self, job_id: str, scan: Scan) -> None:
         self.update(job_id, status="running")
         try:
-            result = scan(lambda name, done, total: self.tell(job_id, name, done, total))
+            result = scan(job_id, lambda name, done, total: self.tell(job_id, name, done, total))
         except (RuntimeError, ValueError) as error:  # worded for a person (``videoscan.run``, ``splat.run``)
             self.update(job_id, status="failed", message=str(error))
         except Exception:
@@ -125,9 +165,13 @@ class Jobs:
             self.update(job_id, status="complete", pct=100, result=result, message="Vault index updated")
 
     def get(self, job_id: str) -> Record | None:
+        """A copy of the job; a video's has its ``timeline`` (``stamp``)."""
         with self.lock:
             job = self.jobs.get(job_id)
-            return dict(job) if job is not None else None
+            if job is None:
+                return None
+            upload = self.uploads.get(job_id)
+            return dict(job) if upload is None else {**job, "timeline": dict(upload.marks)}
 
 
 TheJobs = Annotated[Jobs, state("jobs")]

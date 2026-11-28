@@ -195,13 +195,8 @@ export const Root: React.FC = () => {
     };
   }, [date, openDate]);
 
-  // A video can be dropped on any page: the drop is mounted beside whichever one is shown.
-  const shell = (page: React.ReactNode) => (
-    <>
-      {page}
-      <VideoDrop onScanned={openScan} />
-    </>
-  );
+  // A video can be dropped on, or chosen from, any page: the drop is mounted around whichever one is shown.
+  const shell = (page: React.ReactNode) => <VideoDrop onScanned={openScan}>{page}</VideoDrop>;
   if (route.page === 'days') {
     return shell(
       <DayCalendar days={days} today={localToday()} onOpen={openFromCalendar} onHome={() => openDate(null)} onDayPage={openDayPage}

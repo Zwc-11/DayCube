@@ -12,6 +12,7 @@ from collections.abc import Callable
 
 import numpy as np
 
+WINDOW, SHARED = 6, 2  # keyframes the model sees at once, and those two neighbouring windows share
 EDGE = 0.06  # depth changing faster than this fraction of itself from one pixel to the next is a silhouette
 
 Look = Callable[[np.ndarray], dict[str, np.ndarray]]  # pictures (n, h, w, 3) -> w2c (n, 3, 4), K, depth, conf
@@ -81,10 +82,12 @@ def join(
     shared: int,
     say: Callable[[str], None],
     progress: Callable[[int, int], None],
+    grown: Callable[[dict], None] | None = None,
 ) -> dict:
     """All keyframes in one frame: windows of ``size`` keyframes, each sharing ``shared`` with the one
     before, solved one by one and laid on what is done. ``progress(finished, windows)`` is told, before
-    the first window and after each, how many of the ``windows`` are done."""
+    the first window and after each, how many of the ``windows`` are done; ``grown(done)``, after each,
+    the keyframes so far (a keyframe is never moved by a window laid after it)."""
     n, step, done = len(pictures), size - shared, None
     starts = range(0, max(n - shared, 1), step)
     progress(0, len(starts))
@@ -100,5 +103,7 @@ def join(
             win = move(win, 1.0, R, t)
             done = {k: np.concatenate([done[k], win[k][m:]]) for k in done}
         say(f"window {a}:{b} of {n}")
+        if grown is not None:
+            grown(done)
         progress(finished, len(starts))
     return done

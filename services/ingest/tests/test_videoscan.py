@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import math
 import re
@@ -15,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import numpy as np
 import pytest
@@ -27,7 +30,7 @@ from ingest.phone.importer import import_phone
 from ingest.splat import dataset, mesh
 from ingest.splat.run import SplatError, depth_by, mesh_moment, splat_moment
 from ingest.vault import Vault, read_json, read_lines
-from ingest.videoscan import capture, join, keyframes, run, settle
+from ingest.videoscan import capture, join, keyframes, live, run, settle
 
 pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs FFmpeg")
 
@@ -175,14 +178,14 @@ class StandIn:
         return np.concatenate([self.windows[0], *(w[run.SHARED :] for w in self.windows[1:])])
 
 
-def convert_walk(folder: Path, walk: Walk, **video: object) -> tuple[Path, dict, StandIn]:
+def convert_walk(folder: Path, walk: Walk, loaded: bool = False, **video: object) -> tuple[Path, dict, StandIn]:
     encode(walk.frames, folder / "walk.mp4", **video)
     stand_in = StandIn(walk)
     out = folder / "capture"
     try:
         meta = run.convert(
             folder / "walk.mp4", out, see=stand_in.see, metric=stand_in.metric, say=lambda _: None,
-            step=lambda *told: stand_in.steps.append(told),
+            step=lambda *told: stand_in.steps.append(told), loaded=loaded,
         )  # fmt: skip
     except Exception as error:
         error.add_note(context(folder, stand_in))
@@ -411,6 +414,148 @@ def test_a_conversion_tells_its_steps_and_how_many_depth_windows_are_done(walked
     assert all(name.replace(" ", "").isalpha() for name, _, _ in stand_in.steps)
 
 
+def test_a_conversion_with_the_models_already_loaded_measures_from_its_first_window(tmp_path: Path) -> None:
+    _, _, stand_in = convert_walk(tmp_path, make_walk(), loaded=True)
+    windows = len(stand_in.windows)
+    assert stand_in.steps == [
+        (run.READING, 0, 0),
+        *[(run.MEASURING, finished, windows) for finished in range(windows + 1)],  # "0 of N" first, like the rest
+        (run.SCALING, 0, 0),
+    ]  # nothing is started
+
+
+@pytest.fixture(scope="module")
+def watched(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
+    """The walk converted with a live view: ``frames.json`` as it was when the video began to be scanned
+    (``first``), as it was at each publication (``shown``), and when each of the first keyframe's files was
+    written (``written``)."""
+    folder, walk = tmp_path_factory.mktemp("watched"), make_walk()
+    encode(walk.frames, folder / "walk.mp4")
+    stand_in, first, shown, written = StandIn(walk), [], [], []
+    frames = folder / "live" / "frames.json"
+
+    def published(stage: str) -> None:
+        shown.append(json.loads(frames.read_text()))
+        written.append(tuple((folder / "live" / f"k000.{kind}").stat().st_mtime_ns for kind in ("jpg", "f16"))
+                       if stage == "windows" else ())  # fmt: skip
+
+    def scan(*args: object) -> tuple[np.ndarray, np.ndarray]:
+        first.append(json.loads(frames.read_text()))  # a FileNotFoundError here is a first frame that came late
+        return scanned(*args)
+
+    scanned = keyframes.scan
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(keyframes, "scan", scan)
+        meta = run.convert(folder / "walk.mp4", folder / "capture", see=stand_in.see, metric=stand_in.metric,
+                           say=lambda _: None, live=live.Live(folder / "live", published))  # fmt: skip
+    return SimpleNamespace(
+        folder=folder, walk=walk, stand_in=stand_in, meta=meta, first=first, shown=shown, written=written
+    )
+
+
+PICTURE = (run.SIDE, run.SIDE * 3 // 4)  # the walk (256 x 192) as the models are shown it
+
+
+def depth_file(folder: Path, entry: dict) -> np.ndarray:
+    """A frame's depth map as the viewer reads it: little-endian float16, row-major, ``w`` x ``h``."""
+    raw = (folder / "live" / entry["depth"]["name"]).read_bytes()
+    assert len(raw) == 2 * entry["depth"]["w"] * entry["depth"]["h"]
+    return np.frombuffer(raw, "<f2").reshape(entry["depth"]["h"], entry["depth"]["w"]).astype(np.float64)
+
+
+def relative_error(found: np.ndarray, truth: np.ndarray) -> float:
+    return float(np.median(np.abs(found - truth) / truth))
+
+
+def test_the_first_frame_is_published_before_the_video_is_scanned_for_motion(watched: SimpleNamespace) -> None:
+    (first,) = watched.first  # what ``keyframes.scan`` found in the folder when it began
+    assert (first["version"], first["stage"]) == (1, "first")
+    (frame,) = first["frames"]
+    assert (frame["key"], frame["index"], frame["t"]) == ("first", 0, 0.0)
+    assert np.array(frame["c2w"]) == pytest.approx(np.eye(4))  # in a frame of its own: the camera at the identity
+    # The model's intrinsics are at its depth maps' size (64 x 48); the entry's are at the picture's: the video
+    # (256 x 192) scaled to ``run.SIDE`` px on its long side, which is what the models are shown.
+    px = FOCAL * PICTURE[0] / 256
+    assert np.array(frame["K"]) == pytest.approx(
+        np.array([[px, 0, PICTURE[0] / 2], [0, px, PICTURE[1] / 2], [0, 0, 1]])
+    )
+    assert frame["image"] == {"name": "first.jpg", "w": PICTURE[0], "h": PICTURE[1]}
+    assert frame["depth"] == {"name": "first.f16", "w": 64, "h": 48}
+    picture = probe(watched.folder / "live" / "first.jpg")["streams"][0]
+    assert (picture["codec_name"], picture["width"], picture["height"]) == ("mjpeg", *PICTURE)
+    # The video model saw that one picture, first and alone; its depth is the truth in the model's unit.
+    assert [w.tolist() for w in watched.stand_in.windows[:1]] == [[0]]
+    assert relative_error(depth_file(watched.folder, frame), watched.walk.depth[0] / UNITS[0]) < 0.02
+
+
+def test_each_window_publishes_every_keyframe_so_far_in_place_of_the_first_frame(watched: SimpleNamespace) -> None:
+    shown, windows = watched.shown, watched.stand_in.windows[1:]  # the first call was the first frame's
+    assert [s["version"] for s in shown] == list(range(1, len(shown) + 1)) and len(shown) == 1 + len(windows) >= 4
+    assert [s["stage"] for s in shown] == ["first"] + ["windows"] * len(windows)
+    counted = np.cumsum([len(windows[0]), *(len(w) - run.SHARED for w in windows[1:])]).tolist()
+    assert [len(s["frames"]) for s in shown] == [1, *counted] and counted[-1] == watched.meta["keyframes"]
+    for before, after in zip(shown[1:], shown[2:], strict=False):
+        assert after["frames"][: len(before["frames"])] == before["frames"]  # a window does not move what is done
+    last = shown[-1]["frames"]
+    assert [f["key"] for f in last] == [f"k{k:03d}" for k in range(len(last))]  # the first frame's entry is gone
+    assert [f["index"] for f in last] == list(range(len(last)))
+    stamps = [
+        float(row.split(",")[0]) for row in (watched.folder / "capture" / "odometry.csv").read_text().splitlines()[1:]
+    ]
+    assert [f["t"] for f in last] == pytest.approx(stamps)  # seconds into the video, as the capture has them
+    for frame in last:
+        assert np.array(frame["c2w"])[3].tolist() == [0, 0, 0, 1]
+        assert (frame["image"]["w"], frame["image"]["h"]) == PICTURE
+        assert (watched.folder / "live" / frame["image"]["name"]).read_bytes()[:2] == b"\xff\xd8"  # a JPEG
+        assert depth_file(watched.folder, frame).shape == (48, 64)
+    # The first keyframe's depth is the truth in the first window's unit; no later window wrote its files again.
+    assert relative_error(depth_file(watched.folder, last[0]), watched.walk.depth[windows[0][0]] / UNITS[1]) < 0.02
+    assert len(set(watched.written[1:])) == 1 and watched.written[1] != ()
+
+
+def test_depth_wider_than_the_viewers_grid_is_halved_and_what_is_no_depth_is_zero() -> None:
+    depth = np.full((300, 600), 2.0, np.float32)
+    depth[0, 0], depth[4, 4], depth[0, 8], depth[0, 4] = (
+        np.nan,
+        -1.0,
+        np.inf,
+        1e9,
+    )  # every 4th pixel is kept: 600 -> 150
+    thin = live.thin(depth)
+    assert thin.shape == (75, 150) and thin.dtype == np.dtype("<f2")
+    assert (thin[0, 0], thin[1, 1], thin[0, 2], thin[0, 1], thin[1, 0]) == (0, 0, 0, np.finfo(np.float16).max, 2)
+    assert live.thin(np.ones((10, live.LIVE_DEPTH_W), np.float32)).shape == (
+        10,
+        live.LIVE_DEPTH_W,
+    )  # not wider: as it is
+    assert live.thin(np.ones((10, live.LIVE_DEPTH_W + 1), np.float32)).shape == (5, 129)
+
+
+def test_a_write_that_fails_is_not_counted_and_the_scan_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    told: list[str] = []
+    said: list[str] = []
+    shown = live.Live(tmp_path / "live", told.append, said.append)
+    answer = {"K": np.eye(3)[None], "depth": np.ones((1, 2, 3), np.float32)}
+    write, tries = live.atomic_text, []
+
+    def flaky(path: Path, text: str) -> object:
+        tries.append(path)
+        if len(tries) == 1:
+            raise PermissionError("a reader has the file open")  # Windows, while the viewer reads it
+        return write(path, text)
+
+    monkeypatch.setattr(live, "atomic_text", flaky)
+    shown.first(np.zeros((4, 6, 3), np.uint8), answer)
+    assert (shown.version, told, said) == (0, [], ["live view: a reader has the file open"])
+    assert not (tmp_path / "live" / "frames.json").exists()
+    shown.first(np.zeros((4, 6, 3), np.uint8), answer)
+    assert (shown.version, told) == (1, ["first"])
+    assert json.loads((tmp_path / "live" / "frames.json").read_text())["version"] == 1
+    assert [p.name for p in (tmp_path / "live").iterdir() if p.name.startswith(".")] == []  # no temporary file left
+
+
 def test_a_video_held_upright_is_made_at_the_size_it_shows(tmp_path: Path) -> None:
     # Stored 256 x 192 (landscape) with a rotation tag: ffmpeg decodes it 192 x 256.
     out, meta, _ = convert_walk(tmp_path, make_walk(192, 256), turn=90, started=None)
@@ -633,6 +778,155 @@ def test_fetch_stops_at_the_first_model_that_cannot_be_loaded_and_names_it(
     assert poses.METRIC_MODEL not in seen.out + seen.err
 
 
+class Call(NamedTuple):
+    """One ``inference`` the stand-in model was asked for."""
+
+    model: str
+    pictures: tuple[int, ...]  # the shape of the array the pictures came as
+    dtype: str
+    after_ready: bool  # the ``ready`` line had already been printed
+
+
+def run_serve(
+    monkeypatch: pytest.MonkeyPatch, folder: Path, requests: str, cuda: bool = True, *model: str, warm: str = ""
+) -> tuple[list[str], str, list[tuple[str, str]], list[Call]]:
+    """``python poses.py --serve <folder>`` fed ``requests`` on its input, with stand-ins for the Depth Anything 3
+    package and for torch (never the real ones). The stand-in model answers every picture with a depth map of its
+    own number. ``model`` is the video model the command line names; ``warm`` is the ``--warm`` argument, if any.
+    Returns what it printed on its output, what it printed on its error, the models it loaded with the device each
+    was moved to, and every inference it was asked for, in order."""
+    loaded: list[tuple[str, str]] = []
+    calls: list[Call] = []
+
+    class Net:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def to(self, device: str) -> Net:
+            loaded.append((self.name, device))
+            return self
+
+        def eval(self) -> Net:
+            return self
+
+        def inference(self, pictures: list[np.ndarray]) -> SimpleNamespace:
+            stack = np.stack(pictures)
+            calls.append(Call(self.name, stack.shape, str(stack.dtype), "ready" in answers.getvalue()))
+            depth = np.full((len(pictures), 2, 3), len(loaded), np.float32)  # the model's number
+            if self.name == poses.METRIC_MODEL:
+                return SimpleNamespace(extrinsics=None, intrinsics=None, depth=depth, conf=None, sky=depth > 0)
+            return SimpleNamespace(extrinsics=np.zeros((len(pictures), 3, 4)), intrinsics=np.zeros((len(pictures), 3, 3)),
+                                   depth=depth, conf=depth, sky=None)  # fmt: skip
+
+    class DepthAnything3:
+        from_pretrained = staticmethod(Net)
+
+    torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: cuda, get_device_name=lambda index: "Stand-in GPU"),
+        inference_mode=contextlib.nullcontext,
+    )
+    package = SimpleNamespace(api=SimpleNamespace(DepthAnything3=DepthAnything3))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "depth_anything_3", package)
+    monkeypatch.setitem(sys.modules, "depth_anything_3.api", package.api)
+    answers, errors = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "argv", ["poses.py", "--serve", str(folder), *model, *(["--warm", warm] if warm else [])])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(requests))
+    monkeypatch.setattr(sys, "stdout", answers)  # the server swaps in stderr for the package's printing
+    monkeypatch.setattr(sys, "stderr", errors)
+    runpy.run_path(poses.__file__, run_name="__main__")
+    return answers.getvalue().splitlines(), errors.getvalue(), loaded, calls
+
+
+@pytest.mark.parametrize(("cuda", "device"), [(True, "Stand-in GPU"), (False, "cpu")])
+def test_serve_loads_both_models_once_says_ready_and_answers_each_request_by_its_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cuda: bool, device: str
+) -> None:
+    for name in ("a", "b", "c"):
+        np.save(tmp_path / f"{name}.npy", np.zeros((2, 4, 4, 3), np.uint8))
+    lines, errors, loaded, _ = run_serve(monkeypatch, tmp_path, "video a\nmetric b\nvideo c\n", cuda)
+    assert loaded == [(poses.VIDEO_MODEL, "cuda" if cuda else "cpu"), (poses.METRIC_MODEL, "cuda" if cuda else "cpu")]
+    # the device's name, then the seconds to load, then the seconds to warm up
+    assert re.fullmatch(rf"ready {device} \d+\.\d \d+\.\d", lines[0]), lines
+    assert lines[1:] == ["a", "b", "c"] and errors == ""
+    with (
+        np.load(tmp_path / "a.npz") as video,
+        np.load(tmp_path / "b.npz") as metric,
+        np.load(tmp_path / "c.npz") as again,
+    ):
+        assert sorted(video) == ["K", "conf", "depth", "w2c"] and video["depth"].shape == (2, 2, 3)
+        assert sorted(metric) == ["depth", "sky"]  # a metric model has no poses: ``answer``, as before
+        assert (video["depth"][0, 0, 0], metric["depth"][0, 0, 0], again["depth"][0, 0, 0]) == (
+            2,
+            2,
+            2,
+        )  # both loaded first
+
+
+def test_serve_answers_a_request_that_fails_with_an_error_line_and_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    np.save(tmp_path / "good.npy", np.zeros((1, 4, 4, 3), np.uint8))
+    lines, _, _, _ = run_serve(monkeypatch, tmp_path, "depth good\nvideo missing\n\nmetric good\n")
+    assert lines[1:] == [
+        "error good KeyError: 'depth'",  # a key that is neither model
+        f"error missing FileNotFoundError: [Errno 2] No such file or directory: '{tmp_path / 'missing.npy'}'",
+        "error  KeyError: ''",  # an empty line
+        "good",  # and the server still answers
+    ]  # fmt: skip
+
+
+def test_serve_runs_each_shape_it_is_told_once_in_order_before_it_says_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    np.save(tmp_path / "a.npy", np.zeros((2, 4, 4, 3), np.uint8))
+    warm = "video:1:640x360,video:6:640x360,metric:1:640x360"
+    lines, errors, _, calls = run_serve(monkeypatch, tmp_path, "video a\n", cuda=False, warm=warm)
+    assert [(c.model, c.pictures, c.dtype) for c in calls[:3]] == [
+        (poses.VIDEO_MODEL, (1, 360, 640, 3), "uint8"),  # height before width, three colours: blank pictures
+        (poses.VIDEO_MODEL, (6, 360, 640, 3), "uint8"),
+        (poses.METRIC_MODEL, (1, 360, 640, 3), "uint8"),
+    ]  # fmt: skip
+    assert [c.after_ready for c in calls] == [False, False, False, True]  # the request is the only one after
+    assert re.fullmatch(r"ready cpu \d+\.\d \d+\.\d", lines[0]) and lines[1:] == ["a"] and errors == ""
+
+
+def test_serve_without_a_warm_argument_runs_nothing_before_the_first_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    np.save(tmp_path / "a.npy", np.zeros((2, 4, 4, 3), np.uint8))
+    lines, _, _, calls = run_serve(monkeypatch, tmp_path, "metric a\n", cuda=False)  # a one-word device
+    assert [(c.model, c.after_ready) for c in calls] == [(poses.METRIC_MODEL, True)]
+    assert len(lines[0].split()) == 4  # the ready line keeps its four fields
+
+
+def test_a_warm_up_that_fails_stops_the_server_before_it_says_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(KeyError, match="depth"):
+        run_serve(monkeypatch, tmp_path, "", warm="depth:1:4x4")  # a model the server does not have
+
+
+def test_a_warm_argument_that_is_not_kind_count_and_size_is_a_usage_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        run_serve(monkeypatch, tmp_path, "", warm="video:1")
+    assert stopped.value.code == 2  # argparse's own
+
+
+def test_shapes_reads_the_kind_the_count_and_the_size_of_each_item() -> None:
+    assert poses.shapes("video:6:640x360,metric:1:640x360") == [("video", 6, 640, 360), ("metric", 1, 640, 360)]
+    assert poses.shapes("") == []
+
+
+def test_the_serve_command_takes_the_video_model_the_scan_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, loaded, _ = run_serve(monkeypatch, tmp_path, "", True, "depth-anything/DA3-LARGE-1.1")
+    assert [name for name, _ in loaded] == ["depth-anything/DA3-LARGE-1.1", poses.METRIC_MODEL]
+
+
 def test_the_command_takes_videos_and_defaults_to_the_measured_configuration(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -648,27 +942,34 @@ def test_the_command_takes_videos_and_defaults_to_the_measured_configuration(
     assert "DA3-LARGE-1.1 is more accurate" in help_text and "CC BY-NC 4.0" in help_text and "Apache-2.0" in help_text
 
 
-def test_the_two_models_are_used_one_after_the_other_and_the_scan_is_filed_with_its_3d(
+class Models:
+    """``warm.Depth`` over the stand-in models: what ``scan_video`` does to it goes into ``events``."""
+
+    def __init__(self, stand_in: StandIn, events: list[str], model: str = run.MODEL, state: str = "off") -> None:
+        self.stand_in, self.events, self.model, self.state = stand_in, events, model, state
+
+    def status(self) -> dict[str, str]:
+        return {"state": self.state}
+
+    def start(self) -> None:
+        self.events.append(f"start {self.model}")
+
+    def video(self, pictures: np.ndarray) -> dict[str, np.ndarray]:
+        return self.stand_in.see(pictures)
+
+    def metric(self, pictures: np.ndarray) -> dict[str, np.ndarray]:
+        return self.stand_in.metric(pictures)
+
+    def close(self) -> None:
+        self.events.append(f"close {self.model}")
+
+
+def test_a_scan_loads_its_own_models_once_and_is_filed_with_its_3d(
     vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     walk = make_walk()
     encode(walk.frames, tmp_path / "walk.mp4")
     stand_in, events = StandIn(walk), []
-
-    class Child:
-        def __init__(self, model: str) -> None:
-            self.model = model
-
-        def __enter__(self) -> Child:
-            events.append(f"open {self.model}")
-            return self
-
-        def __exit__(self, *error: object) -> None:
-            events.append(f"close {self.model}")
-
-        def __call__(self, pictures: np.ndarray) -> dict[str, np.ndarray]:
-            return (stand_in.see if self.model == run.MODEL else stand_in.metric)(pictures)
-
     monkeypatch.setattr(run, "poses_python", lambda: None)
     monkeypatch.delenv("DAYCUBE_DESKTOP", raising=False)
     with pytest.raises(RuntimeError, match="uv sync --project services/poses"):
@@ -683,15 +984,13 @@ def test_the_two_models_are_used_one_after_the_other_and_the_scan_is_filed_with_
     assert "<b>3D from video</b>" in (app / "ui" / "tools.html").read_text(encoding="utf-8")
     assert '"Doctor and GPU packs…"' in (app / "src-tauri" / "src" / "tray.rs").read_text(encoding="utf-8")
     monkeypatch.setattr(run, "poses_python", lambda: Path("python"))
-    monkeypatch.setattr(run, "Poses", Child)
+    monkeypatch.setattr(run, "Depth", lambda model: Models(stand_in, events, model))
     steps: list[tuple[str, int, int]] = []
     done = run.scan_video(vault, tmp_path / "walk.mp4", say=lambda _: None, step=lambda *told: steps.append(told))
     assert events == [
-        f"open {run.MODEL}",
+        f"start {run.MODEL}",
         f"close {run.MODEL}",
-        f"open {run.METRIC_MODEL}",
-        f"close {run.METRIC_MODEL}",
-    ]
+    ]  # both models in one process, loaded while the video is read
     # Each step once, in the order the work goes: the depth windows count up, nothing else has a count.
     expected = [
         run.READING,
@@ -710,6 +1009,27 @@ def test_the_two_models_are_used_one_after_the_other_and_the_scan_is_filed_with_
     assert done["splat"]["status"] == "lidar" and done["splat"]["depth_by"] == "model"
     assert (done["mesh"] is None) == (not mesh.available())
     assert read_json(vault.day_path(done["day"]) / "moments" / done["moment"] / "scene.json")["splat"] == done["splat"]
+
+
+@pytest.mark.parametrize(("state", "ready"), [("ready", True), ("loading", False), ("off", False)])
+def test_a_scan_given_models_uses_them_leaves_them_and_says_whether_they_were_ready_when_it_began(
+    vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, ready: bool
+) -> None:
+    events: list[str] = []
+    loaded, told = Models(StandIn(make_walk()), events, state=state), {}
+
+    def convert(video: Path, out: Path, **options: object) -> dict:
+        told.update(options)
+        raise ValueError("stop here: what convert was handed is the test")
+
+    monkeypatch.setattr(run, "poses_python", lambda: Path("python"))
+    monkeypatch.setattr(run, "convert", convert)
+    live = object()
+    with pytest.raises(ValueError, match="stop here"):
+        run.scan_video(vault, tmp_path / "walk.mp4", depth=loaded, live=live, say=lambda _: None)  # type: ignore[arg-type]
+    assert events == [f"start {run.MODEL}"]  # asked to be started (a no-op for models loaded), never closed
+    assert (told["see"], told["metric"], told["live"]) == (loaded.video, loaded.metric, live)
+    assert told["loaded"] is ready  # only models that were ready before the scan's start are not a load to wait for
 
 
 def test_the_moment_a_video_scan_becomes_says_its_depth_is_a_models(

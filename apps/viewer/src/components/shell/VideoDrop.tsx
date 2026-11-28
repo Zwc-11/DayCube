@@ -1,7 +1,14 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, createContext, lazy, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Film, X } from 'lucide-react';
 import { ApiError, type Job } from '@daycube/api-client';
 import { backendBridge } from '../../lib/backendBridge';
+import { firstFrame } from '../../lib/firstFrame';
+
+// three.js and the live view load with the first video, or with the first sign of one (a file over the window,
+// the choose button reached): the view opens at once, so the chunk is not waited for after the drop.
+const loadLiveWorld = () => import('../live/LiveWorld');
+const LiveWorld = lazy(loadLiveWorld);
+export const preloadLiveWorld = (): void => void loadLiveWorld();
 
 /** What a finished scan made: the day it was filed on, and its moment. */
 export interface ScannedVideo {
@@ -28,19 +35,45 @@ interface Chip {
   failed: boolean;
 }
 
+/** The scan whose world is on show (components/live/LiveWorld.tsx): the latest started, until its job ends. */
+interface Live {
+  key: number;
+  /** The video's first frame, once decoded in the page. */
+  picture: HTMLCanvasElement | null;
+  /** The job, once the upload has made one. */
+  jobId: string | null;
+  /** ``performance.now()`` at the drop or the choice: where the first 3D frame's latency starts. */
+  startedAt: number;
+}
+
+type ScanFiles = (files: Iterable<File>) => void;
+const Scanning = createContext<ScanFiles | null>(null);
+
+/** Scans the first video among `files`, as dropping them on the window does: the way in for a file chooser. */
+export function useScanVideos(): ScanFiles {
+  const scan = useContext(Scanning);
+  if (!scan) throw new Error('A VideoDrop is needed above this');
+  return scan;
+}
+
 /**
- * A video dropped on the window is sent to the vault and scanned into a world (`daycube scan-video`'s
- * work, as a job); its chip follows the job's messages, and `onScanned` hears of the result. One
- * listener set for the life of the app, whatever page is open.
+ * Videos dropped on the window, or chosen with `useScanVideos`, are sent to the vault and scanned into a world
+ * (`daycube scan-video`'s work, as a job). The world is drawn as it is made, over the page, until the job ends;
+ * the scan's chip follows the job's messages, and `onScanned` hears of the result. One listener set for the life
+ * of the app, whatever page is open: the page is this component's child.
  */
-export const VideoDrop: React.FC<{ onScanned: (scan: ScannedVideo) => void }> = ({ onScanned }) => {
+export const VideoDrop: React.FC<{ onScanned: (scan: ScannedVideo) => void; children: React.ReactNode }> = ({ onScanned, children }) => {
   const [dragging, setDragging] = useState(false);
   const [chips, setChips] = useState<Chip[]>([]);
+  const [live, setLive] = useState<Live | null>(null);
   const scanned = useRef(onScanned);
   scanned.current = onScanned;
   const made = useRef(0);
+  const scanFirst = useRef<ScanFiles | null>(null);
+  const scanFiles = useCallback<ScanFiles>((files) => scanFirst.current?.(files), []);
 
   const dismiss = useCallback((key: number) => setChips((list) => list.filter((chip) => chip.key !== key)), []);
+  const endLive = useCallback((key: number) => setLive((now) => (now?.key === key ? null : now)), []);
 
   useEffect(() => {
     const stop = new AbortController();
@@ -52,10 +85,15 @@ export const VideoDrop: React.FC<{ onScanned: (scan: ScannedVideo) => void }> = 
 
     async function scan(file: File) {
       const key = made.current++;
+      const startedAt = performance.now();
       setChips((list) => [...list, { key, message: 'Uploading', pct: null, failed: false }]);
+      setLive({ key, picture: null, jobId: null, startedAt });
+      void firstFrame(file).then((picture) => setLive((now) => (now?.key === key ? { ...now, picture } : now)));
       try {
         const { job_id } = await backendBridge.dropVideo(file, stop.signal);
+        setLive((now) => (now?.key === key ? { ...now, jobId: job_id } : now));
         const job = await backendBridge.followJob(job_id, (update) => show(key, { message: update.message, pct: progressOf(update) }), stop.signal);
+        endLive(key);
         const result: Record<string, unknown> = job.result ?? {};
         const { day, moment } = result;
         if (job.status === 'complete' && typeof day === 'string' && typeof moment === 'string') {
@@ -65,16 +103,25 @@ export const VideoDrop: React.FC<{ onScanned: (scan: ScannedVideo) => void }> = 
           show(key, { message: job.message, pct: null, failed: true });
         }
       } catch (error) {
+        endLive(key);
         if (!stop.signal.aborted) {
           show(key, { message: error instanceof ApiError ? error.message : 'The video could not be sent', failed: true });
         }
       }
     }
 
+    // What dropping and choosing share: the first video among the files is scanned, the rest are let go.
+    const scanVideos: ScanFiles = (files) => {
+      const video = Array.from(files).find(isVideo);
+      if (video) void scan(video);
+    };
+    scanFirst.current = scanVideos;
+
     const onEnter = (event: DragEvent) => {
       if (!carriesFiles(event)) return;
       depth += 1;
       setDragging(true);
+      preloadLiveWorld();
     };
     const onOver = (event: DragEvent) => {
       if (!carriesFiles(event)) return;
@@ -91,8 +138,7 @@ export const VideoDrop: React.FC<{ onScanned: (scan: ScannedVideo) => void }> = 
       event.preventDefault(); // or the browser opens the file in place of the app, a video or not
       depth = 0;
       setDragging(false);
-      const video = Array.from(event.dataTransfer?.files ?? []).find(isVideo);
-      if (video) void scan(video);
+      scanVideos(event.dataTransfer?.files ?? []);
     };
 
     window.addEventListener('dragenter', onEnter);
@@ -101,20 +147,27 @@ export const VideoDrop: React.FC<{ onScanned: (scan: ScannedVideo) => void }> = 
     window.addEventListener('drop', onDrop);
     return () => {
       stop.abort();
+      scanFirst.current = null;
       window.removeEventListener('dragenter', onEnter);
       window.removeEventListener('dragover', onOver);
       window.removeEventListener('dragleave', onLeave);
       window.removeEventListener('drop', onDrop);
     };
-  }, [dismiss]);
+  }, [dismiss, endLive]);
 
   return (
-    <>
+    <Scanning.Provider value={scanFiles}>
+      {children}
       {dragging && (
         <div className="video-drop" role="region" aria-label="Drop a video">
           <Film size={44} strokeWidth={1.5} aria-hidden />
           <span>Drop to scan</span>
         </div>
+      )}
+      {live && (
+        <Suspense fallback={null}>
+          <LiveWorld key={live.key} picture={live.picture} jobId={live.jobId} startedAt={live.startedAt} onClose={() => endLive(live.key)} />
+        </Suspense>
       )}
       {chips.length > 0 && (
         <div className="video-drop__chips">
@@ -137,6 +190,6 @@ export const VideoDrop: React.FC<{ onScanned: (scan: ScannedVideo) => void }> = 
           ))}
         </div>
       )}
-    </>
+    </Scanning.Provider>
   );
 };

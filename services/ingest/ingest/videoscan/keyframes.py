@@ -21,6 +21,7 @@ import numpy as np
 
 from ..moments.media import executable, probe
 
+SIDE = 640  # pixels on the long side of the pictures handed to the models (``grab``)
 SCAN_SIDE = 160  # pixels on the long side of the pictures the motion scan reads
 GRID = 3  # tiles across and down, each followed on its own
 

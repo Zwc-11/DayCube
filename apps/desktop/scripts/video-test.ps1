@@ -390,6 +390,22 @@ try {
   }
   Save-Result
 
+  # The depth models are kept loaded by the API: drop only once they are ready (load, then a warm-up of three shapes).
+  $depthClock = [Diagnostics.Stopwatch]::StartNew()
+  $depth = $null
+  while ($true) {
+    $health = Get-JsonOrNull '/api/health'
+    $depth = if ($health) { $health.depth } else { $null }
+    if ($depth -and $depth.state -eq 'ready') { break }
+    if ($depth -and $depth.state -eq 'failed') { Fail "the depth models failed to load: $($depth.error)" }
+    if ($app.HasExited) { Fail "DayCube exited (code $($app.ExitCode)) while the depth models loaded" }
+    if ($depthClock.Elapsed.TotalMinutes -gt 10) { Fail "the depth models were not ready after 10 minutes (state: $($depth.state))" }
+    Start-Sleep -Seconds 2
+  }
+  $result['depth'] = [ordered]@{ wait_s = Get-Seconds $depthClock; load_s = $depth.load_s; warm_s = $depth.warm_s; device = $depth.device }
+  Write-Host "Depth models ready on $($depth.device): load $($depth.load_s) s, warm-up $($depth.warm_s) s"
+  Save-Result
+
   # 4. The drop.
   if ($oleOk) {
     # 4a. The window must take it: the page's drop handler, WebView2 (not Tauri) handling file drops, and the
@@ -529,6 +545,57 @@ try {
       $worldSeconds, $mesh.triangles, $mesh.fused_frames, $mesh.frames.count, $keyframes)
   Save-Result
 
+  # The scan's latency, from the line the API appended to logs\scans.jsonl (the viewer's first_3d_ms, in a later line,
+  # arrives after the job ended: wait a little for it where the drop went through the window).
+  # The owner asked for a dropped video to show in 3D within 3 s: on a GPU that is a failure, on a cpu only recorded.
+  $boundMs = 3000
+  $scanLog = Join-Path $vault 'logs\scans.jsonl'
+  $scanLine = $null
+  $first3d = $null
+  $until = (Get-Date).AddSeconds(30)
+  do {
+    $entries = @()
+    if (Test-Path -LiteralPath $scanLog) {
+      foreach ($text in @(Get-Content -LiteralPath $scanLog -ErrorAction SilentlyContinue)) {
+        try { $entries += ($text | ConvertFrom-Json) } catch { continue }
+      }
+    }
+    $at = -1
+    for ($i = 0; $i -lt $entries.Count; $i++) { if ($entries[$i].timeline) { $at = $i } }
+    if ($at -ge 0) {
+      $scanLine = $entries[$at]
+      $first3d = $scanLine.timeline.first_3d_ms
+      for ($i = $at + 1; $i -lt $entries.Count; $i++) { if ($null -ne $entries[$i].first_3d_ms) { $first3d = $entries[$i].first_3d_ms } }
+    }
+    $needs3d = $oleOk -and $null -eq $first3d
+    if ($scanLine -and -not $needs3d) { break }
+    Start-Sleep -Seconds 2
+  } while ((Get-Date) -lt $until)
+  if (-not $scanLine) { Fail "logs\scans.jsonl has no scan line with a timeline ($scanLog)" }
+  $timeline = $scanLine.timeline
+  $device = if ($scanLine.device) { $scanLine.device } else { $depth.device }
+  $modelCall = if ($null -ne $scanLine.model_call_s) { $scanLine.model_call_s } else { $timeline.model_call_s }
+  $onGpu = [bool]$device -and $device -ne 'cpu'   # an unknown device is not bound
+  $result['latency'] = [ordered]@{
+    device = $device; bound_ms = $(if ($onGpu) { $boundMs } else { $null }); first_live_ms = $timeline.first_live_ms
+    first_window_ms = $timeline.first_window_ms; complete_ms = $timeline.complete_ms; first_3d_ms = $first3d
+    model_call_s = $modelCall; through_the_window = $oleOk; line = $scanLine
+  }
+  $shown = { param($v) if ($null -eq $v) { 'n/a' } else { "$v" } }
+  $latencyLine = 'latency: first 3D {0} ms ({1}), first live {2} ms, first window {3} ms, world {4} s, device {5}' -f `
+    (& $shown $first3d), $(if ($onGpu) { "bound $boundMs ms on a GPU" } else { 'not bound on cpu' }), (& $shown $timeline.first_live_ms),
+    (& $shown $timeline.first_window_ms), $result['world'].seconds, $device
+  Write-Host $latencyLine
+  Save-Result
+  if ($onGpu) {
+    if ($oleOk) {
+      if ($null -eq $first3d) { Fail "the viewer reported no first_3d_ms for the drop ($latencyLine)" }
+      if ($first3d -ge $boundMs) { Fail "first 3D took $first3d ms, the bound is $boundMs ms ($latencyLine)" }
+    } elseif ($null -eq $timeline.first_live_ms -or $timeline.first_live_ms -ge $boundMs) {
+      Fail "first live took $($timeline.first_live_ms) ms, the bound is $boundMs ms ($latencyLine)"
+    }
+  }
+
   # 6. What the window shows: it moves to the new moment by itself.
   Start-Sleep -Seconds 15
   if ($app.HasExited) { Fail "DayCube exited (code $($app.ExitCode)) before the screen was taken" }
@@ -572,6 +639,7 @@ $lines = @(
   ("pack: installed in {0:N0} s, {1} MB of environment, {2} MB of models" -f $result['pack'].install_s, $result['pack'].pack_mb, $result['pack'].models_mb),
   ("app: ready in {0:N0} s on port {1}" -f $result['app'].ready_s, $result['app'].port),
   "drop: $($result['os_drop'])",
+  $latencyLine,
   ("world: {0:N0} s from the drop, {1:N0} triangles, {2} fused frames, {3} keyframes, closed normally: {4}" -f `
       $result['world'].seconds, $result['world'].triangles, $result['world'].fused_frames, $result['world'].keyframes, $result['end'].closed_normally)
 )

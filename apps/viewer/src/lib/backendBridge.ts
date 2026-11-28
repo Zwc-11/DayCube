@@ -1,6 +1,6 @@
 import {
   DaycubeClient, ApiError, type Deletion, type Episode, type FeelingModel, type FeelingReport, type ItemSet, type ItemSetListed,
-  type Job, type LabelCorrection, type MapsConfig, type RecallOutcome, type RecallStatus, type RecallToday, type Seen,
+  type Job, type LabelCorrection, type LiveAnswer, type MapsConfig, type RecallOutcome, type RecallStatus, type RecallToday, type Seen,
 } from '@daycube/api-client';
 import type {
   AskResult as SchemaAskResult, DataCenter, DayNotes, DayResponse, DayReview, Entity, GazeLearning, KnowledgeGraph, Note,
@@ -567,6 +567,21 @@ export class BackendBridge {
   /** Follow a job to its end, `onUpdate` told of each snapshot. */
   followJob(id: string, onUpdate: (job: Job) => void, signal?: AbortSignal): Promise<Job> {
     return this.client.followJob(id, onUpdate, signal);
+  }
+
+  /** What a video scan has drawn of its world so far; throws an `ApiError` of 404 once the job has ended. */
+  liveFrames(id: string, signal?: AbortSignal): Promise<LiveAnswer> {
+    return this.client.liveFrames(id, signal);
+  }
+
+  /** A live frame's JPEG, or its depth (`.f16`). */
+  liveFile(id: string, name: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+    return this.client.liveFile(id, name, signal);
+  }
+
+  /** Tell the server how long the first 3D frame took from the drop (needs the vault token). */
+  liveSeen(id: string, firstMs: number): Promise<void> {
+    return this.client.liveSeen(id, firstMs);
   }
 
   /** The map settings (the Google tiles key); null without the vault token or the API. */

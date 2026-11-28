@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     # Meaning search: on when fastembed is installed (`uv sync --extra vector`); keywords otherwise.
     vector_search: bool = True
     embedding_model: str = "BAAI/bge-small-en-v1.5"
+    # The depth models of a video scan, loaded when the API starts and kept (about 3 GB of the GPU's memory,
+    # ingest/videoscan/warm.py); false: each scan loads its own and lets them go. Needs the poses environment.
+    depth_warm: bool = True
     anthropic_model: str = ""
     # Language models, each off by default ("": code alone, nothing leaves this machine).
     # "anthropic" uses the Anthropic API (ANTHROPIC_API_KEY, DAYCUBE_ANTHROPIC_MODEL); "local" an

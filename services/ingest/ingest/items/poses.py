@@ -11,15 +11,26 @@ size the model worked at, and ``sky`` (N, h, w), the sky mask of a model that ha
 model gives depth and sky only, no poses. Lengths are in the model's own unit, not metres:
 ``ingest.items.frames`` sets the scale, and ``ingest.videoscan`` too, with a metric model.
 
+``python poses.py --serve <folder> [video model] [--warm <shapes>]`` keeps ``VIDEO_MODEL`` and ``METRIC_MODEL``
+loaded, both, on the GPU where there is one (about 3 GB together), for the API's lifetime
+(``ingest.videoscan.warm``). ``--warm`` is a comma-separated list of ``<video|metric>:<pictures>:<width>x<height>``
+(``video:6:640x360,metric:1:640x360``): after the load, before ``ready``, the model the first word names is run
+once on that many blank pictures of that size, in that order, so that the first real call is not the one that
+pays for what a first call costs. It prints ``ready <device name> <seconds to load> <seconds to warm>`` when it is
+done, then answers each line ``<video|metric> <name>`` as above, with the model that the first word names, and
+prints ``<name>`` back or ``error <name> <one-line message>``: a request that fails does not end the server.
+
 ``python poses.py --fetch`` loads each of ``MODELS`` once, which downloads it into ``HF_HOME``: what the
 desktop app's ``poses`` pack does once its environment is built, so that the first scan waits for no download.
 """
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -41,19 +52,69 @@ def answer(prediction: Any) -> dict[str, Any]:
     return {name: value for name, field in FIELDS.items() if (value := getattr(prediction, field)) is not None}
 
 
+def predict(net: Any, pictures: Any) -> Any:
+    """The model's prediction for ``pictures`` (N, H, W, 3)."""
+    import torch
+
+    with torch.inference_mode():
+        return net.inference(list(pictures))
+
+
+def infer(net: Any, file: Path) -> None:
+    """The model's ``answer`` for the pictures in ``file`` (``.npy``), written beside it as ``.npz``."""
+    import numpy as np
+
+    np.savez(file.with_suffix(".npz"), **answer(predict(net, np.load(file))))
+
+
+def shapes(spec: str) -> list[tuple[str, int, int, int]]:
+    """``video:6:640x360,metric:1:640x360`` as ``[("video", 6, 640, 360), ("metric", 1, 640, 360)]``: the model,
+    how many pictures, their width and height."""
+    out = []
+    for item in filter(None, spec.split(",")):
+        kind, count, size = item.split(":")
+        width, height = size.split("x")
+        out.append((kind, int(count), int(width), int(height)))
+    return out
+
+
 def main(folder: Path, model: str = MODEL) -> None:
     answers, sys.stdout = sys.stdout, sys.stderr  # the package prints as it works; only answers go back
-    import numpy as np
     import torch
     from depth_anything_3.api import DepthAnything3
 
     net = DepthAnything3.from_pretrained(model).to("cuda" if torch.cuda.is_available() else "cpu").eval()
     for line in sys.stdin:
-        file = folder / f"{line.strip()}.npy"
-        with torch.inference_mode():
-            seen = net.inference(list(np.load(file)))
-        np.savez(file.with_suffix(".npz"), **answer(seen))
+        infer(net, folder / f"{line.strip()}.npy")
         print(line.strip(), file=answers, flush=True)
+
+
+def serve(folder: Path, video_model: str = VIDEO_MODEL, warm: Sequence[tuple[str, int, int, int]] = ()) -> None:
+    """Both of a scan's models, loaded once, and run once on each of the ``warm`` shapes (``shapes``); then each
+    line ``<video|metric> <name>`` on the input answered with ``<name>``, or ``error <name> <what went wrong, on
+    one line>``."""
+    answers, sys.stdout = sys.stdout, sys.stderr
+    import numpy as np
+    import torch
+    from depth_anything_3.api import DepthAnything3
+
+    started = time.monotonic()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    nets = {kind: DepthAnything3.from_pretrained(name).to(device).eval()
+            for kind, name in (("video", video_model), ("metric", METRIC_MODEL))}  # fmt: skip
+    loaded = time.monotonic()
+    for kind, count, width, height in warm:
+        predict(nets[kind], np.zeros((count, height, width, 3), np.uint8))
+    card = torch.cuda.get_device_name(0) if device == "cuda" else "cpu"
+    print(f"ready {card} {loaded - started:.1f} {time.monotonic() - loaded:.1f}", file=answers, flush=True)
+    for line in sys.stdin:
+        kind, _, name = line.strip().partition(" ")
+        try:
+            infer(nets[kind], folder / f"{name}.npy")
+        except Exception as error:  # a bad request is answered; the models stay loaded for the next
+            print(f"error {name} {' '.join(f'{type(error).__name__}: {error}'.split())}", file=answers, flush=True)
+        else:
+            print(name, file=answers, flush=True)
 
 
 def fetch() -> None:
@@ -75,5 +136,12 @@ def fetch() -> None:
 if __name__ == "__main__":
     if sys.argv[1:] == ["--fetch"]:
         fetch()
+    elif sys.argv[1:2] == ["--serve"]:
+        parser = argparse.ArgumentParser(prog="poses.py --serve")
+        parser.add_argument("folder", type=Path)
+        parser.add_argument("model", nargs="?", default=VIDEO_MODEL)
+        parser.add_argument("--warm", type=shapes, default=[])
+        arguments = parser.parse_args(sys.argv[2:])
+        serve(arguments.folder, arguments.model, arguments.warm)
     else:
         main(Path(sys.argv[1]), *sys.argv[2:3])

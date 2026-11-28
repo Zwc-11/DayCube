@@ -180,7 +180,8 @@ and its depth is recorded as estimated by the model.
 
 A video can also be dropped on the viewer's window, on any page: the viewer sends the file to the API
 (`POST /videos`), follows the scan in a chip that names the step it is at (Reading the video, Starting the depth models
-while the first window loads them, Measuring depth with the windows done, Setting the scale, Filing it, Making the preview,
+while the first window loads them (not told when the models were loaded and ready before the drop: the first window is then
+Measuring depth 0 of N like the rest), Measuring depth with the windows done, Setting the scale, Filing it, Making the preview,
 Building the world), and opens the new world
 on its place when it is done (it takes the first video of a drop, and later drops wait, one scan at a time). The copy is kept in `vault/inbox/videos` only
 while its job runs and is deleted when the job ends, whichever way it ends (the file you dropped is not touched; a
@@ -297,9 +298,9 @@ what makes the difference (`dataset.read_source`):
   panel), **Points** in place of the **LiDAR** tab, and the mesh's check "from the depth-model
   points". A LiDAR scan's wording is unchanged.
 
-**Models.** Both run through `ingest/items/poses.py`, one after the other, never together: the
-first leaves the GPU before the second loads. `--model` names the first, the one that gives each
-window's cameras, intrinsics, depth and confidence. `DA3METRIC-LARGE` gives depth in metres and a sky
+**Models.** Both run through `ingest/items/poses.py --serve`, in one child process that has both loaded
+(about 3 GB together; [below](#the-live-world-the-warm-models-and-the-timeline)). `--model` names the
+first, the one that gives each window's cameras, intrinsics, depth and confidence. `DA3METRIC-LARGE` gives depth in metres and a sky
 mask; it is Apache-2.0 on its Hugging Face card and in the Depth-Anything-3 README's table.
 
 | `--model depth-anything/…` | Hugging Face card | README's table | Path error after the scale fit | Rotation (median) | Metres scale error | Depth error | Seconds |
@@ -323,8 +324,8 @@ Face (`DA3-BASE` 0.54 GB, `DA3METRIC-LARGE` 1.34 GB; `DA3-LARGE-1.1` is 1.64 GB)
 
 - **The poses environment**: `uv sync --project services/poses`. Without it `scan-video` stops and
   says so. Everything else in the conversion is numpy and ffmpeg; the core imports no GPU package.
-- **A GPU is used when there is one**: the child process loads the model on CUDA when PyTorch sees
-  it, else on the CPU. The environment's PyTorch is the CUDA 12.8 build on Windows and the CPU build
+- **A GPU is used when there is one**: the child process loads the models on CUDA when PyTorch sees
+  them, else on the CPU. The environment's PyTorch is the CUDA 12.8 build on Windows and the CPU build
   elsewhere.
 - **Open3D** for the mesh (`uv sync --extra mesh`); without it the scan has its point preview only.
 
@@ -374,6 +375,86 @@ how to make its video and run it.
 
 Not measured: anything on a GPU, a trained splat from such a capture, a phone's video, and a video
 longer than 87 s.
+
+### The live world, the warm models and the timeline
+
+A dropped video shows as a 3D world within seconds and the world grows from there; the viewer's side
+is [live](live.md). Three parts make that, and the scan's files and answer are what they were.
+
+**The depth models stay loaded** (`videoscan/warm.py`). A scan used to start a process and load
+`DA3-BASE`, then `DA3METRIC-LARGE`: 9.9 s and 19.8 s cold on an RTX 5070. Now
+`python ingest/items/poses.py --serve <folder>` loads both once and keeps them, on CUDA where there is
+one (about 3 GB together; the card has 12). When both are in it runs each shape of `--warm` once
+(below), then prints `ready <device name> <seconds to load> <seconds to warm up>` and answers each line
+`<video|metric> <name>`: the pictures in `<folder>/<name>.npy` in, `<folder>/<name>.npz` out
+(`poses.answer`, as before), the name back or `error <name> <message>` for a request that fails, which
+does not end the server.
+
+**Warm-up.** The first call after a load is the slow one (6.1 s for 6 pictures on the RTX 5070, request
+72), and that would be the first frame of the first drop. `--serve <folder> [video model] [--warm
+<shapes>]` takes `<shapes>` as `kind:count:WxH` items joined by commas, for example
+`video:1:640x360,video:6:640x360,metric:1:640x360` (`poses.shapes`; no spaces, so it needs no quoting on
+Windows); each is one inference on `count` blank RGB pictures (`uint8`, zeros) of `W` x `H`, in the order
+given, before `ready`. Without `--warm` nothing is run and `warm_s` is 0.0. `poses.py` does not import
+`ingest`, so `warm.Depth` passes the shapes it wants (`warm.WARM_SHAPES`): the video model with 1 picture
+(the live view's first frame) and with `WINDOW` = 6 (a window of the join), and the metric model with 1.
+The size is `SIDE` = 640 on the long side at 16:9, 640 x 360, because that is what `keyframes.grab` hands
+the models for a 1080p or 4K video, a screen recording or a phone held across. A 4:3 or an upright video
+arrives at a shape that is not warmed here; how much of a first call's cost depends on the shape is not
+measured. A warm-up that fails ends the server before it says `ready`, and the client reports state
+`failed` as it does for a failed load. `load_s` is the load alone; `warm_s` the warm-up alone.
+
+- `warm.Depth` is its client: `start()` begins loading without waiting; `video(pictures)` and
+  `metric(pictures)` wait for ready and answer one request at a time; a child that died is started again
+  by the next call; `status()` is `{state: loading|ready|failed|off, device, load_s, warm_s, error}`;
+  `last_call_s` is the last call's seconds (not the load it waited for); `close()` ends it.
+- The API starts one when it starts (the poses environment must exist) and closes it at shutdown; every
+  video job uses it. `GET /health` reports its `status()` as `depth`. `DAYCUBE_DEPTH_WARM=0` keeps the
+  API from holding the models: each scan then loads its own, as the command does (while the video is
+  read) and lets them go at its end. The command's `--model` is the video model of that child.
+- Not measured: a warm call, and the warm-up itself. Once loaded, 6 pictures took 6.1 s on the first,
+  warming-up call; no call after it has been timed, and no real model was run for this change (the tests
+  use stand-ins). `warm_s` of `/health` is where the warm-up's number will come from, and each scan's
+  `model_call_s` (below) the calls after it.
+
+**The first frame, then every window** (`videoscan/live.py`, `convert(..., live=)`). Without `live`
+`convert` does exactly what it did. With it:
+
+1. Right after the video's header is read, before it is scanned for motion, frame 0 goes to the video
+   model alone and is published as stage `first`: its camera is the identity, its intrinsics and depth
+   the model's.
+2. After each window of the join, every keyframe so far is published as stage `windows`, in the one
+   frame the windows are joined in (the first window's frame and unit), and the first frame's entry
+   is dropped. A window never moves a keyframe laid before it, so a keyframe's files are written once.
+
+The files are in `inbox/videos/<id>/live/` beside the uploaded copy and go with it when the job ends:
+`<key>.jpg` (the picture the models saw, `SIDE` = 640 px on the long side, JPEG at quality 85: FFmpeg's `-q:v 4`, which quantises as libjpeg's 85 does, a mean luma step of 16.4 against 17.3),
+`<key>.f16` (depth along the camera's z, little-endian float16, row-major, 0 where unknown) and
+`frames.json`, replaced atomically with a `version` that grows by one on each write. Depth is halved,
+every other pixel, while wider than `LIVE_DEPTH_W` = 256: the viewer draws a grid of at most that many
+columns. Depth is in the first window's unit, not metres. The routes are in [api](api.md#local-api).
+
+Timing, with the stand-ins (so only the decode and the file writes are real): the first frame is
+published 0.25 s after `convert` began on the tests' 8 s walk (256 x 192) and 0.35 s on a 30 s 1080p
+clip at 30 fps (median of 7 runs on 2 CPU cores; the video's header, frame 0 decoded and scaled, one
+FFmpeg for the JPEG). The upload, the model's call on one picture and any model load come on top.
+
+**The timeline** (`api/jobs.py`, `api/videos.py`, `api/live.py`). A video job's `timeline`, at
+`GET /jobs/{id}`, is milliseconds since the POST arrived (the server's `time.monotonic`), a mark once:
+
+| Field | When |
+| --- | --- |
+| `received_ms` | the body is all on disk |
+| `first_live_ms` | frame 0 is published |
+| `first_window_ms` | the first window's keyframes are published |
+| `complete_ms` | the job is complete (the world filed and the day's search records updated); not set when it fails |
+| `first_3d_ms` | the viewer's own measure, from the drop to the first 3D frame drawn (`POST /jobs/{id}/seen`) |
+| `device`, `model_call_s` | of the API's models: where they run, and the seconds of the first frame's call |
+
+When the scan ends, whichever way, one line goes to `vault/logs/scans.jsonl`: `at`, `name` (the
+upload's safe name), `video_s` (seconds of video) and `keyframes` (null for a scan that failed),
+`timeline`, `device` and `status` (`complete` or `failed`). A `first_3d_ms` that arrives after that line
+is written is a line of its own: `at`, `job`, `first_3d_ms`.
 
 ## What is written
 
@@ -630,14 +711,30 @@ floor.
   - that the scan pipeline's pose check passes on it, and what `capture.json` says
   - a video held upright, a camera that does not move (refused before a model runs), and keyframes
     spaced by motion
-  - the steps told, in order, with the depth windows done out of all of them
-  - the two models used one after the other, and the moment the scan becomes ("Video scan", its depth
-    "estimated by" the model, `depth_by` in its `splat` and `mesh` entries)
+  - the steps told, in order, with the depth windows done out of all of them, and without `Starting the depth
+    models` for models that were ready before the scan began
+  - the two models loaded once for a scan and let go after it, or the loaded ones it is given left loaded, and
+    the moment the scan becomes ("Video scan", its depth "estimated by" the model, `depth_by` in its `splat`
+    and `mesh` entries)
+  - `poses.py --serve` with stand-ins for the Depth Anything 3 package and torch, run as `__main__`: the
+    `ready` line (a GPU's name, or `cpu`, the seconds to load and to warm up), both models answering by
+    their key, an error line for a request that fails, the video model the command names, the warm-up's
+    inferences (video 1, video 6, metric 1, blank `uint8` pictures of the size asked) arriving in order and
+    before `ready`, none without `--warm`, a warm-up that fails and an argument that is not a shape
+  - the live view: the first frame published before the video is scanned for motion, each window's keyframes
+    after it (versions growing by one, the first frame's entry gone, files written once), the depth files'
+    size and type, a depth wider than the grid halved, and a write that fails tried again by the next
+- `services/ingest/tests/test_warm.py` runs `warm.Depth` against a stand-in server script: start does not
+  wait, calls do, one request at a time, a killed child started again, a failed request and a failed load
+  said, close, the command line the child gets (the shapes it is to warm up on) and `warm_s` in `status()`
 - `services/ingest/tests/test_api_videos.py` drops videos on `POST /videos` with a stand-in for the scan (no
   model runs). It checks:
   - the job's messages (the step the scan is at, and no line meant for a terminal), its `pct` only for a
     step with a count, its result, the bytes and modified time the scan was handed, the day's search
     records brought up to date, and the copy gone afterwards
+  - the live routes while the scan runs (the frames, a picture, a depth map, no name `frames.json` does not
+    list), the timeline's fields growing in order, `seen` before and after the scan's end, the line in
+    `logs/scans.jsonl` and the second one, `/health`'s `depth`, and the models started and closed with a warm API
   - a scan that fails: its own sentence when it is meant for people, else a plain one with the error logged,
     and the copy gone
   - names that try to leave the inbox, no token, an upload over the limit, a full job registry

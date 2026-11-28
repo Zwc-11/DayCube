@@ -281,15 +281,52 @@ export interface SplatCameras {
   fov_short_deg: number;
 }
 
+/** Where a video scan's time went, in milliseconds from the moment its upload arrived (server clock); null
+ *  until that point is reached. `first_3d_ms` is the viewer's own measure, from the drop to the first 3D
+ *  frame drawn (`seen`). For tests and the scans log; the viewer shows none of it. */
+export interface JobTimeline {
+  received_ms: number | null;
+  first_live_ms: number | null;
+  first_window_ms: number | null;
+  complete_ms: number | null;
+  first_3d_ms: number | null;
+}
+
 /** A job as `GET /jobs/{id}` reports it. A video scan's `message` is the step it is at; when that step has
  *  a count (`total` over 0) `pct` is how far it is, and otherwise `pct` is not of this step. Its `result` is
- *  the `day` and `moment` it made. */
+ *  the `day` and `moment` it made; its `timeline` and the `device` its depth models ran on are for tests. */
 export interface Job {
   status: 'queued' | 'running' | 'complete' | 'failed';
   message: string;
   pct?: number;
   total?: number;
   result?: Record<string, unknown>;
+  timeline?: JobTimeline;
+  device?: string;
+}
+
+/** A file of a live frame: its name for `liveFile`, and its size in samples (a picture's pixels; a depth map's
+ *  columns and rows, at most 256 columns). */
+export interface LiveFile { name: string; w: number; h: number }
+
+/** One keyframe of a scan under way (docs/live.md). `K` (3x3, rows) is at the picture's size; `c2w` (4x4,
+ *  rows) takes the camera to the live frame of reference, in OpenCV axes: x right, y down, z forward. */
+export interface LiveFrame {
+  key: string;
+  index: number;
+  t: number;
+  K: number[][];
+  c2w: number[][];
+  image: LiveFile;
+  depth: LiveFile;
+}
+
+/** `GET /jobs/{id}/live`. `none` (version 0) is nothing yet; `first` is the video's frame 0 alone, with an
+ *  identity camera; `windows` is every keyframe so far in one frame of reference. */
+export interface LiveAnswer {
+  version: number;
+  stage: 'none' | 'first' | 'windows';
+  frames: LiveFrame[];
 }
 
 /** A scan takes minutes and its messages come seconds apart: once a second keeps what is shown current
@@ -490,6 +527,24 @@ export class DaycubeClient {
     return this.request(`/videos?${query}`, {
       method: 'POST', body: file, headers: { 'Content-Type': file.type || 'application/octet-stream' }, signal,
     }) as Promise<{ job_id: string }>;
+  }
+  /** The token as a header for a GET: reads send none, but the live routes are a job's, so they send it when there is one. */
+  private bearer(): HeadersInit | undefined {
+    const token = this.getToken();
+    return token ? { Authorization: `Bearer ${token}` } : undefined;
+  }
+  /** What a video scan has drawn of its world so far; 404 once the job has ended (its live files are gone). */
+  liveFrames(id: string, signal?: AbortSignal) {
+    return this.request(`/jobs/${encodeURIComponent(id)}/live`, { signal, headers: this.bearer() }) as Promise<LiveAnswer>;
+  }
+  /** A live frame's file: its JPEG, or its depth as little-endian float16 (`.f16`). */
+  async liveFile(id: string, name: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+    const response = await this.response(`/jobs/${encodeURIComponent(id)}/live/${encodeURIComponent(name)}`, { signal, headers: this.bearer() });
+    return response.arrayBuffer();
+  }
+  /** Tell the server how long it took from the drop to the first 3D frame drawn (needs the vault token). */
+  async liveSeen(id: string, firstMs: number): Promise<void> {
+    await this.response(`/jobs/${encodeURIComponent(id)}/seen`, { method: 'POST', body: JSON.stringify({ first_3d_ms: firstMs }) });
   }
   renamePlace(place_id: string, name: string) {
     return this.request('/places/rename', { method: 'POST', body: JSON.stringify({ place_id, name }) });

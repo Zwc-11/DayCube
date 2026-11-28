@@ -13,6 +13,7 @@ import {
   type NodeKind,
 } from '../../lib/noteGraph';
 import type { VaultView } from '../home/VaultDialog';
+import { ChooseVideo } from '../shell/ChooseVideo';
 import { BrandMark } from '../shell/TopBar';
 import { FileTree } from './FileTree';
 import { GraphCanvas, type GraphHandle } from './GraphCanvas';
@@ -449,6 +450,7 @@ const KnowledgePage: React.FC<KnowledgePageProps> = ({ note, date, days, onOpenN
         <button type="button" className="icon-btn" aria-label="Your data" title="Your data" onClick={() => setVault('data')}>
           <Database size={15} />
         </button>
+        <ChooseVideo />
       </header>
       {vault && (
         <Suspense fallback={null}>

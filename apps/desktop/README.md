@@ -38,9 +38,13 @@ After the smoke test, the workflow step **Scan a dropped video in the installed 
    (an environment limit, not the app's failure) and the script POSTs the video as the page would.
 3. The scan must end in a moment under 2026-10-21 whose `scene.json` has a mesh with triangles and its
    frames, an empty `inbox\videos`, and a `scan` in `GET /api/worlds`; then the window is photographed.
-4. A normal close, then force; no process from the install or from `packs\` may be left.
+4. The depth models must be ready (`/api/health`) before the drop. The scan's latency is read from
+   `vault\logs\scans.jsonl`: on a GPU the first 3D frame must be drawn within 3 s of the drop (the owner's
+   number; from the viewer's own report after a window drop, else `first_live_ms` where the script POSTs);
+   on a CPU it is only recorded.
+5. A normal close, then force; no process from the install or from `packs\` may be left.
 
 Evidence is in the `daycube-windows` artifact, under `smoke/video`: `video-test.json` (every number: the
 pack's and the models' size and install time, seconds from the drop to the world, triangles, fused frames,
-keyframes, and where the script POSTs the video, the job's messages with their seconds), `world.png`, `selftest.json`, `window-requests.json`,
+keyframes, the depth models' load and warm-up, the scan's latency from `logs\scans.jsonl`, and where the script POSTs the video, the job's messages with their seconds), `world.png`, `selftest.json`, `window-requests.json`,
 `install-pack.txt`, `poses.log` and `vault-logs`.

@@ -9,7 +9,9 @@ of an ordinary video those, so the same pipeline makes the same 3D from it:
 - ``settle``: metres from a metric model, up from the cameras and the surfaces, each depth map
   settled against its neighbours, with a confidence that says which pixels another view confirms;
 - ``capture``: the capture's files; ``run``: the whole conversion, then the same import, preview
-  and mesh as for a LiDAR scan (``daycube scan-video``).
+  and mesh as for a LiDAR scan (``daycube scan-video``);
+- ``warm``: the two models kept loaded in their own process; ``live``: what the viewer draws while the
+  scan runs (the video's first picture, then every keyframe so far).
 
 Everything here is numpy; the models run in their own environment (``ingest.items.poses``).
 """

@@ -12,7 +12,8 @@ from pydantic import Field
 from ..capture.synthesize import capture_days
 from ..generated.event import Event
 from ..vault import Record, read_json
-from .deps import AUTHORIZED, RequestModel, TheSettings, TheStore, TheVault, conditional
+from ..videoscan.warm import OFF
+from .deps import AUTHORIZED, RequestModel, TheDepth, TheSettings, TheStore, TheVault, conditional
 
 router = APIRouter()
 
@@ -50,11 +51,12 @@ class SpeakerRequest(RequestModel):
 
 
 @router.get("/health")
-def health(settings: TheSettings, store: TheStore) -> Record:
+def health(settings: TheSettings, store: TheStore, depth: TheDepth) -> Record:
     return {
         "status": "ok",
         "version": "0.1.0",
         "timezone": settings.timezone,
+        "depth": depth.status() if depth is not None else OFF,  # the video scan's models (``Depth.status``)
         "capabilities": {
             "vault": True,
             "fts_search": True,
