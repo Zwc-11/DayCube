@@ -51,10 +51,13 @@ jobs:
           $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
           foreach ($tool in 'ffmpeg', 'ffprobe') {
             if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { Write-Host "::error::$tool is not on PATH after installing FFmpeg"; exit 1 }
-            & $tool -version | Select-Object -First 1
+            $version = & $tool -version   # the whole output: a pipe into Select-Object -First would cut the program off
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error::$tool -version exited with $LASTEXITCODE"; exit 1 }
+            Write-Host $version[0]
           }
           # Later steps (the video test starts DayCube.exe, which finds ffmpeg through PATH) get Chocolatey's shim folder.
           Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:ChocolateyInstall 'bin')
+          exit 0   # the runner exits with the last native command's code
       - name: Scan a dropped video in the installed app
         shell: powershell
         run: ./apps/desktop/scripts/video-test.ps1 -Video fixtures/video-walk/walk.mp4 -Out "$env:RUNNER_TEMP/smoke/video"
