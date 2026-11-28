@@ -86,10 +86,11 @@ public static class DropFile
     [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr window, out RECT rect);
     [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr window, ref POINT point);
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT point);
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT point);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
-    [DllImport("user32.dll")] private static extern uint SendInput(uint count, INPUT[] inputs, int size);
+    [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, INPUT[] inputs, int size);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("ole32.dll")] private static extern int OleInitialize(IntPtr reserved);
     [DllImport("ole32.dll")] private static extern void OleUninitialize();
@@ -105,6 +106,23 @@ public static class DropFile
     {
         [PreserveSig] int QueryContinueDrag([MarshalAs(UnmanagedType.Bool)] bool escapePressed, int keyState);
         [PreserveSig] int GiveFeedback(int effect);
+    }
+
+    // What happened, kept in static fields so that every result, a timeout's too, can say it (one drag at a time).
+    private static volatile int queryCalls;
+    private static volatile int feedbackCalls;
+    private static volatile int inputCalls;
+    private static volatile int inputsRefused;        // SendInput calls that inserted no event
+    private static int firstInputReturn = -1;
+    private static int firstInputError = -1;
+    private static string cursorNote = "cursor not placed";
+    private static string foregroundNote = "foreground not checked";
+
+    private static string Evidence()
+    {
+        return "[SendInput first returned " + firstInputReturn + " (Win32 error " + firstInputError + "), " + inputCalls
+            + " calls, " + inputsRefused + " inserted nothing; " + cursorNote + "; " + foregroundNote
+            + "; QueryContinueDrag " + queryCalls + " calls, GiveFeedback " + feedbackCalls + " calls]";
     }
 
     // The source: it holds the drag until the target has answered with an effect for a few DragOver calls
@@ -124,6 +142,7 @@ public static class DropFile
 
         public int QueryContinueDrag(bool escapePressed, int keyState)
         {
+            queryCalls++;
             if (escapePressed) { Why = "Escape pressed"; return DRAGDROP_S_CANCEL; }
             if (accepted >= ACCEPTED_IN_A_ROW) return DRAGDROP_S_DROP;
             if (clock.ElapsedMilliseconds > limitMs)
@@ -137,6 +156,7 @@ public static class DropFile
         public int GiveFeedback(int effect)
         {
             Feedback++;
+            feedbackCalls++;
             LastEffect = effect;
             accepted = (effect & DROPEFFECT_ANY) != DROPEFFECT_NONE ? accepted + 1 : 0;
             return DRAGDROP_S_USEDEFAULTCURSORS;
@@ -196,7 +216,11 @@ public static class DropFile
         input[0].mi.dx = Normalize(x - GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN));
         input[0].mi.dy = Normalize(y - GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
         input[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        SendInput(INPUTS_PER_CALL, input, Marshal.SizeOf(typeof(INPUT)));
+        uint sent = SendInput(INPUTS_PER_CALL, input, Marshal.SizeOf(typeof(INPUT)));
+        int error = sent == 0 ? Marshal.GetLastWin32Error() : 0;
+        if (inputCalls == 0) { firstInputReturn = (int)sent; firstInputError = error; }
+        inputCalls++;
+        if (sent == 0) inputsRefused++;
     }
 
     // The window to the front. Windows refuses SetForegroundWindow to a process that did not get the last
@@ -223,7 +247,13 @@ public static class DropFile
         if (!GetClientRect(window, out client)) return false;
         screen.X = (client.Left + client.Right) / 2;
         screen.Y = (client.Top + client.Bottom) / 2;
-        return ClientToScreen(window, ref screen) && SetCursorPos(screen.X, screen.Y);
+        if (!ClientToScreen(window, ref screen)) return false;
+        bool placed = SetCursorPos(screen.X, screen.Y);
+        POINT now;
+        bool read = GetCursorPos(out now);
+        cursorNote = "SetCursorPos(" + screen.X + "," + screen.Y + ") " + placed + ", GetCursorPos "
+            + (read ? now.X + "," + now.Y : "failed");
+        return placed;
     }
 
     private static string Drag(IntPtr window, string path, int timeoutMs)
@@ -234,6 +264,8 @@ public static class DropFile
         POINT at;
         if (!Aim(window, out at)) return "error could not put the cursor in the window's client area";
         Thread.Sleep(SETTLE_MS);
+        IntPtr top = GetForegroundWindow();
+        foregroundNote = "foreground window is " + (top != IntPtr.Zero && GetAncestor(top, GA_ROOT) == GetAncestor(window, GA_ROOT) ? "the target's" : "not the target's");
         IntPtr under = WindowFromPoint(at);
         string over = under != IntPtr.Zero && GetAncestor(under, GA_ROOT) == GetAncestor(window, GA_ROOT) ? "window" : "covered";
 
@@ -255,9 +287,9 @@ public static class DropFile
         GC.KeepAlive(source);
 
         string seen = "(foreground=" + front + ", cursor over the " + over + ", " + source.Feedback + " feedback calls, last effect " + source.LastEffect + ")";
-        if (result == DRAGDROP_S_DROP) return "dropped effect=" + effect + " " + seen;
-        if (result == DRAGDROP_S_CANCEL) return "cancelled: " + source.Why + " " + seen;
-        return "error DoDragDrop returned 0x" + result.ToString("X8") + " " + seen;
+        if (result == DRAGDROP_S_DROP) return "dropped effect=" + effect + " " + seen + " " + Evidence();
+        if (result == DRAGDROP_S_CANCEL) return "cancelled: " + source.Why + " " + seen + " " + Evidence();
+        return "error DoDragDrop returned 0x" + result.ToString("X8") + " " + seen + " " + Evidence();
     }
 
     private static string Run(IntPtr window, string path, int timeoutMs)
@@ -265,7 +297,7 @@ public static class DropFile
         int started = OleInitialize(IntPtr.Zero);
         if (started < 0) return "error OleInitialize returned 0x" + started.ToString("X8");
         try { return Drag(window, path, timeoutMs); }
-        catch (Exception e) { return "error " + e.GetType().Name + ": " + e.Message; }
+        catch (Exception e) { return "error " + e.GetType().Name + ": " + e.Message + " " + Evidence(); }
         finally { OleUninitialize(); }
     }
 
@@ -273,12 +305,15 @@ public static class DropFile
     // STA that pumps messages while the drag lasts). Waits at most `timeoutMs` for the target to accept.
     public static string Drop(IntPtr window, string path, int timeoutMs)
     {
+        queryCalls = 0; feedbackCalls = 0; inputCalls = 0; inputsRefused = 0;
+        firstInputReturn = -1; firstInputError = -1;
+        cursorNote = "cursor not placed"; foregroundNote = "foreground not checked";
         string result = "error the drag did not run";
         Thread thread = new Thread(delegate () { result = Run(window, path, timeoutMs); });
         thread.SetApartmentState(ApartmentState.STA);
         thread.IsBackground = true;
         thread.Start();
-        if (!thread.Join(timeoutMs + JOIN_SLACK_MS)) return "error the drag did not return within " + (timeoutMs + JOIN_SLACK_MS) + " ms";
+        if (!thread.Join(timeoutMs + JOIN_SLACK_MS)) return "error the drag did not return within " + (timeoutMs + JOIN_SLACK_MS) + " ms " + Evidence();
         return result.Replace("\r", " ").Replace("\n", " ");
     }
 }

@@ -329,9 +329,12 @@ try {
     $oleOk = ($received.Count -eq 1 -and [string]::Equals($received[0], $Video, [StringComparison]::OrdinalIgnoreCase))
     $oleNote = "DropFile said: $oleResult; the control received: $($received -join ', ')"
   }
-  if (-not $probe.Close(5000)) { Write-Host 'The control window did not close in 5 s' }
+  $probeClosed = $probe.Close(5000)   # a drag thread stuck in OLE can hold the control window's thread too
+  if (-not $probeClosed) { Write-Host 'The control window did not close in 5 s' }
   $result['ole_ok'] = $oleOk
-  $result['ole'] = [ordered]@{ drop = $oleResult; received = $received }
+  # DropFile ends every result with its evidence: [SendInput ..., cursor ..., foreground ..., OLE callback counts].
+  $evidence = if ($oleResult -match '(\[SendInput[^\]]*\])') { $Matches[1] } else { '' }
+  $result['ole'] = [ordered]@{ drop = $oleResult; received = $received; evidence = $evidence; probe_closed = $probeClosed }
   if ($oleOk) {
     $result['os_drop'] = 'tested: the video was dropped on the window as Explorer drops it'
   } else {
@@ -529,4 +532,7 @@ $lines | ForEach-Object { Write-Host $_ }
 if ($env:GITHUB_STEP_SUMMARY) {
   Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value (@('### Dropped video, installed app') + ($lines | ForEach-Object { "- $_" }))
 }
+# A drag thread stuck inside DoDragDrop is a background thread (and so is its mouse thread, which stops by itself
+# after the drag's time plus 15 s): neither keeps this process alive, and neither touches the app, which is ended by
+# taskkill above. exit ends the host process whatever threads are left.
 exit 0   # the step's exit code is the last native command's, which taskkill need not have set to 0
