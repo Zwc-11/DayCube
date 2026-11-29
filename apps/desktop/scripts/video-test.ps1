@@ -752,13 +752,18 @@ try {
   # 7. What the window shows: it moves to the new moment by itself.
   Start-Sleep -Seconds 15
   if ($app.HasExited) { Fail "DayCube exited (code $($app.ExitCode)) before the screen was taken" }
-  $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-  $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
-  $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-  $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-  $bitmap.Save((Join-Path $Out 'world.png'), [System.Drawing.Imaging.ImageFormat]::Png)
-  $graphics.Dispose()
-  $bitmap.Dispose()
+  if ($NoDrag) {   # the whole screen would be the person's own, not the window's
+    $result['screenshot'] = 'skipped: -NoDrag'
+    Write-Host "screenshot: $($result['screenshot'])"
+  } else {
+    $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+    $bitmap.Save((Join-Path $Out 'world.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+    $graphics.Dispose()
+    $bitmap.Dispose()
+  }
 
   # 8. The end: a normal close first, then force. Nothing from the install or the packs may be left.
   $clock = [Diagnostics.Stopwatch]::StartNew()
