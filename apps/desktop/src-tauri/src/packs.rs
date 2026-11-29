@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::layout::{Layout, PACKS, PAINTER, POSES};
 use crate::process::Tree;
-use crate::services::tail;
+use crate::services::{now, tail};
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct PackState {
@@ -32,6 +32,18 @@ enum Install {
 /// Each pack's install in this run of the app.
 #[derive(Default)]
 pub struct Packs(Arc<Mutex<HashMap<String, Install>>>);
+
+/// What ``packs/<name>.state`` says of the pack's install, as the vault API reads it (``ingest/api/packs.py``): it
+/// lives beyond this run of the app, which its in-memory ``Install`` does not.
+const INSTALLING: &str = "installing";
+const INSTALLED: &str = "installed";
+const FAILED: &str = "failed";
+/// What an install that the app did not see to its end is rewritten as when the app next starts.
+pub const INTERRUPTED: &str = "the app quit during the install";
+/// A reader that has the state file open (Python on Windows opens without ``FILE_SHARE_DELETE``) makes the rename over
+/// it fail for as long as it reads: a few bytes, so a few tries a few milliseconds apart.
+const RENAME_TRIES: u32 = 10;
+const RENAME_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The uv command that installs ``name``: the pack's own project, locked, into the packs folder,
 /// on the app's own Python (no download of another one).
@@ -94,6 +106,49 @@ fn log_path(layout: &Layout, name: &str) -> PathBuf {
     layout.packs.join(format!("{name}.log"))
 }
 
+pub fn state_path(packs: &Path, name: &str) -> PathBuf {
+    packs.join(format!("{name}.state"))
+}
+
+/// ``packs/<name>.state``: ``{"state": "installing", "at": <unix s>}`` when an install starts, ``{"state": "installed",
+/// "at": ..}`` or ``{"state": "failed", "why": <``PackState::failed``>, "at": ..}`` when it ends. Written to a file beside
+/// it and renamed over it, so that a reader never sees half of one. A failure to write is the log's and the caller's
+/// to ignore: the install goes on, and the API sees no state.
+fn write_state(packs: &Path, name: &str, state: &str, why: Option<&str>) -> std::io::Result<()> {
+    std::fs::create_dir_all(packs)?;
+    let mut body = serde_json::json!({ "state": state, "at": now() });
+    if let Some(why) = why {
+        body["why"] = serde_json::Value::from(why);
+    }
+    let (path, temp) = (state_path(packs, name), packs.join(format!("{name}.state.tmp")));
+    std::fs::write(&temp, body.to_string())?;
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match std::fs::rename(&temp, &path) {
+            Ok(()) => return Ok(()),
+            Err(e) if tries >= RENAME_TRIES => {
+                let _ = std::fs::remove_file(&temp);
+                return Err(e);
+            }
+            Err(_) => std::thread::sleep(RENAME_WAIT),
+        }
+    }
+}
+
+fn note_state(packs: &Path, name: &str, state: &str, why: Option<&str>) {
+    if let Err(e) = write_state(packs, name, state, why) {
+        eprintln!("DayCube: could not write {}: {e}", state_path(packs, name).display());
+    }
+}
+
+/// The ``state`` of ``packs/<name>.state``, None where the file is missing or not what ``write_state`` writes.
+fn read_state(packs: &Path, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(state_path(packs, name)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get("state")?.as_str().map(str::to_string)
+}
+
 impl Packs {
     pub fn state(&self, layout: &Layout, name: &str) -> PackState {
         let last = self.0.lock().unwrap().get(name).cloned();
@@ -122,7 +177,8 @@ impl Packs {
         }
         let (log, mut command) = (log_path(layout, name), sync_command(layout, &uv, name));
         let then = after_sync(layout, name);
-        let (jobs, name) = (self.0.clone(), name.to_string());
+        let (jobs, name, packs) = (self.0.clone(), name.to_string(), layout.packs.clone());
+        note_state(&packs, &name, INSTALLING, None);
         std::thread::spawn(move || {
             let outcome = run(&mut command, &log, false).and_then(|()| match then {
                 Some(mut then) => {
@@ -131,12 +187,33 @@ impl Packs {
                 None => Ok(()),
             });
             let ok = outcome.is_ok();
+            match &outcome {
+                Ok(()) => note_state(&packs, &name, INSTALLED, None),
+                Err(why) => note_state(&packs, &name, FAILED, Some(why)),
+            }
             jobs.lock().unwrap().insert(name, outcome.map_or_else(Install::Failed, |()| Install::Done));
             if ok {
                 done();
             }
         });
         Ok(())
+    }
+
+    /// At the app's start: an ``installing`` state file belongs to an app that quit before the install ended (this run
+    /// has begun none), so it is rewritten as ``failed``, for the API to say so; every other file is left as it is.
+    /// The names of the packs it did that for.
+    pub fn reset_interrupted(&self, layout: &Layout) -> Vec<String> {
+        let running = self.0.lock().unwrap();
+        let mut reset = Vec::new();
+        for name in PACKS {
+            if running.get(name) != Some(&Install::Running)
+                && read_state(&layout.packs, name).as_deref() == Some(INSTALLING)
+            {
+                note_state(&layout.packs, name, FAILED, Some(INTERRUPTED));
+                reset.push(name.to_string());
+            }
+        }
+        reset
     }
 
     /// ``DayCube.exe --install-pack``: the install above, waited for. What to print (the log's end, then the
@@ -276,7 +353,6 @@ mod tests {
         assert_eq!(packs.install_and_wait(&layout, "bitcoin"), ("no pack named bitcoin".to_string(), false));
     }
 
-    #[cfg(unix)]
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("daycube-pack-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -423,6 +499,106 @@ mod tests {
             format!("the depth models could not be fetched; see {}", dir.join("packs").join("poses.log").display())
         );
         assert!(state.log.contains("synced") && state.log.contains("no route to the hub"), "{}", state.log);
+    }
+
+    /// The state file's content, parsed: what the API reads.
+    fn state_file(packs: &Path, name: &str) -> serde_json::Value {
+        let text = std::fs::read_to_string(state_path(packs, name)).expect("a state file");
+        serde_json::from_str(&text).expect(&text)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_state_file_says_installing_while_the_install_runs_and_installed_when_it_worked() {
+        let dir = temp("state-ok");
+        let go = dir.join("go");
+        // A uv that waits for the test to say go, so that the state in the middle of the install can be read.
+        script(&dir.join("uv"), &format!("while [ ! -e '{}' ]; do sleep 0.05; done\necho synced", go.display()));
+        let mut layout = Layout::installed(&dir, dir.join("packs"));
+        layout.uv = Some(dir.join("uv"));
+        script(&layout.pack_interpreter("poses"), "echo fetched");
+        let (packs, before) = (Packs::default(), now());
+        packs.install(&layout, "poses", || {}).unwrap();
+        let running = state_file(&layout.packs, "poses");
+        assert_eq!(running["state"], "installing");
+        assert!(running["at"].as_u64().unwrap() >= before, "{running}");
+        assert!(running.get("why").is_none());
+        std::fs::write(&go, "").unwrap();
+        wait(&packs, &layout, "poses");
+        let done = state_file(&layout.packs, "poses");
+        assert_eq!(done["state"], "installed");
+        assert!(done["at"].as_u64().unwrap() >= running["at"].as_u64().unwrap());
+        assert!(done.get("why").is_none());
+        assert!(!layout.packs.join("poses.state.tmp").exists(), "renamed over the file, not left beside it");
+        assert!(!state_path(&layout.packs, "speech").exists(), "a pack that was not installed has no file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_state_file_of_a_failed_install_has_the_reason_the_app_reports() {
+        // uv fails.
+        let dir = temp("state-uv");
+        script(&dir.join("uv"), "echo resolving\necho 'error: no network' >&2\nexit 2");
+        let mut layout = Layout::installed(&dir, dir.join("packs"));
+        layout.uv = Some(dir.join("uv"));
+        let packs = Packs::default();
+        packs.install(&layout, "speech", || {}).unwrap();
+        let why = wait(&packs, &layout, "speech").failed.unwrap();
+        let file = state_file(&layout.packs, "speech");
+        assert_eq!((file["state"].as_str(), file["why"].as_str()), (Some("failed"), Some(why.as_str())));
+        assert!(why.contains("uv failed") && file["at"].as_u64().unwrap() > 0, "{file}");
+
+        // The models cannot be fetched: the reason is the one the tools page shows, with the log's path.
+        let dir = temp("state-fetch");
+        let layout = poses_layout(&dir, "echo 'poses: no route to the hub' >&2\nexit 1");
+        let packs = Packs::default();
+        packs.install(&layout, "poses", || {}).unwrap();
+        let why = wait(&packs, &layout, "poses").failed.unwrap();
+        let file = state_file(&layout.packs, "poses");
+        assert_eq!((file["state"].as_str(), file["why"].as_str()), (Some("failed"), Some(why.as_str())));
+        assert!(why.starts_with("the depth models could not be fetched"), "{why}");
+
+        // A second install over a failed one starts again: installing, then installed.
+        let layout = poses_layout(&dir, "echo fetched");
+        packs.install(&layout, "poses", || {}).unwrap();
+        wait(&packs, &layout, "poses");
+        let file = state_file(&layout.packs, "poses");
+        assert_eq!(file["state"], "installed");
+        assert!(file.get("why").is_none(), "the old reason is gone: {file}");
+    }
+
+    #[test]
+    fn a_state_file_is_replaced_whole_and_nothing_is_left_beside_it() {
+        let dir = temp("state-write");
+        write_state(&dir, "poses", INSTALLING, None).unwrap();
+        write_state(&dir, "poses", FAILED, Some("a reason, with \"quotes\" and a path C:\\x\\y")).unwrap();
+        let file = state_file(&dir, "poses");
+        assert_eq!(file["state"], "failed");
+        assert_eq!(file["why"], "a reason, with \"quotes\" and a path C:\\x\\y");
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, [OsString::from("poses.state")]);
+    }
+
+    #[test]
+    fn an_install_that_a_quit_app_left_installing_is_failed_at_the_next_start_and_no_other_state_is_touched() {
+        let dir = temp("state-reset");
+        let layout = Layout::installed(&dir, dir.join("packs"));
+        write_state(&layout.packs, "poses", INSTALLING, None).unwrap();
+        write_state(&layout.packs, "painter", INSTALLED, None).unwrap();
+        write_state(&layout.packs, "speech", FAILED, Some("uv failed")).unwrap();
+        std::fs::write(state_path(&layout.packs, "recon"), "not json at all").unwrap();
+        let (painter, speech) = (state_file(&layout.packs, "painter"), state_file(&layout.packs, "speech"));
+        let packs = Packs::default();
+        assert_eq!(packs.reset_interrupted(&layout), ["poses"]);
+        let poses = state_file(&layout.packs, "poses");
+        assert_eq!((poses["state"].as_str(), poses["why"].as_str()), (Some("failed"), Some(INTERRUPTED)));
+        assert_eq!(INTERRUPTED, "the app quit during the install");
+        assert_eq!(state_file(&layout.packs, "painter"), painter, "an install that ended is not touched");
+        assert_eq!(state_file(&layout.packs, "speech"), speech);
+        assert_eq!(std::fs::read_to_string(state_path(&layout.packs, "recon")).unwrap(), "not json at all");
+        assert!(packs.reset_interrupted(&layout).is_empty(), "failed is not installing: once is enough");
+        // No file at all (an app that never installed a pack, or one from before the files) is no state.
+        assert!(Packs::default().reset_interrupted(&Layout::installed(&dir, dir.join("none"))).is_empty());
     }
 
     #[cfg(unix)]

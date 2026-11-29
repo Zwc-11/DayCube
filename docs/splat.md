@@ -409,7 +409,10 @@ measured. A warm-up that fails ends the server before it says `ready`, and the c
   by the next call; `status()` is `{state: loading|ready|failed|off, device, load_s, warm_s, error}`;
   `last_call_s` is the last call's seconds (not the load it waited for); `close()` ends it.
 - The API starts one when it starts (the poses environment must exist) and closes it at shutdown; every
-  video job uses it. `GET /health` reports its `status()` as `depth`. `DAYCUBE_DEPTH_WARM=0` keeps the
+  video job uses it. Where the environment appears later, the desktop app's "3D from video" pack installed while the API
+  runs, the API makes it then (`DepthHolder`, once, under a lock: at the next look of a waiting video, or at the next
+  video) and a video that waited runs with it; its first frame cannot come before the models are loaded, and its
+  clocks start when it is let go ([desktop](desktop.md#gpu-packs)). `GET /health` reports its `status()` as `depth`. `DAYCUBE_DEPTH_WARM=0` keeps the
   API from holding the models: each scan then loads its own, as the command does (while the video is
   read) and lets them go at its end. The command's `--model` is the video model of that child.
 - Not measured: a warm call, and the warm-up itself. Once loaded, 6 pictures took 6.1 s on the first,

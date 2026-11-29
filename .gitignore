@@ -18,6 +18,7 @@ __pycache__/
 playwright-report/
 test-results/
 .daycube-e2e-vault/
+.daycube-e2e-pack/
 .DS_Store
 Thumbs.db
 AGENTS.md

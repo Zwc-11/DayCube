@@ -1,6 +1,6 @@
 import {
   DaycubeClient, ApiError, type Deletion, type Episode, type FeelingModel, type FeelingReport, type ItemSet, type ItemSetListed,
-  type Job, type LabelCorrection, type LiveAnswer, type MapsConfig, type RecallOutcome, type RecallStatus, type RecallToday, type Seen,
+  type Job, type LabelCorrection, type LiveAnswer, type MapsConfig, type PackInfo, type RecallOutcome, type RecallStatus, type RecallToday, type Seen,
 } from '@daycube/api-client';
 import type {
   AskResult as SchemaAskResult, DataCenter, DayNotes, DayResponse, DayReview, Entity, GazeLearning, KnowledgeGraph, Note,
@@ -567,6 +567,26 @@ export class BackendBridge {
   /** Follow a job to its end, `onUpdate` told of each snapshot. */
   followJob(id: string, onUpdate: (job: Job) => void, signal?: AbortSignal): Promise<Job> {
     return this.client.followJob(id, onUpdate, signal);
+  }
+
+  /** A GPU pack of the desktop app (`poses`, `painter`) and how its install is going. */
+  pack(name: string, signal?: AbortSignal): Promise<PackInfo> {
+    return this.client.pack(name, signal);
+  }
+
+  /** Ask the desktop app to install a pack (needs the vault token); it answers at once and `pack` follows the install. */
+  installPack(name: string): Promise<{ status: string }> {
+    return this.client.installPack(name);
+  }
+
+  /** End a dropped video's job that is waiting for its pack or for its turn (needs the vault token). */
+  cancelJob(id: string): Promise<Job> {
+    return this.client.cancelJob(id);
+  }
+
+  /** The card the video scan's depth models run on, "cpu", or null where they are not loaded (`GET /health`). */
+  async depthDevice(): Promise<string | null> {
+    return (await this.client.health()).depth?.device ?? null;
   }
 
   /** The latest imagine job of a moment (a model painting what its video never saw), or null when none was made. */

@@ -306,6 +306,12 @@ export interface JobTimeline {
   first_window_ms: number | null;
   complete_ms: number | null;
   first_3d_ms: number | null;
+  /** How long the install of the pack that the video waited for took, in seconds: where the job waited for one and the
+   *  API saw the install. The wait is not in `first_3d_ms`, which the viewer measures from when the pack was in. */
+  pack_install_s?: number | null;
+  /** Where the video waited for its pack: the milliseconds from the drop to when it was let go to be scanned. Every other
+   *  mark counts from the drop, so a scan's own times are those less this one. */
+  admitted_ms?: number | null;
 }
 
 /** A job as `GET /jobs/{id}` reports it. A video scan's `message` is the step it is at; when that step has
@@ -319,6 +325,35 @@ export interface Job {
   result?: Record<string, unknown>;
   timeline?: JobTimeline;
   device?: string;
+  /** The GPU pack a queued video waits for (`poses`: "3D from video"), until it is installed; then the key is gone.
+   *  `GET /packs/{name}` says how the install is going. */
+  waiting?: string | null;
+}
+
+/** `GET /packs/{name}`: a GPU pack of the desktop app, and its install. `installed` is that it can be used (its
+ *  environment is there and no install is running or has failed); `failed` is why an install did not finish; `log` is
+ *  the last lines of the install's log; `label` and `size_gb` are what the app's tools page calls it and says it takes;
+ *  `can_install` is whether the API can ask the app to install it, and `checkout` what to run where it cannot. */
+export interface PackInfo {
+  name: string;
+  installed: boolean;
+  installing: boolean;
+  failed: string | null;
+  log: string[];
+  size_gb: number;
+  label: string;
+  can_install: boolean;
+  checkout: string;
+}
+
+/** What `GET /health` says of the depth models a video scan uses (`state` is `loading`, `ready`, `failed` or `off`);
+ *  `device` is the card they run on, "cpu", or null before they load. */
+export interface DepthStatus {
+  state: string;
+  device: string | null;
+  load_s: number | null;
+  warm_s: number | null;
+  error: string | null;
 }
 
 /** A file of a live frame: its name for `liveFile`, and its size in samples (a picture's pixels; a depth map's
@@ -383,7 +418,9 @@ export class DaycubeClient {
     return (await this.response(path, init)).json();
   }
 
-  health() { return this.request('/health') as Promise<{ status: string; version: string; capabilities: Record<string, unknown> }>; }
+  health() {
+    return this.request('/health') as Promise<{ status: string; version: string; capabilities: Record<string, unknown>; depth?: DepthStatus }>;
+  }
   days() { return this.request('/days') as Promise<DaySummary[]>; }
   async day(date: string): Promise<DayResponse> {
     return dayResponseSchema.parse(await this.request(`/day/${encodeURIComponent(date)}`));
@@ -562,6 +599,20 @@ export class DaycubeClient {
     return this.request(`/videos?${query}`, {
       method: 'POST', body: file, headers: { 'Content-Type': file.type || 'application/octet-stream' }, signal,
     }) as Promise<{ job_id: string }>;
+  }
+  /** A GPU pack of the desktop app and how its install is going; reads send no token. */
+  pack(name: string, signal?: AbortSignal) {
+    return this.request(`/packs/${encodeURIComponent(name)}`, { signal }) as Promise<PackInfo>;
+  }
+  /** Ask the app to install a pack (needs the vault token): answers at once, and `pack` follows the install. A
+   *  checkout, which has no app to ask, is a 409 whose message is the command to run. */
+  installPack(name: string) {
+    return this.request(`/packs/${encodeURIComponent(name)}/install`, { method: 'POST' }) as Promise<{ status: string }>;
+  }
+  /** End a dropped video's job that has not begun (waiting for its pack or for its turn): it fails as "Cancelled" and
+   *  its upload is removed. A job that is running or has ended is a 409. Needs the vault token. */
+  cancelJob(id: string) {
+    return this.request(`/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }) as Promise<Job>;
   }
   /** The token as a header for a GET: reads send none, but the live routes are a job's, so they send it when there is one. */
   private bearer(): HeadersInit | undefined {

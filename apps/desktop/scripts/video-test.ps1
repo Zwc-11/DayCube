@@ -5,16 +5,21 @@
 # The script uses nothing newer than 5.1: no ternary, no ??, no &&, no -Parallel, no ConvertFrom-Json -AsHashtable.
 #
 # The installed app turns a video dropped on its window into a world (CI, windows-latest, after smoke-test.ps1
-# has installed the app):
-#  1. install the poses GPU pack with the app's own code (DayCube.exe --install-pack poses): the bundled uv, the
-#     locked environment, the depth models;
-#  2. start the app (--self-test: the API, the window and the injected token are checked first) on a new vault;
-#  3. find out whether a real drop is possible on this runner: drop the video with OLE on a plain WinForms window;
+# has installed the app). The app starts without the "3D from video" GPU pack, as it is at a user's first video:
+#  1. start the app (--self-test: the API, the window and the injected token are checked first) on a new vault;
+#  2. find out whether a real drop is possible on this runner: drop the video with OLE on a plain WinForms window;
+#  3. look at the pack (GET /api/packs/poses). Not installed, the usual case: the dropped video must WAIT for it, and
+#     the install is asked for as the viewer's Install button asks (POST /api/packs/poses/install), after the job is seen
+#     to wait. Installed already (a PC that has been used): the script notes "pack already installed" and goes straight
+#     to the drop, once the depth models the API keeps loaded are ready;
 #  4. drop the video on the app's window as Explorer does (the API's record of the window's requests must show its
 #     POST /api/videos, with the token) or, where this runner cannot drop, POST it as the window's page would;
-#  5. the world: the scan's moment in the vault with its mesh and frames, the inbox empty, the world listed;
-#  6. the screen, with the window on the world;
-#  7. close the app: nothing from the install or from the packs is left running.
+#  5. the job: asserted to wait (GET /api/jobs/<id> says queued, waiting for poses, and the pack says not installed),
+#     then the install is asked for, and the job is followed through the install (the app's own code: the bundled uv,
+#     the locked environment, the depth models) and its scan to the end;
+#  6. the world: the scan's moment in the vault with its mesh and frames, the inbox empty, the world listed;
+#  7. the screen, with the window on the world;
+#  8. close the app: nothing from the install or from the packs is left running.
 # Writes everything to $Out (video-test.json has every number). Exits non-zero on any failure.
 param(
   [Parameter(Mandatory = $true)][string]$Video,
@@ -29,6 +34,12 @@ $Video = (Resolve-Path -LiteralPath $Video).Path
 $exeGiven = $Exe   # names are case-insensitive: a script variable $exe would share the parameter's [string] type; the app's file is $appExe
 
 $day = '2026-10-21'   # the video's container creation time (fixtures/video-walk/README.md), in America/Toronto
+# The limits. The install is the old --install-pack step's (45 minutes: the environment of several GB and the models, on a
+# slow runner), the scan the old scan's (20 minutes). The app is held open (--hold) for both and five minutes more: the
+# self-test app ends itself that many seconds after its report.
+$installLimitMinutes = 45
+$scanLimitMinutes = 20
+$holdSeconds = ($installLimitMinutes + $scanLimitMinutes + 5) * 60
 $result = [ordered]@{ video = $Video; bytes = (Get-Item -LiteralPath $Video).Length }
 $app = $null          # DayCube's process, once started
 $vault = $null
@@ -66,6 +77,7 @@ function Save-Evidence {
     Copy-Item -Recurse -Force (Join-Path $vault 'logs\*') (Join-Path $Out 'vault-logs') -ErrorAction SilentlyContinue
   }
   Copy-Item -Force (Join-Path $env:LOCALAPPDATA 'app.daycube.desktop\packs\poses.log') $Out -ErrorAction SilentlyContinue
+  Copy-Item -Force (Join-Path $env:LOCALAPPDATA 'app.daycube.desktop\packs\poses.state') $Out -ErrorAction SilentlyContinue
 }
 
 function Fail([string]$why) {
@@ -302,45 +314,15 @@ try {
   $roots = @(($installDir.TrimEnd('\') + '\'), ((Join-Path $appData 'packs').TrimEnd('\') + '\'))
   Write-Host "Installed at $installDir"
 
-  # 1. The pack, installed by the app's own code.
-  Write-Host 'Installing the poses pack: DayCube.exe --install-pack poses'
-  $clock = [Diagnostics.Stopwatch]::StartNew()
-  $packText = Join-Path $Out 'install-pack.txt'
-  $install = Start-Process -FilePath $appExe.FullName -ArgumentList '--install-pack', 'poses' -PassThru -WindowStyle Hidden `
-    -RedirectStandardOutput $packText -RedirectStandardError (Join-Path $Out 'install-pack.err')
-  $null = $install.Handle   # keeps the exit code readable once the process is gone
-  if (-not $install.WaitForExit(45 * 60 * 1000)) {
-    Stop-Tree $install.Id $true
-    Show-Tail $packText 40
-    Show-Tail $packLog 40
-    Fail 'DayCube.exe --install-pack poses did not finish in 45 minutes'
-  }
-  $install.WaitForExit()
-  $installCode = $install.ExitCode
-  $installSeconds = Get-Seconds $clock
-  Show-Tail $packText 40
-  if ($installCode -ne 0) {
-    Show-Tail $packLog 40
-    Fail "DayCube.exe --install-pack poses exited with $installCode"
-  }
-  $result['pack'] = [ordered]@{
-    install_s = $installSeconds
-    exit_code = $installCode
-    pack_mb   = Get-FolderMb (Join-Path $appData 'packs\poses')
-    models_mb = Get-FolderMb (Join-Path $appData 'cache\huggingface')
-  }
-  Write-Host ("Pack installed in {0:N0} s: {1} MB of environment, {2} MB of models" -f $installSeconds, $result['pack'].pack_mb, $result['pack'].models_mb)
-  Save-Result
-
-  # 2. The app, on a new empty vault.
+  # 1. The app, on a new empty vault, with no pack installed by the script.
   $temp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
   $vault = Join-Path $temp 'daycube-video-vault'
   if (Test-Path -LiteralPath $vault) { Remove-Item -Recurse -Force -LiteralPath $vault }
   New-Item -ItemType Directory -Force -Path $vault | Out-Null
   $report = Join-Path $Out 'selftest.json'
-  $clock.Restart()
+  $clock = [Diagnostics.Stopwatch]::StartNew()
   $app = Start-Process -FilePath $appExe.FullName -PassThru `
-    -ArgumentList '--self-test', '--vault', "`"$vault`"", '--report', "`"$report`"", '--hold', '1500', '--no-capture'
+    -ArgumentList '--self-test', '--vault', "`"$vault`"", '--report', "`"$report`"", '--hold', "$holdSeconds", '--no-capture'
   $deadline = (Get-Date).AddMinutes(8)
   while (-not (Test-Path -LiteralPath $report) -and -not $app.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
   if (-not (Test-Path -LiteralPath $report)) {
@@ -361,7 +343,7 @@ try {
   Write-Host "App up on port $port after $($result['app'].ready_s) s"
   Save-Result
 
-  # 3. Is a real drop possible here? The control: a plain window that takes files, dropped on with the same code.
+  # 2. Is a real drop possible here? The control: a plain window that takes files, dropped on with the same code.
   $probe = New-Object DropProbe
   $why = $probe.Start(20000)
   if ($why) {
@@ -390,20 +372,35 @@ try {
   }
   Save-Result
 
-  # The depth models are kept loaded by the API: drop only once they are ready (load, then a warm-up of three shapes).
-  $depthClock = [Diagnostics.Stopwatch]::StartNew()
+  # 3. The pack. Not installed: the dropped video must wait for it. Installed: the depth models the API keeps loaded must be
+  # ready before the drop, as they always were.
+  $pack = Get-JsonOrNull '/api/packs/poses'
+  if (-not $pack) { Fail 'GET /api/packs/poses did not answer' }
+  $packWaits = -not $pack.installed
   $depth = $null
-  while ($true) {
-    $health = Get-JsonOrNull '/api/health'
-    $depth = if ($health) { $health.depth } else { $null }
-    if ($depth -and $depth.state -eq 'ready') { break }
-    if ($depth -and $depth.state -eq 'failed') { Fail "the depth models failed to load: $($depth.error)" }
-    if ($app.HasExited) { Fail "DayCube exited (code $($app.ExitCode)) while the depth models loaded" }
-    if ($depthClock.Elapsed.TotalMinutes -gt 10) { Fail "the depth models were not ready after 10 minutes (state: $($depth.state))" }
-    Start-Sleep -Seconds 2
+  $result['pack'] = [ordered]@{
+    label = $pack.label; size_gb = $pack.size_gb; can_install = $pack.can_install
+    already_installed = [bool]$pack.installed; installing_at_start = [bool]$pack.installing
   }
-  $result['depth'] = [ordered]@{ wait_s = Get-Seconds $depthClock; load_s = $depth.load_s; warm_s = $depth.warm_s; device = $depth.device }
-  Write-Host "Depth models ready on $($depth.device): load $($depth.load_s) s, warm-up $($depth.warm_s) s"
+  if ($packWaits) {
+    if (-not $pack.can_install) { Fail "GET /api/packs/poses says the API cannot ask the app to install the pack (can_install is false): $($pack | ConvertTo-Json -Compress)" }
+    Write-Host "The $($pack.label) pack is not installed (about $($pack.size_gb) GB): the dropped video must wait for it"
+  } else {
+    Write-Host "pack already installed: the $($pack.label) pack is there; straight to the drop"
+    # The depth models are kept loaded by the API: drop only once they are ready (load, then a warm-up of three shapes).
+    $depthClock = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+      $health = Get-JsonOrNull '/api/health'
+      $depth = if ($health) { $health.depth } else { $null }
+      if ($depth -and $depth.state -eq 'ready') { break }
+      if ($depth -and $depth.state -eq 'failed') { Fail "the depth models failed to load: $($depth.error)" }
+      if ($app.HasExited) { Fail "DayCube exited (code $($app.ExitCode)) while the depth models loaded" }
+      if ($depthClock.Elapsed.TotalMinutes -gt 10) { Fail "the depth models were not ready after 10 minutes (state: $($depth.state))" }
+      Start-Sleep -Seconds 2
+    }
+    $result['depth'] = [ordered]@{ wait_s = Get-Seconds $depthClock; load_s = $depth.load_s; warm_s = $depth.warm_s; device = $depth.device }
+    Write-Host "Depth models ready on $($depth.device): load $($depth.load_s) s, warm-up $($depth.warm_s) s"
+  }
   Save-Result
 
   # 4. The drop.
@@ -449,8 +446,23 @@ try {
     }
     $result['drop']['post_seen_s'] = Get-Seconds $clock
     Write-Host "The window sent the video: POST /api/videos, token, 202, after $($result['drop']['post_seen_s']) s"
+
+    # The job's id is not in the POST's answer, which only the window reads: it is in the window's own next requests, which
+    # ask after the job (GET /api/jobs/<id>) every second.
+    $jobId = $null
+    $until = (Get-Date).AddSeconds(30)
+    do {
+      $seen = Get-JsonOrNull '/__selftest'
+      foreach ($entry in @($seen.requests)) {
+        if (-not $jobId -and $entry.method -eq 'GET' -and $entry.path -match '^/api/jobs/([0-9a-f]{32})$') { $jobId = $Matches[1] }
+      }
+      if (-not $jobId) { Start-Sleep -Seconds 1 }
+    } while (-not $jobId -and (Get-Date) -lt $until)
+    if (-not $jobId) { Fail 'the window sent the video but did not ask after its job (no GET /api/jobs/<id> in its requests within 30 s)' }
+    $result['drop']['job_id'] = $jobId
+    Write-Host "The window's job: $jobId"
   } else {
-    # 4b. As the page would: the same request, with the token, and the job followed to its end.
+    # 4b. As the page would: the same request, with the token. The job is followed below, as it is after a window's drop.
     $name = [IO.Path]::GetFileName($Video)
     $modified = ([DateTimeOffset](Get-Item -LiteralPath $Video).LastWriteTimeUtc).ToUnixTimeMilliseconds()
     $uri = "http://127.0.0.1:$port/api/videos?name=$([uri]::EscapeDataString($name))&modified=$modified"
@@ -460,45 +472,133 @@ try {
     $jobId = ($reply.Content | ConvertFrom-Json).job_id
     if (-not $jobId) { Fail "POST /api/videos gave no job id: $($reply.Content)" }
     Write-Host "Job $jobId, after $(Get-Seconds $clock) s"
-    $messages = @()
-    $last = $null
-    $errors = 0
-    $deadline = (Get-Date).AddMinutes(20)
-    while ($true) {
-      $job = Get-JsonOrNull "/api/jobs/$jobId"
-      if (-not $job) {
-        $errors++
-        if ($errors -gt 5) { Fail "GET /api/jobs/$jobId did not answer six times in a row" }
-      } else {
-        $errors = 0
-        if ($job.message -ne $last) {
-          $last = $job.message
-          $messages += [pscustomobject]@{ s = Get-Seconds $clock; status = $job.status; message = $job.message }
-          Write-Host ('{0,6:N0} s  {1}  {2}' -f $clock.Elapsed.TotalSeconds, $job.status, $job.message)
-        }
-        if ($job.status -eq 'failed') { Fail "the scan failed: $($job.message)" }
-        if ($job.status -eq 'complete') { break }
-      }
-      if ($app.HasExited) { Fail "DayCube exited (code $($app.ExitCode)) while the scan ran" }
-      if ((Get-Date) -gt $deadline) { Fail "the scan did not finish in 20 minutes (last message: $last)" }
-      Start-Sleep -Seconds 2
-    }
-    $result['drop'] = [ordered]@{ how = 'POST /api/videos with the token'; job_id = $jobId; job_messages = $messages; job_s = Get-Seconds $clock }
+    $result['drop'] = [ordered]@{ how = 'POST /api/videos with the token'; job_id = $jobId }
   }
   Save-Result
 
-  # 5. The world, within 20 minutes of the drop.
+  # 5. The job. Where the pack was missing it must wait: queued, with the pack named, the pack not installed. Then the install
+  # is asked for as the viewer's Install button asks, and the job is followed through the install ($installLimitMinutes minutes at
+  # most) and then its scan ($scanLimitMinutes minutes at most) to the end. $clock is the scan's own from here: it
+  # starts again when the job leaves its wait.
+  $installSeconds = $null
+  $leftWait = -not $packWaits
+  $deadline = (Get-Date).AddMinutes($scanLimitMinutes)
+  if ($packWaits) {
+    $held = $null
+    $until = (Get-Date).AddSeconds(60)
+    do {
+      $job = Get-JsonOrNull "/api/jobs/$jobId"
+      if ($job -and $job.status -eq 'failed') { Fail "the video was refused where it should have waited for its pack: $($job.message)" }
+      if ($job -and $job.status -eq 'queued' -and $job.waiting -eq 'poses') { $held = $job }
+      elseif ($job -and ($job.status -ne 'queued' -or -not $job.waiting)) {
+        Fail "the video was not held for its pack: the job is $($job.status), '$($job.message)', waiting=$($job.waiting)"
+      }
+      if (-not $held) { Start-Sleep -Seconds 1 }
+    } while (-not $held -and (Get-Date) -lt $until)
+    if (-not $held) { Fail 'the job did not answer within 60 s of the drop' }
+    $again = Get-JsonOrNull '/api/packs/poses'
+    if (-not $again) { Fail 'GET /api/packs/poses did not answer while the job waited' }
+    if ($again.installed) { Fail 'GET /api/packs/poses says installed while the job waits for the pack' }
+    $result['wait'] = [ordered]@{
+      job_status = $held.status; job_waiting = $held.waiting; job_message = $held.message
+      pack_installed = [bool]$again.installed; pack_installing = [bool]$again.installing; pack_can_install = $again.can_install
+    }
+    Write-Host "The job waits for the pack, as it must: $($held.status), waiting=$($held.waiting), '$($held.message)'"
+    Save-Result
+
+    # Install, as the button does. Already running (an install the app began): wait for that one.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $deadline = (Get-Date).AddMinutes($installLimitMinutes)
+    if ($again.installing) {
+      Write-Host 'The pack is installing already: waiting for that install'
+    } else {
+      $asked = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "http://127.0.0.1:$port/api/packs/poses/install" -Headers $headers -TimeoutSec 30
+      if ($asked.StatusCode -ne 202) { Fail "POST /api/packs/poses/install answered $($asked.StatusCode), not 202" }
+      Write-Host 'POST /api/packs/poses/install: 202'
+    }
+  }
+
+  $messages = @()
+  $last = $null
+  $errors = 0
+  $sawInstalling = [bool]$packWaits -and [bool]$again.installing
+  $beat = Get-Date
+  while ($true) {
+    $job = Get-JsonOrNull "/api/jobs/$jobId"
+    if (-not $job) {
+      $errors++
+      if ($errors -gt 5) { Fail "GET /api/jobs/$jobId did not answer six times in a row" }
+    } else {
+      $errors = 0
+      if ($job.message -ne $last) {
+        $last = $job.message
+        $messages += [pscustomobject]@{ s = Get-Seconds $clock; status = $job.status; message = $job.message }
+        Write-Host ('{0,6:N0} s  {1}  {2}' -f $clock.Elapsed.TotalSeconds, $job.status, $job.message)
+      }
+      if ($job.status -eq 'failed') { Fail "the scan failed: $($job.message)" }
+      if (-not $leftWait -and -not $job.waiting) {
+        # The pack is in and the job has been let go: the install is over, and the scan's clock starts here.
+        $leftWait = $true
+        $installSeconds = Get-Seconds $clock
+        $clock.Restart()
+        $deadline = (Get-Date).AddMinutes($scanLimitMinutes)
+        Write-Host "The job left its wait $installSeconds s after the install was asked for"
+      }
+      if ($job.status -eq 'complete') { break }
+    }
+    if (-not $leftWait) {
+      # Still waiting: how the install is going. A failure is the pack's own and ends the test at once, with its log; a
+      # "failed" left by an earlier install counts only once this one has been seen to run.
+      $now = Get-JsonOrNull '/api/packs/poses'
+      if ($now) {
+        if ($now.installing) { $sawInstalling = $true }
+        if ($now.failed -and -not $now.installing -and $sawInstalling) {
+          Fail "the pack did not install: $($now.failed); the log's last lines: $(@($now.log) -join ' | ')"
+        }
+        if (((Get-Date) - $beat).TotalSeconds -ge 30) {
+          $beat = Get-Date
+          Write-Host ('Installing the pack, {0:N0} s: {1}' -f $clock.Elapsed.TotalSeconds, $(if ($now.log) { @($now.log)[-1] } else { '' }))
+        }
+      }
+    }
+    if ($app.HasExited) { Fail "DayCube exited (code $($app.ExitCode)) while the job ran" }
+    if ((Get-Date) -gt $deadline) {
+      if ($leftWait) { Fail "the scan did not finish in $scanLimitMinutes minutes (last message: $last)" }
+      Fail "the pack was not installed and the job let go in $installLimitMinutes minutes (last message: $last)"
+    }
+    Start-Sleep -Seconds 2
+  }
+  $result['drop']['job_messages'] = $messages
+  $result['drop']['job_s'] = Get-Seconds $clock
+  $packInstallS = $null
+  if ($job.timeline) { $packInstallS = $job.timeline.pack_install_s }
+  if ($packWaits) {
+    if ($null -eq $packInstallS) { Fail "the job's timeline has no pack_install_s although it waited for the pack ($($job.timeline | ConvertTo-Json -Compress))" }
+    $health = Get-JsonOrNull '/api/health'
+    $depth = if ($health) { $health.depth } else { $null }
+    $result['pack']['install_s'] = $installSeconds
+    $result['pack']['pack_install_s'] = $packInstallS
+    $result['pack']['pack_mb'] = Get-FolderMb (Join-Path $appData 'packs\poses')
+    $result['pack']['models_mb'] = Get-FolderMb (Join-Path $appData 'cache\huggingface')
+    $result['pack']['state_file'] = if (Test-Path -LiteralPath (Join-Path $appData 'packs\poses.state')) { Get-Content -LiteralPath (Join-Path $appData 'packs\poses.state') -Raw } else { '' }
+    $result['depth'] = [ordered]@{ load_s = $depth.load_s; warm_s = $depth.warm_s; device = $depth.device; state = $depth.state }
+    Write-Host ("Pack installed: asked {0:N0} s before the job left its wait (the app's own count: {1} s), {2} MB of environment, {3} MB of models" -f `
+        $installSeconds, $packInstallS, $result['pack'].pack_mb, $result['pack'].models_mb)
+  }
+  Save-Result
+
+  # 6. The world: the job is complete, so it is there; $clock counts from the scan's start (the end of the wait, if there was one).
   $beat = Get-Date
   $world = Find-World
   while (-not $world) {
     if ($app.HasExited) { Fail "DayCube exited (code $($app.ExitCode)) before the scan's moment was in the vault" }
-    if ($clock.Elapsed.TotalMinutes -gt 20) {
+    if ($clock.Elapsed.TotalMinutes -gt $scanLimitMinutes) {
       $days = @(Get-ChildItem -LiteralPath $vault -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ', '
-      Fail "no moment under $day with a mesh and its frames after 20 minutes (days in the vault: $days)"
+      Fail "no moment under $day with a mesh and its frames after $scanLimitMinutes minutes (days in the vault: $days)"
     }
     if (((Get-Date) - $beat).TotalSeconds -ge 30) {
       $beat = Get-Date
-      Write-Host ('Waiting for the world: {0:N0} s since the drop' -f $clock.Elapsed.TotalSeconds)
+      Write-Host ('Waiting for the world: {0:N0} s since the scan began' -f $clock.Elapsed.TotalSeconds)
     }
     Start-Sleep -Seconds 2
     $world = Find-World
@@ -541,13 +641,18 @@ try {
     mesh_ground   = $mesh.ground
     mesh_check    = $mesh.check
   }
-  Write-Host ('The world, {0:N0} s after the drop: {1:N0} triangles, {2} fused frames, {3} frames for its colour, {4} keyframes' -f `
+  Write-Host ('The world, {0:N0} s after the scan began: {1:N0} triangles, {2} fused frames, {3} frames for its colour, {4} keyframes' -f `
       $worldSeconds, $mesh.triangles, $mesh.fused_frames, $mesh.frames.count, $keyframes)
   Save-Result
 
   # The scan's latency, from the line the API appended to logs\scans.jsonl (the viewer's first_3d_ms, in a later line,
   # arrives after the job ended: wait a little for it where the drop went through the window).
   # The owner asked for a dropped video to show in 3D within 3 s: on a GPU that is a failure, on a cpu only recorded.
+  # The scan's own times: the log's marks count from the POST, and a video that waited for its pack was let go at
+  # timeline.admitted_ms (the viewer's first_3d_ms restarts there too).
+  # The depth models of a PC that had the pack are loaded before the drop. Where the pack was installed for the video they
+  # start when the pack is in, with the scan: the first frame cannot come before they are loaded and warmed (the depth's
+  # load_s and warm_s), so the bound is 3 s after that.
   $boundMs = 3000
   $scanLog = Join-Path $vault 'logs\scans.jsonl'
   $scanLine = $null
@@ -573,30 +678,44 @@ try {
   } while ((Get-Date) -lt $until)
   if (-not $scanLine) { Fail "logs\scans.jsonl has no scan line with a timeline ($scanLog)" }
   $timeline = $scanLine.timeline
+  $admittedMs = 0
+  if ($null -ne $timeline.admitted_ms) { $admittedMs = [double]$timeline.admitted_ms }
+  $sinceScan = { param($v) if ($null -eq $v) { $null } else { [math]::Round([double]$v - $admittedMs) } }
+  $firstLive = & $sinceScan $timeline.first_live_ms
+  $firstWindow = & $sinceScan $timeline.first_window_ms
+  $completeMs = & $sinceScan $timeline.complete_ms
+  if ($packWaits) {
+    $coldMs = 0
+    if ($depth -and $null -ne $depth.load_s) { $coldMs += 1000 * [double]$depth.load_s }
+    if ($depth -and $null -ne $depth.warm_s) { $coldMs += 1000 * [double]$depth.warm_s }
+    $boundMs = 3000 + [math]::Round($coldMs)
+    $result['pack']['pack_install_s'] = $timeline.pack_install_s
+  }
   $device = if ($scanLine.device) { $scanLine.device } else { $depth.device }
   $modelCall = if ($null -ne $scanLine.model_call_s) { $scanLine.model_call_s } else { $timeline.model_call_s }
   $onGpu = [bool]$device -and $device -ne 'cpu'   # an unknown device is not bound
   $result['latency'] = [ordered]@{
-    device = $device; bound_ms = $(if ($onGpu) { $boundMs } else { $null }); first_live_ms = $timeline.first_live_ms
-    first_window_ms = $timeline.first_window_ms; complete_ms = $timeline.complete_ms; first_3d_ms = $first3d
+    device = $device; bound_ms = $(if ($onGpu) { $boundMs } else { $null }); first_live_ms = $firstLive
+    first_window_ms = $firstWindow; complete_ms = $completeMs; first_3d_ms = $first3d
+    waited_for_pack = [bool]$packWaits; admitted_ms = $timeline.admitted_ms; pack_install_s = $timeline.pack_install_s
     model_call_s = $modelCall; through_the_window = $oleOk; line = $scanLine
   }
   $shown = { param($v) if ($null -eq $v) { 'n/a' } else { "$v" } }
   $latencyLine = 'latency: first 3D {0} ms ({1}), first live {2} ms, first window {3} ms, world {4} s, device {5}' -f `
-    (& $shown $first3d), $(if ($onGpu) { "bound $boundMs ms on a GPU" } else { 'not bound on cpu' }), (& $shown $timeline.first_live_ms),
-    (& $shown $timeline.first_window_ms), $result['world'].seconds, $device
+    (& $shown $first3d), $(if ($onGpu) { "bound $boundMs ms on a GPU" } else { 'not bound on cpu' }), (& $shown $firstLive),
+    (& $shown $firstWindow), $result['world'].seconds, $device
   Write-Host $latencyLine
   Save-Result
   if ($onGpu) {
     if ($oleOk) {
       if ($null -eq $first3d) { Fail "the viewer reported no first_3d_ms for the drop ($latencyLine)" }
       if ($first3d -ge $boundMs) { Fail "first 3D took $first3d ms, the bound is $boundMs ms ($latencyLine)" }
-    } elseif ($null -eq $timeline.first_live_ms -or $timeline.first_live_ms -ge $boundMs) {
-      Fail "first live took $($timeline.first_live_ms) ms, the bound is $boundMs ms ($latencyLine)"
+    } elseif ($null -eq $firstLive -or $firstLive -ge $boundMs) {
+      Fail "first live took $firstLive ms, the bound is $boundMs ms ($latencyLine)"
     }
   }
 
-  # 6. What the window shows: it moves to the new moment by itself.
+  # 7. What the window shows: it moves to the new moment by itself.
   Start-Sleep -Seconds 15
   if ($app.HasExited) { Fail "DayCube exited (code $($app.ExitCode)) before the screen was taken" }
   $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -607,7 +726,7 @@ try {
   $graphics.Dispose()
   $bitmap.Dispose()
 
-  # 7. The end: a normal close first, then force. Nothing from the install or the packs may be left.
+  # 8. The end: a normal close first, then force. Nothing from the install or the packs may be left.
   $clock = [Diagnostics.Stopwatch]::StartNew()
   Stop-Tree $app.Id $false
   $closed = $app.WaitForExit(60000)
@@ -636,11 +755,14 @@ try {
 Save-Result
 $lines = @(
   'Video test passed.',
-  ("pack: installed in {0:N0} s, {1} MB of environment, {2} MB of models" -f $result['pack'].install_s, $result['pack'].pack_mb, $result['pack'].models_mb),
+  $(if ($packWaits) {
+      ("pack: the video waited for it, then it was installed: {0:N0} s from the request to the job's release (pack_install_s {1}), {2} MB of environment, {3} MB of models" -f `
+          $result['pack'].install_s, $result['pack'].pack_install_s, $result['pack'].pack_mb, $result['pack'].models_mb)
+    } else { 'pack: already installed' }),
   ("app: ready in {0:N0} s on port {1}" -f $result['app'].ready_s, $result['app'].port),
   "drop: $($result['os_drop'])",
   $latencyLine,
-  ("world: {0:N0} s from the drop, {1:N0} triangles, {2} fused frames, {3} keyframes, closed normally: {4}" -f `
+  ("world: {0:N0} s from the start of the scan, {1:N0} triangles, {2} fused frames, {3} keyframes, closed normally: {4}" -f `
       $result['world'].seconds, $result['world'].triangles, $result['world'].fused_frames, $result['world'].keyframes, $result['end'].closed_normally)
 )
 $lines | ForEach-Object { Write-Host $_ }

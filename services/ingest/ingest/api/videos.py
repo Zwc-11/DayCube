@@ -25,7 +25,7 @@ from ..store import LifeStore
 from ..vault import Record, Vault
 from ..videoscan.live import Live
 from ..videoscan.warm import Depth
-from .deps import AUTHORIZED, TheDepth, TheStore, TheVault
+from .deps import AUTHORIZED, TheDepths, TheStore, TheVault
 from .jobs import Jobs, Step, TheJobs
 
 log = logging.getLogger("daycube.api")
@@ -136,13 +136,17 @@ async def drop_video(
     vault: TheVault,
     store: TheStore,
     jobs: TheJobs,
-    depth: TheDepth,
+    depths: TheDepths,
     name: str = "",
     modified: Annotated[int | None, Query(ge=0)] = None,
 ) -> Record:
     """The body is the video's bytes. ``name`` is the file's name, of which only a safe base name is kept;
     ``modified`` is its last-modified time in milliseconds since the epoch (the browser's ``lastModified``),
-    given to the saved copy: the day of a scan whose container has no creation time."""
+    given to the saved copy: the day of a scan whose container has no creation time.
+
+    The upload is kept whether or not the "3D from video" pack is there. In the desktop app, where a person can install it
+    (``api.packs``), a video that arrives without it is queued as ``waiting`` for it and scanned once it is there; elsewhere
+    its scan fails and says how to install the environment, as it always did."""
     started = time.monotonic()  # the job's timeline counts from the POST's arrival
     folder = vault.root / "inbox" / "videos" / uuid4().hex  # one folder an upload: the name cannot collide
     video = folder / safe_name(name)
@@ -153,8 +157,13 @@ async def drop_video(
             seconds = modified / 1000
             with contextlib.suppress(OverflowError, OSError):  # a time the platform cannot hold: the upload's own
                 os.utime(video, (seconds, seconds))
+        wait = request.app.state.waits["poses"] if os.environ.get("DAYCUBE_DESKTOP") == "1" else None
         job_id = jobs.admit_video(
-            lambda job_id, step: timed(vault, store, jobs, depth, job_id, folder, video, step), folder, started
+            # the models are the API's when the scan begins: a pack installed since the drop has made them (``DepthHolder``)
+            lambda job_id, step: timed(vault, store, jobs, depths.ensure(), job_id, folder, video, step),
+            folder,
+            started,
+            wait,
         )
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)  # a refused or broken upload leaves nothing behind

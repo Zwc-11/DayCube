@@ -3,7 +3,10 @@ the conditional (ETag) reply."""
 
 from __future__ import annotations
 
+import logging
 import secrets
+import threading
+from collections.abc import Callable
 from datetime import datetime
 from typing import Annotated, Any
 from zoneinfo import ZoneInfo
@@ -17,6 +20,8 @@ from ..config import Settings
 from ..store import LifeStore
 from ..vault import Vault
 from ..videoscan.warm import Depth
+
+log = logging.getLogger("daycube.api")
 
 
 def state(name: str) -> Any:
@@ -32,6 +37,44 @@ TheVault = Annotated[Vault, state("vault")]
 TheStore = Annotated[LifeStore, state("store")]
 TheSettings = Annotated[Settings, state("settings")]
 TheDepth = Annotated[Depth | None, state("depth")]  # the depth models the API keeps loaded; None where it keeps none
+
+
+class DepthHolder:
+    """Where the API's depth models (``app.state.depth``, one ``Depth`` for every scan) come from. They are made, once and
+    started, as soon as the poses environment exists: when the API starts, or later, when a pack installed while the app
+    runs puts the environment there (``api.packs``), without a restart. ``allowed`` is whether this API keeps models at
+    all (``warm`` and ``Settings.depth_warm``); ``exists`` whether the environment is there; ``make`` makes one."""
+
+    def __init__(self, app_state: Any, *, allowed: bool, exists: Callable[[], bool], make: Callable[[], Depth]) -> None:
+        self.state, self.allowed, self.exists, self.make = app_state, allowed, exists, make
+        self.lock = threading.Lock()  # two callers at once make one
+        self.made: Depth | None = None  # the one this holder made: what it closes
+
+    def ensure(self) -> Depth | None:
+        """The depth models the API has, else (where it keeps them and their environment exists) new ones, started;
+        else None. Starting does not wait for the load: the models load in a child process of their own."""
+        with self.lock:
+            if self.state.depth is not None:
+                return self.state.depth
+            if not (self.allowed and self.exists()):
+                return None
+            depth = self.made = self.make()
+            self.state.depth = depth
+        try:
+            depth.start()
+        except (OSError, RuntimeError):
+            log.exception("Starting the depth models failed")  # a scan tries again when it needs them
+        return depth
+
+    def close(self) -> None:
+        """End the models this holder made (it may take seconds: not on the event loop)."""
+        with self.lock:
+            depth, self.made = self.made, None
+        if depth is not None:
+            depth.close()
+
+
+TheDepths = Annotated[DepthHolder, state("depths")]
 
 
 def authorize(

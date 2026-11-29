@@ -133,7 +133,7 @@ impl Shell {
             name,
             program: self.layout.core.clone(),
             args: args.iter().map(OsString::from).collect(),
-            env: self.layout.python_env(vault),
+            env: self.layout.python_env(vault, &self.exe),
             cwd: self.layout.src.clone(),
             log: vault.join("logs").join(log),
         }
@@ -595,7 +595,7 @@ fn calibrate(shell: tauri::State<Shell>) -> Result<(), String> {
         name: "calibration",
         program: gaze,
         args: ["-m", "gaze", "calibrate", "--vault"].iter().map(OsString::from).chain([vault.clone().into()]).collect(),
-        env: shell.layout.python_env(&vault),
+        env: shell.layout.python_env(&vault, &shell.exe),
         cwd: shell.layout.src.clone(),
         log: vault.join("logs").join("calibrate.log"),
     };
@@ -752,6 +752,13 @@ pub fn run() {
             if let Some(name) = app.state::<Shell>().args.install_pack.clone() {
                 install_pack_and_exit(app.handle().clone(), name);
                 return Ok(()); // no tray, no window, no service
+            }
+            // An install that a quit app left as `installing` is over: the API says so to whoever waits for it.
+            {
+                let shell = app.state::<Shell>();
+                for name in shell.packs.reset_interrupted(&shell.layout) {
+                    shell.note(&format!("the {name} pack's install was cut short by the last quit: marked failed"));
+                }
             }
             tray::build(app.handle())?;
             if let Err(error) = app.global_shortcut().register(morning::SEARCH) {

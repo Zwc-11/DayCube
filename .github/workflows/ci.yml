@@ -37,4 +37,6 @@ jobs:
       - if: runner.os == 'Linux'
         run: npm run test:e2e:viewer
       - if: runner.os == 'Linux'
+        run: npm run test:e2e:pack
+      - if: runner.os == 'Linux'
         run: npx playwright test --config playwright.extension.config.ts reporter.e2e.spec.ts

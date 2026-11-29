@@ -29,6 +29,7 @@ npm run lint:api
 npx playwright install chromium
 npm run test:e2e:api
 npm run test:e2e:viewer
+npm run test:e2e:pack
 uv run daycube doctor
 uv run python eval/score_retrieval.py
 ```
@@ -36,6 +37,9 @@ uv run python eval/score_retrieval.py
 Browser tests create `.daycube-e2e-vault`, use only its generated token and do not record traces
 or screenshots. They run the API on port 17701 without starting or changing the frontend draft.
 Viewer integration tests additionally start a viewer on port 13000, proxying to the isolated API.
+`test:e2e:pack` (a video dropped where the 3D from video pack is not installed) has an API, a vault and a packs folder of
+its own (port 17702, `.daycube-e2e-pack`; stand-ins for the desktop app and the pack, `apps/viewer/e2e/fixtures/pack`) and a
+viewer on port 13001.
 The four-question evaluation tests fictional evidence retrieval only, not general recall quality.
 
 ## Sync the frontend

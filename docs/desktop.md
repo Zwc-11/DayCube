@@ -64,8 +64,24 @@ environment about 5 GB (PyTorch for CUDA 12.8; `torch\lib` alone is 4.2 GB), the
   interpreter will be (`packs\poses\Scripts\python.exe`), installed or not. The API runs the scans and is
   not restarted by an install; it looks for the file at each scan, so a pack installed while the app runs is
   used by the next scan.
-- **Without it** a dropped video fails with `Install the "3D from video" pack first: the tray icon › Doctor
-  and GPU packs…`.
+- **A dropped video without it waits for it** (S17). The video is accepted and its job stays `queued` with
+  `waiting: "poses"`; the viewer's chip says "3D from video needs its pack · about 7 GB, downloaded once" with
+  **Install** and **Cancel**. Install is `POST /api/packs/poses/install` (the vault token): the API starts
+  `DayCube.exe --install-pack poses` (the file in `DAYCUBE_APP_EXE`, no shell, no window), which the running app takes
+  as its tools window's button does. The chip follows the install by polling `GET /api/packs/poses` (`installed`,
+  `installing`, `failed`, the log's last lines), showing the time it has taken and the log's last line; a failure shows
+  its reason and the log's last lines with **Try again**. When the pack is in, the API makes its depth models without
+  a restart (`DepthHolder`) and the waiting video runs through the usual steps ("Starting the depth models", then the live
+  view), its clock starting then; the install's seconds are in the job's timeline as `pack_install_s`. **Cancel** ends
+  a job that waits (`POST /api/jobs/{id}/cancel`): it is `failed` with "Cancelled" and its upload is gone. The API
+  checks for the pack every second (`WAIT_POLL_S`); a waiting video does not hold up other jobs. Outside the
+  desktop app (a checkout) a video without the pack fails at once with `uv sync --project services/poses`, as it did.
+- **The install's state is a file** the API reads, `packs\<name>.state`: JSON, written to a temporary file and renamed,
+  `{"state":"installing","at":<unix s>}`, then `{"state":"installed","at":…}` or `{"state":"failed","why":"<the
+  tools window's text>","at":…}`. An `installing` file left by an app that quit mid-install is rewritten as `failed`
+  ("the app quit during the install") when the next app starts (not by the `--install-pack`-only process). The
+  pack counts as installed for the API only when its interpreter exists **and** the state says neither `installing` nor
+  `failed`: uv makes the interpreter when the install starts, long before it is complete.
 
 **Imagined views** (`painter`, `services/painter`) is Wan 2.1 VACE 1.3B (diffusers, PyTorch for CUDA 12.8) in an
 environment of its own, which paints what a dropped video never saw, in the background, after its scan
@@ -118,6 +134,9 @@ DayCube.exe (Tauri) ── tray, settings.json, job objects (children die with t
   and third-party packages are shipped as bytecode alone, as Python's embeddable distribution ships
   its standard library; tracebacks inside them show the file and line without its text. DayCube's
   own sources stay sources.
+- Two more, in the installed layout only (a checkout has no packs folder and no app file to start): `DAYCUBE_APP_EXE`
+  (the running `DayCube.exe`, what the API starts to install a pack) and `DAYCUBE_PACKS` (the `packs` folder, where it
+  reads the install's state and log).
 - Variables the app sets for every Python child: `DAYCUBE_VAULT_ROOT`, `DAYCUBE_ENV_FILE`,
   `DAYCUBE_AUTO_RESTART=false` (code changes only with an app update), `DAYCUBE_GAZE_PYTHON`,
   `DAYCUBE_SPEECH_PYTHON`, `DAYCUBE_RECON_PYTHON`, `DAYCUBE_POSES_PYTHON`, `HF_HOME`, `FASTEMBED_CACHE_PATH`,
@@ -159,9 +178,10 @@ Development against a checkout's own environments: `DAYCUBE_DEV_ROOT=C:\DAYCUBE`
   seeds a vault with the installed Python, starts a receiver the way the checkout does, runs the
   self-test, checks the app took over that receiver, screenshots the window, and checks that no
   process from the install is left running after it exits.
-  It then runs `apps/desktop/scripts/video-test.ps1`: it installs the `poses` pack with `DayCube.exe --install-pack poses`,
-  drops `fixtures/video-walk/walk.mp4` on the installed app's window with a real OLE drag and drop, and checks the
-  world; the evidence is in the `daycube-windows` artifact under `smoke/video` (details: [the app's README](../apps/desktop/README.md)).
+  It then runs `apps/desktop/scripts/video-test.ps1`: with the `poses` pack not installed, it drops
+  `fixtures/video-walk/walk.mp4` on the installed app's window with a real OLE drag and drop, checks that the job waits
+  for the pack, asks for the install as the viewer's button does (`POST /api/packs/poses/install`), and checks the
+  world once the job has run; the evidence is in the `daycube-windows` artifact under `smoke/video` (details: [the app's README](../apps/desktop/README.md)).
 
 ## Updates
 

@@ -8,6 +8,7 @@ import itertools
 import json
 import logging
 import queue
+import shutil
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
@@ -41,6 +42,11 @@ WORDS = {  # what the log says and what the job says (a failure that is not mean
     "imagine": ("Imagining failed", "What the video did not see could not be imagined"),
 }
 WAITING = "Waiting for the video that was dropped"  # a painting that gave way
+# How often a video that waits for its pack (``Wait``) looks whether the pack is there. A person watches the chip, and the
+# look is a stat of the interpreter and the read of a small state file (``api.packs``), so a second is a quick answer
+# and no load.
+WAIT_POLL_S = 1.0
+CANCELLED = "Cancelled"  # what a job ended by ``Jobs.cancel`` says
 
 
 @dataclass
@@ -52,6 +58,19 @@ class Upload:
     started: float  # ``time.monotonic()`` when the POST arrived
     marks: dict[str, float | str | None] = field(default_factory=dict)
     closed: bool = False  # True once the scan's line is in ``logs/scans.jsonl``: a mark after it is a line of its own
+
+
+@dataclass
+class Wait:
+    """What a video job waits for before it is admitted to the worker (``Jobs.admit_video``): the pack that its scan runs
+    in. ``pack`` is the job's ``waiting`` and ``words`` what it says meanwhile. ``ready()`` is asked once when the video
+    arrives and then every ``WAIT_POLL_S``, never from the worker; ``took()`` is the seconds the install took, once ``ready``
+    and where the install was seen, for the job's timeline (``pack_install_s``)."""
+
+    pack: str
+    words: str
+    ready: Callable[[], bool]
+    took: Callable[[], float | None] = lambda: None
 
 
 class IngestRequest(RequestModel):
@@ -70,6 +89,11 @@ class Jobs:
         self.work: queue.PriorityQueue[tuple[int, int, str, Work]] = queue.PriorityQueue()
         self.order = itertools.count()
         self.worker: threading.Thread | None = None  # started with the first scan or painting
+        # Videos that wait for their pack, in the order they were dropped: (job id, scan, what it waits for). They are not
+        # in ``work``, so they hold neither the worker nor the paintings behind them; ``gate`` admits them.
+        self.waiting: list[tuple[str, Work, Wait]] = []
+        self.gate: threading.Thread | None = None  # alive while any video waits
+        self.halt = threading.Event()  # set when the API stops: the gate looks no more
 
     def register(self, stage: str, date: str | None, **more: object) -> str:
         """A new queued job (``self.lock`` held) of ``kind`` ``stage``, with the fields ``more``. A full registry gives
@@ -105,18 +129,28 @@ class Jobs:
             tasks.add_task(self.run, job_id, date, store)
             return job_id
 
-    def admit_video(self, scan: Work, folder: Path, started: float) -> str:
+    def admit_video(self, scan: Work, folder: Path, started: float, wait: Wait | None = None) -> str:
         """A video scan: ``scan(job_id, step)`` runs after the ones admitted before it, one at a time (the
         models are one set), and the job is queued until then. Its ``result`` is what ``scan`` returns;
         ``message`` is the step it is at (see ``tell``). ``folder`` holds the dropped copy and ``started`` is
         when its POST arrived (``time.monotonic()``): the job's ``timeline`` counts from it. A painting that
-        is running gives way to it (``dropped``)."""
+        is running gives way to it (``dropped``). With ``wait``, a video whose pack is not there is accepted all the
+        same: its job is queued with ``waiting`` (the pack's name) and ``wait.words`` as its message, and it is
+        admitted when ``wait.ready()`` says so, after the videos that came before it (a video that arrives while
+        others wait, waits behind them)."""
+        ready = wait is None or wait.ready()  # not under the lock: it looks at the disk and may start the models
         with self.lock:
-            job_id = self.register("video", None)  # the day is the video's own, known when it is scanned
+            holds = wait is not None and (not ready or bool(self.waiting))
+            more = {"waiting": wait.pack, "message": wait.words} if holds and wait is not None else {}
+            job_id = self.register("video", None, **more)  # the day is the video's own, known when it is scanned
             self.uploads[job_id] = Upload(folder, started)
+            if holds and wait is not None:
+                self.waiting.append((job_id, scan, wait))
+                self.hold()
             self.start()
         self.stamp(job_id, "received_ms")  # the body is all on disk
-        self.work.put((VIDEO, next(self.order), job_id, scan))
+        if not holds:
+            self.work.put((VIDEO, next(self.order), job_id, scan))
         return job_id
 
     def admit_imagine(self, date: str, moment: str, imagine: Imagine) -> str:
@@ -141,10 +175,49 @@ class Jobs:
             self.worker = threading.Thread(target=self.work_through, name="video-scans", daemon=True)
             self.worker.start()
 
+    def hold(self) -> None:
+        """The thread that admits the waiting videos, begun when the first waits and gone when none does (``self.lock`` held)."""
+        if self.gate is None:
+            self.gate = threading.Thread(target=self.admit_waiting, name="video-waits", daemon=True)
+            self.gate.start()
+
+    def admit_waiting(self) -> None:
+        """Every ``WAIT_POLL_S``: ask each pack that a video waits for whether it is there, and put the videos of the
+        packs that are into ``work``, in the order they were dropped, with their ``waiting`` gone and the install's
+        seconds and the time they were let go (``admitted_ms``) in their timelines. Ends, with ``self.gate`` cleared, when no video waits."""
+        while not self.halt.wait(WAIT_POLL_S):
+            with self.lock:
+                waits = {wait.pack: wait for _, _, wait in self.waiting}
+                if not waits:
+                    self.gate = None
+                    return
+            there = {pack: wait.ready() for pack, wait in waits.items()}  # not under the lock: a look at the disk
+            took = {pack: wait.took() for pack, wait in waits.items() if there[pack]}
+            admitted: list[tuple[str, float | None]] = []
+            with self.lock:
+                for entry in list(self.waiting):
+                    job_id, scan, wait = entry
+                    if there.get(wait.pack):  # a video that began to wait after the look is not in ``there``: next time
+                        self.waiting.remove(entry)
+                        self.jobs[job_id].pop("waiting", None)
+                        self.jobs[job_id].update(message="Queued")
+                        self.work.put((VIDEO, next(self.order), job_id, scan))
+                        admitted.append((job_id, took[wait.pack]))
+            for job_id, seconds in admitted:
+                if seconds is not None:
+                    self.stamp(job_id, "pack_install_s", round(seconds, 1))
+                self.stamp(
+                    job_id, "admitted_ms"
+                )  # the marks count from the POST: a scan's own times are theirs less this
+
     def dropped(self) -> bool:
-        """Whether a video waits to be scanned: a painting gives way to it."""
+        """Whether a video waits to be scanned: a painting gives way to it. One that waits for its pack does not: it is
+        not for the worker until the pack is there, and a painting that gave way to it would only start again."""
         with self.lock:
-            return any(job["kind"] == "video" and job["status"] == "queued" for job in self.jobs.values())
+            return any(
+                job["kind"] == "video" and job["status"] == "queued" and "waiting" not in job
+                for job in self.jobs.values()
+            )
 
     def preempted(self, job_id: str) -> int:
         """How many times the painting ``job_id`` gave way to a video."""
@@ -200,9 +273,14 @@ class Jobs:
             self.update(job_id, message=name, total=0)
 
     def run_work(self, job_id: str, work: Work) -> None:
-        """A scan or a painting, to its end. A painting that gives way to a video is queued again."""
-        self.update(job_id, status="running")
-        logged, said = WORDS[self.jobs[job_id]["kind"]]
+        """A scan or a painting, to its end. A painting that gives way to a video is queued again. A job that was
+        cancelled while it waited its turn (``cancel``) is not run, whether or not the registry has let it go since."""
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if job is None or job["status"] != "queued":
+                return
+            job["status"] = "running"
+            logged, said = WORDS[job["kind"]]
         try:
             result = work(job_id, lambda name, done, total: self.tell(job_id, name, done, total))
         except Preempted:
@@ -217,6 +295,29 @@ class Jobs:
             self.update(job_id, status="failed", message=said)
         else:
             self.update(job_id, status="complete", pct=100, result=result)
+
+    def cancel(self, job_id: str) -> Record:
+        """End a video's job that has not begun, whether it waits for its pack or for its turn: it is ``failed``, with
+        ``CANCELLED`` as its message, and its upload is removed. 404 for an unknown job, 409 for one that is not a dropped
+        video's, is running or has ended. The scan it was queued for is not run (``run_work``)."""
+        with self.lock:
+            job, upload = self.jobs.get(job_id), self.uploads.get(job_id)
+            if job is None:
+                raise HTTPException(404, "Job not found; jobs are process-local and expire on restart")
+            if upload is None or job["kind"] != "video":
+                raise HTTPException(409, "Only a dropped video's job can be cancelled")
+            if job["status"] != "queued":
+                raise HTTPException(
+                    409, "The video is being scanned" if job["status"] == "running" else "The job has ended"
+                )
+            self.waiting = [entry for entry in self.waiting if entry[0] != job_id]
+            job.pop("waiting", None)
+            job.update(status="failed", message=CANCELLED, pct=0, total=0)
+            upload.closed = True  # it ran no scan: no line in ``logs/scans.jsonl``, and no mark after this
+        shutil.rmtree(upload.folder, ignore_errors=True)
+        found = self.get(job_id)
+        assert found is not None
+        return found
 
     def update(self, job_id: str, **changes: object) -> None:
         with self.lock:
@@ -253,6 +354,13 @@ def ingest_day(
     if set(body.steps) != {"index"}:
         raise HTTPException(501, "Only the index stage is implemented. Capture/moments/summaries are planned.")
     return {"job_id": jobs.admit(date, tasks, store)}
+
+
+@router.post("/jobs/{job_id}/cancel", dependencies=AUTHORIZED)
+def cancel_job(job_id: str, jobs: TheJobs) -> Record:
+    """End a dropped video's job that is waiting for its pack or for its turn (``Jobs.cancel``): it is ``failed``,
+    "Cancelled", and its upload is gone. 409 once it is running or has ended."""
+    return jobs.cancel(job_id)
 
 
 @router.get("/jobs", response_model=None)

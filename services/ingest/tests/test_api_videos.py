@@ -6,7 +6,7 @@ import logging
 import shutil
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,10 +17,11 @@ import pytest
 from conftest import DAY
 from fastapi.testclient import TestClient
 from ingest.api import create_app
-from ingest.api.jobs import Jobs
+from ingest.api.jobs import CANCELLED, Jobs, Wait
 from ingest.config import Settings
 from ingest.vault import Vault, read_lines
 from ingest.videoscan import run
+from pack_app import INSTALLED_AT, INSTALLING_AT, StandInApp
 
 MOMENT = "mo_scan_20261020_101500"
 MODIFIED_MS = 1_700_000_000_000  # 2023-11-14, a time no test run is at
@@ -108,8 +109,8 @@ class StandIn:
                 self.active -= 1
 
 
-@pytest.fixture
-def scan(vault: Vault, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> StandIn:
+def arm(vault: Vault, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> StandIn:
+    """``client``'s scans done by a ``StandIn`` and its job's messages and its search updates recorded."""
     stand_in = StandIn(vault)
     monkeypatch.setattr("ingest.videoscan.run.scan_video", stand_in)
     jobs, update = client.app.state.jobs, client.app.state.jobs.update
@@ -122,6 +123,11 @@ def scan(vault: Vault, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> S
     monkeypatch.setattr(jobs, "update", record)
     monkeypatch.setattr(client.app.state.store, "update", lambda day: stand_in.indexed.append(day))
     return stand_in
+
+
+@pytest.fixture
+def scan(vault: Vault, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> StandIn:
+    return arm(vault, client, monkeypatch)
 
 
 def drop(client: TestClient, auth: dict[str, str], data: bytes = b"video bytes", **query: object) -> httpx.Response:
@@ -491,3 +497,318 @@ def test_the_depth_models_are_kept_unless_the_setting_says_not(monkeypatch: pyte
     assert Settings(_env_file=None).depth_warm is True
     monkeypatch.setenv("DAYCUBE_DEPTH_WARM", "0")
     assert Settings(_env_file=None).depth_warm is False
+
+
+# ---- A video dropped where its pack is not installed yet (api/packs.py): accepted, and scanned once the pack is there ----
+
+WAITING_WORDS = "3D from video needs its pack: about 7 GB, downloaded once"
+POLL_S = 0.02  # how often the tests' API looks whether a pack has come (``jobs.WAIT_POLL_S`` is a second)
+
+
+class Desktop:
+    """The API as the desktop app runs it before the "3D from video" pack is installed: a warm API whose depth models are
+    ``Models`` stand-ins (made when the environment appears, ``made``), its scans done by a ``StandIn``, and an app that
+    installs the pack when asked (``app``, ``pack_app.py``)."""
+
+    def __init__(
+        self, client: TestClient, scan: StandIn, app: StandInApp, made: list[Models], auth: dict[str, str]
+    ) -> None:
+        self.client, self.scan, self.app, self.made, self.auth = client, scan, app, made, auth
+
+    def drop(self, name: str = "walk.mp4") -> str:
+        response = drop(self.client, self.auth, name=name)
+        assert response.status_code == 202
+        return response.json()["job_id"]
+
+    def job(self, job_id: str) -> dict:
+        return self.client.get(f"/jobs/{job_id}").json()
+
+    def install(self) -> None:
+        assert self.client.post("/packs/poses/install", headers=self.auth).status_code == 202
+
+    def installing(self) -> None:
+        """The stand-in app has begun: the state says so, and uv has made the interpreter."""
+        self.install()
+        deadline = time.monotonic() + WAIT_S
+        while not self.client.get("/packs/poses").json()["installing"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+
+@pytest.fixture
+def desktop(vault: Vault, tmp_path: Path, auth: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> Iterator[Desktop]:
+    import ingest.api as api
+
+    made: list[Models] = []
+    monkeypatch.setattr(api, "Depth", lambda: made.append(Models()) or made[-1])
+    monkeypatch.setattr(api, "warm_up", lambda store, stop: None)  # the stand-in scans replace what it would index
+    monkeypatch.setattr("ingest.api.jobs.WAIT_POLL_S", POLL_S)
+    app = StandInApp(tmp_path / "app", monkeypatch, install=True)
+    settings = Settings(vault_root=vault.root, vector_search=False, depth_warm=True, _env_file=None)
+    with TestClient(create_app(settings, warm=True)) as client:
+        yield Desktop(client, arm(vault, client, monkeypatch), app, made, auth)
+
+
+def waiting(job: dict) -> bool:
+    return job.get("waiting") == "poses"
+
+
+def test_a_video_dropped_without_its_pack_is_kept_and_waits_for_it_and_nothing_else_waits(desktop: Desktop) -> None:
+    job_id = desktop.drop("walk.mp4")
+    job = desktop.job(job_id)
+    assert (job["status"], job["stage"], job["waiting"], job["message"]) == ("queued", "video", "poses", WAITING_WORDS)
+    assert [call["video"].name for call in desktop.scan.calls] == []
+    (folder,) = desktop.scan.inbox.iterdir()  # the upload is kept while it waits
+    assert (folder / "walk.mp4").read_bytes() == b"video bytes"
+    assert desktop.client.get("/health").json()["depth"] == OFF and desktop.made == []  # no pack, no models
+    # An index build asked for meanwhile runs: the worker is not held, and nothing is queued behind the video.
+    index = desktop.client.post(f"/ingest/{DAY}", json={"steps": ["index"]}, headers=desktop.auth).json()["job_id"]
+    assert wait_for(desktop.client, index)["status"] == "complete" and desktop.scan.indexed == [DAY]
+    time.sleep(10 * POLL_S)
+    assert waiting(desktop.job(job_id)) and desktop.scan.calls == []  # still there, however long it waits
+    assert desktop.client.get(live_url(job_id)).json() == {"version": 0, "stage": "none", "frames": []}
+
+
+def test_the_job_runs_when_the_pack_is_in_and_not_before_the_install_is_complete(desktop: Desktop) -> None:
+    job_id = desktop.drop()
+    desktop.installing()
+    # uv has made the interpreter and the state says installing: the pack is not there yet, and so no models start.
+    assert desktop.app.poses.is_file() and desktop.client.get("/packs/poses").json()["installed"] is False
+    time.sleep(10 * POLL_S)
+    assert waiting(desktop.job(job_id)) and desktop.made == [] and desktop.scan.calls == []
+    desktop.app.go()
+    job = wait_for(desktop.client, job_id)
+    assert (job["status"], job["result"]) == ("complete", {"day": DAY, "moment": MOMENT})
+    assert "waiting" not in job
+    # The models were made once, as the pack came, and started; the scan was handed them.
+    (models,) = desktop.made
+    assert models.events == ["start"]
+    (call,) = desktop.scan.calls
+    assert call["options"]["depth"] is models and desktop.client.app.state.depth is models
+    # What the job said as the scan went: the steps of a scan as ever, none of them the words of the wait.
+    assert desktop.scan.messages[0] == run.READING and WAITING_WORDS not in desktop.scan.messages
+    # The install's seconds, from the state file, are in the timeline and not in the first-3D clock.
+    assert job["timeline"]["pack_install_s"] == INSTALLED_AT - INSTALLING_AT
+    assert list(job["timeline"])[:3] == ["received_ms", "pack_install_s", "admitted_ms"]
+    # The marks count from the POST: the scan's own times are the marks less the moment it was let go.
+    assert job["timeline"]["admitted_ms"] >= 1000 * 10 * POLL_S  # it waited at least as long as the test looked on
+    assert desktop.app.calls() == [["--install-pack", "poses"]]
+
+
+def test_two_videos_that_wait_both_wait_and_run_in_the_order_they_were_dropped(desktop: Desktop) -> None:
+    first, second = desktop.drop("a.mp4"), desktop.drop("b.mp4")
+    assert [waiting(desktop.job(job)) for job in (first, second)] == [True, True]
+    desktop.installing()
+    desktop.app.go()
+    for job in (first, second):
+        assert wait_for(desktop.client, job)["status"] == "complete"
+    assert [call["video"].name for call in desktop.scan.calls] == ["a.mp4", "b.mp4"]
+    assert desktop.scan.most == 1 and len(desktop.made) == 1  # one at a time, one set of models
+    assert list(desktop.scan.inbox.iterdir()) == []
+
+
+def test_a_video_dropped_once_the_pack_is_in_is_not_made_to_wait_and_makes_the_models_that_the_api_lacked(
+    desktop: Desktop,
+) -> None:
+    desktop.app.interpreter("poses")  # installed from the tools window, say: the API was not asked and keeps no models
+    assert desktop.made == [] and desktop.client.app.state.depth is None
+    job_id = desktop.drop()
+    job = wait_for(desktop.client, job_id)
+    assert (
+        job["status"] == "complete"
+        and "waiting" not in job
+        and not {"pack_install_s", "admitted_ms"} & set(job["timeline"])
+    )
+    assert len(desktop.made) == 1 and desktop.scan.calls[0]["options"]["depth"] is desktop.made[0]
+    assert desktop.app.calls() == []  # nobody asked the app for anything
+
+
+def test_the_depth_models_are_made_once_whoever_asks_and_the_api_closes_them_when_it_stops(
+    vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ingest.api as api
+
+    made: list[Models] = []
+    monkeypatch.setattr(api, "Depth", lambda: made.append(Models()) or made[-1])
+    app = StandInApp(tmp_path / "app", monkeypatch)
+    settings = Settings(vault_root=vault.root, vector_search=False, depth_warm=True, _env_file=None)
+    with TestClient(create_app(settings, warm=True)) as running:
+        holder = running.app.state.depths
+        assert holder.ensure() is None and made == []  # no environment yet
+        app.interpreter("poses")
+        found: list[object] = []
+        threads = [threading.Thread(target=lambda: found.append(holder.ensure())) for _ in range(16)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(WAIT_S)
+        assert len(made) == 1 and len({id(depth) for depth in found}) == 1  # a lock: one, however many ask
+        assert made[0].events == ["start"] and running.app.state.depth is made[0]
+        assert running.get("/health").json()["depth"]["state"] == "loading"
+    assert made[0].events == ["start", "close"]  # closed whenever it was made
+
+
+def test_an_api_that_keeps_no_models_makes_none_when_the_pack_comes(
+    vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ingest.api as api
+
+    made: list[Models] = []
+    monkeypatch.setattr(api, "Depth", lambda: made.append(Models()) or made[-1])
+    app = StandInApp(tmp_path / "app", monkeypatch)
+    app.interpreter("poses")
+    for warm, depth_warm in ((False, True), (True, False)):
+        settings = Settings(vault_root=vault.root, vector_search=False, depth_warm=depth_warm, _env_file=None)
+        with TestClient(create_app(settings, warm=warm)) as running:
+            assert running.app.state.depths.ensure() is None and running.app.state.depth is None
+    assert made == []
+
+
+def test_outside_the_desktop_app_a_video_without_the_pack_fails_as_it_did(
+    client: TestClient, auth: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DAYCUBE_DESKTOP", raising=False)
+    monkeypatch.setenv("DAYCUBE_POSES_PYTHON", str(tmp_path / "no" / "python"))
+    job_id = drop(client, auth, name="walk.mp4").json()["job_id"]
+    job = wait_for(client, job_id)
+    assert (job["status"], job["message"]) == (
+        "failed",
+        "The pose models' environment is not installed: uv sync --project services/poses",
+    )
+    assert "waiting" not in job
+    assert list((client.app.state.vault.root / "inbox" / "videos").iterdir()) == []
+
+
+def test_a_painting_neither_waits_for_nor_gives_way_to_a_video_that_waits_for_its_pack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ingest.api.jobs.WAIT_POLL_S", POLL_S)
+    jobs, there = Jobs(), threading.Event()
+    wait = Wait("poses", WAITING_WORDS, there.is_set)
+    video = jobs.admit_video(lambda job_id, step: {}, tmp_path, time.monotonic(), wait)
+    assert jobs.dropped() is False  # it is not waiting for the worker
+    painted: list[bool] = []
+
+    def imagine(step: Callable[[str, int, int], None], stopped: Callable[[], bool], preempted: int) -> dict:
+        painted.append(stopped())
+        return {}
+
+    job = jobs.admit_imagine(DAY, MOMENT, imagine)
+    deadline = time.monotonic() + WAIT_S
+    while (found := jobs.get(job)) is not None and found["status"] != "complete":
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert painted == [False] and jobs.get(job)["preempted"] == 0  # type: ignore[index]
+    assert (jobs.get(video) or {}).get("status") == "queued"  # the video is still waiting
+    there.set()
+    while (jobs.get(video) or {}).get("status") != "complete":
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert jobs.dropped() is False
+
+
+def test_a_video_that_arrives_while_others_wait_waits_behind_them_even_if_the_pack_has_come(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ingest.api.jobs.WAIT_POLL_S", 0.3)  # slow enough that the second arrives before the first look
+    jobs, there, ran = Jobs(), threading.Event(), []
+    wait = Wait("poses", WAITING_WORDS, there.is_set)
+
+    def scan(job_id: str, step: Callable[[str, int, int], None]) -> dict:
+        ran.append(job_id)
+        return {}
+
+    first = jobs.admit_video(scan, tmp_path, time.monotonic(), wait)
+    there.set()  # the pack is there before the second video arrives, and the first has not been admitted yet
+    second = jobs.admit_video(scan, tmp_path, time.monotonic(), wait)
+    assert [(jobs.get(job) or {}).get("waiting") for job in (first, second)] == ["poses", "poses"]
+    deadline = time.monotonic() + WAIT_S
+    while len(ran) < 2:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert ran == [first, second]
+
+
+# ---- POST /jobs/{id}/cancel ----
+
+
+def test_a_video_that_waits_for_its_pack_can_be_cancelled_and_its_upload_goes(desktop: Desktop) -> None:
+    job_id, other = desktop.drop("a.mp4"), desktop.drop("b.mp4")
+    assert desktop.client.post(f"/jobs/{job_id}/cancel").status_code == 401  # a token, as for any change
+    assert len(list(desktop.scan.inbox.iterdir())) == 2
+    response = desktop.client.post(f"/jobs/{job_id}/cancel", headers=desktop.auth)
+    assert response.status_code == 200
+    job = response.json()
+    assert (job["status"], job["message"], CANCELLED) == ("failed", "Cancelled", "Cancelled")
+    assert "waiting" not in job and "result" not in job
+    assert desktop.job(job_id)["status"] == "failed"
+    assert [folder.name for folder in desktop.scan.inbox.glob("*/*")] == [
+        "b.mp4"
+    ]  # its own folder is gone, the other's is not
+    assert desktop.client.get(live_url(job_id)).status_code == 404
+    assert desktop.client.get(f"/jobs/{job_id}").json()["timeline"].keys() == {
+        "received_ms"
+    }  # no scan ran: no more marks
+    # The pack comes: the other video is scanned, the cancelled one never is.
+    desktop.installing()
+    desktop.app.go()
+    assert wait_for(desktop.client, other)["status"] == "complete"
+    assert [call["video"].name for call in desktop.scan.calls] == ["b.mp4"]
+    assert desktop.job(job_id)["message"] == "Cancelled"
+    assert list(desktop.scan.inbox.iterdir()) == []
+
+
+def test_a_video_that_waits_its_turn_behind_a_scan_can_be_cancelled_and_is_never_scanned(
+    client: TestClient, auth: dict[str, str], scan: StandIn
+) -> None:
+    scan.hold = threading.Event()
+    first = drop(client, auth, name="a.mp4").json()["job_id"]
+    second = drop(client, auth, name="b.mp4").json()["job_id"]
+    wait_for(client, first, lambda job: job["message"] == HALFWAY)
+    assert client.get(f"/jobs/{second}").json()["status"] == "queued"
+    cancelled = client.post(f"/jobs/{second}/cancel", headers=auth)
+    assert (cancelled.status_code, cancelled.json()["message"]) == (200, "Cancelled")
+    assert [folder.name for folder in scan.inbox.glob("*/*")] == ["a.mp4"]
+    scan.hold.set()
+    assert wait_for(client, first)["status"] == "complete"
+    third = drop(client, auth, name="c.mp4").json()["job_id"]  # the worker went on past the cancelled one
+    assert wait_for(client, third)["status"] == "complete"
+    assert [call["video"].name for call in scan.calls] == ["a.mp4", "c.mp4"]
+    assert client.get(f"/jobs/{second}").json()["status"] == "failed"
+
+
+def test_a_scan_that_is_running_is_not_cancelled_and_neither_is_one_that_has_ended_or_is_not_a_video(
+    client: TestClient, auth: dict[str, str], scan: StandIn
+) -> None:
+    scan.hold = threading.Event()
+    job_id = drop(client, auth, name="a.mp4").json()["job_id"]
+    wait_for(client, job_id, lambda job: job["message"] == HALFWAY)
+    running = client.post(f"/jobs/{job_id}/cancel", headers=auth)
+    assert (running.status_code, running.json()["detail"]) == (409, "The video is being scanned")
+    scan.hold.set()
+    assert wait_for(client, job_id)["status"] == "complete"  # it went on
+    ended = client.post(f"/jobs/{job_id}/cancel", headers=auth)
+    assert (ended.status_code, ended.json()["detail"]) == (409, "The job has ended")
+    index = client.post(f"/ingest/{DAY}", json={"steps": ["index"]}, headers=auth).json()["job_id"]
+    assert client.post(f"/jobs/{index}/cancel", headers=auth).status_code == 409
+    assert client.post("/jobs/unknown/cancel", headers=auth).status_code == 404
+    assert client.get(f"/jobs/{job_id}").json()["status"] == "complete"
+
+
+def test_a_cancelled_job_that_the_registry_has_let_go_does_not_stop_the_worker(
+    client: TestClient, auth: dict[str, str], scan: StandIn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ingest.api.jobs.MAX_JOBS", 3)
+    scan.hold = threading.Event()
+    first = drop(client, auth, name="a.mp4").json()["job_id"]
+    second = drop(client, auth, name="b.mp4").json()["job_id"]
+    wait_for(client, first, lambda job: job["message"] == HALFWAY)
+    assert client.post(f"/jobs/{second}/cancel", headers=auth).status_code == 200
+    third = drop(client, auth, name="c.mp4").json()["job_id"]  # full: the cancelled job (finished) makes room
+    assert client.get(f"/jobs/{second}").status_code == 200
+    fourth = drop(client, auth, name="d.mp4").json()["job_id"]
+    assert client.get(f"/jobs/{second}").status_code == 404  # gone, its entry still in the worker's queue
+    scan.hold.set()
+    for job in (first, third, fourth):
+        assert wait_for(client, job)["status"] == "complete"
+    assert [call["video"].name for call in scan.calls] == ["a.mp4", "c.mp4", "d.mp4"]

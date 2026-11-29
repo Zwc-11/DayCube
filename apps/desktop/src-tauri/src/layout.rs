@@ -131,8 +131,8 @@ impl Layout {
     }
 
     /// The environment every Python child gets: the vault, the .env beside it, the other
-    /// environments' interpreters, and isolation from a Python installed on the PC.
-    pub fn python_env(&self, vault: &Path) -> Vec<(String, OsString)> {
+    /// environments' interpreters, and isolation from a Python installed on the PC. ``exe`` is the running app.
+    pub fn python_env(&self, vault: &Path, exe: &Path) -> Vec<(String, OsString)> {
         let mut env: Vec<(String, OsString)> = vec![
             ("DAYCUBE_VAULT_ROOT".into(), vault.into()),
             ("DAYCUBE_AUTO_RESTART".into(), "false".into()),
@@ -163,6 +163,11 @@ impl Layout {
             // The same for the painter: a painting is queued after a scan only where the file exists
             // (``ingest.imagined.job.wanted``), so installing the pack turns paintings on without a restart.
             env.push(("DAYCUBE_PAINTER_PYTHON".into(), self.pack_interpreter(PAINTER).into()));
+            // What the API needs to offer a pack's install to the person who dropped a video (``ingest/api/packs.py``):
+            // the app, which it starts as ``<exe> --install-pack <name>`` (the running app does the install, ``start_install``),
+            // and the packs folder, where it reads each install's ``<name>.state`` and ``<name>.log`` (``packs.rs``).
+            env.push(("DAYCUBE_APP_EXE".into(), exe.into()));
+            env.push(("DAYCUBE_PACKS".into(), self.packs.clone().into()));
         }
         env
     }
@@ -200,7 +205,8 @@ mod tests {
         assert!(layout.pack_python("recon", false).is_none());
 
         let vault = root.join("DAYCUBE").join("vault");
-        let env: std::collections::HashMap<_, _> = layout.python_env(&vault).into_iter().collect();
+        let app = root.join("app").join(exe("DayCube"));
+        let env: std::collections::HashMap<_, _> = layout.python_env(&vault, &app).into_iter().collect();
         assert_eq!(env["DAYCUBE_VAULT_ROOT"], OsString::from(&vault));
         assert_eq!(env["DAYCUBE_ENV_FILE"], OsString::from(root.join("DAYCUBE").join(".env")));
         assert_eq!(env["DAYCUBE_AUTO_RESTART"], OsString::from("false"));
@@ -210,6 +216,9 @@ mod tests {
         assert_eq!(env["HF_HOME"], OsString::from(root.join("cache").join("huggingface")));
         assert_eq!(env["FASTEMBED_CACHE_PATH"], OsString::from(root.join("cache").join("fastembed")));
         assert_eq!(layout.model_cache().len(), 2, "the models' folders are named in one place");
+        // The API starts the app to install a pack, and reads the install's state and log in the packs folder.
+        assert_eq!(env["DAYCUBE_APP_EXE"], OsString::from(&app));
+        assert_eq!(env["DAYCUBE_PACKS"], OsString::from(root.join("packs")));
 
         // The poses pack is named before it exists, so one installed while the app runs is found by the next scan.
         let poses = if cfg!(windows) {
@@ -222,7 +231,7 @@ mod tests {
         assert_eq!(layout.pack_interpreter("poses"), poses);
         touch(&poses);
         assert_eq!(layout.pack_python("poses", false), Some(poses.clone()));
-        let later: std::collections::HashMap<_, _> = layout.python_env(&vault).into_iter().collect();
+        let later: std::collections::HashMap<_, _> = layout.python_env(&vault, &app).into_iter().collect();
         assert_eq!(later["DAYCUBE_POSES_PYTHON"], OsString::from(&poses));
 
         // So is the painter's, for the same reason: one installed while the app runs paints the next scan.
@@ -236,7 +245,7 @@ mod tests {
         assert_eq!(layout.pack_interpreter(PAINTER), painter);
         touch(&painter);
         assert_eq!(layout.pack_python(PAINTER, false), Some(painter.clone()));
-        let after: std::collections::HashMap<_, _> = layout.python_env(&vault).into_iter().collect();
+        let after: std::collections::HashMap<_, _> = layout.python_env(&vault, &app).into_iter().collect();
         assert_eq!(after["DAYCUBE_PAINTER_PYTHON"], OsString::from(&painter));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -270,10 +279,15 @@ mod tests {
     #[test]
     fn checkout_leaves_environment_discovery_to_the_receiver() {
         let layout = Layout::checkout(Path::new("/repo"), PathBuf::from("/packs"));
-        let env: std::collections::HashMap<_, _> = layout.python_env(Path::new("/repo/vault")).into_iter().collect();
+        let app = Path::new("/repo/DayCube");
+        let env: std::collections::HashMap<_, _> =
+            layout.python_env(Path::new("/repo/vault"), app).into_iter().collect();
         assert!(!env.contains_key("DAYCUBE_GAZE_PYTHON"));
         assert!(!env.contains_key("DAYCUBE_POSES_PYTHON") && !env.contains_key("HF_HOME"));
         assert!(!env.contains_key("DAYCUBE_PAINTER_PYTHON"), "a checkout's painter is services/painter/.venv");
+        // A checkout installs no pack and has no app to start one: the API says so (409) and gives the command.
+        assert!(!env.contains_key("DAYCUBE_APP_EXE") && !env.contains_key("DAYCUBE_PACKS"));
+        assert_eq!(env["DAYCUBE_DESKTOP"], OsString::from("1"), "the app sets this one in a checkout too");
         assert_eq!(layout.viewer, PathBuf::from("/repo/apps/viewer/dist"));
     }
 }

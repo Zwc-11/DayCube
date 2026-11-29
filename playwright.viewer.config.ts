@@ -2,6 +2,7 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './apps/viewer/e2e',
+  testIgnore: '**/pack-install.spec.ts', // its API is another one (playwright.pack.config.ts)
   outputDir: './test-results/viewer',
   timeout: 30000,
   workers: 1,
