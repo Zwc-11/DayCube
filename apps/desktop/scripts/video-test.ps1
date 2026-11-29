@@ -320,24 +320,40 @@ try {
   if (Test-Path -LiteralPath $vault) { Remove-Item -Recurse -Force -LiteralPath $vault }
   New-Item -ItemType Directory -Force -Path $vault | Out-Null
   $report = Join-Path $Out 'selftest.json'
+  # A second run into the same $Out must not take the first run's files for its own (log.txt is the caller's Tee: kept).
+  foreach ($old in @('selftest.json', 'video-test.json', 'window-requests.json', 'worlds.json', 'world.png', 'poses.log', 'poses.state',
+      'install-pack.txt', 'install-pack.err', 'taskkill-close.txt', 'taskkill-close.err', 'taskkill-force.txt', 'taskkill-force.err')) {
+    Remove-Item -Force -LiteralPath (Join-Path $Out $old) -ErrorAction SilentlyContinue
+  }
+  Remove-Item -Recurse -Force -LiteralPath (Join-Path $Out 'vault-logs') -ErrorAction SilentlyContinue
+  $launched = Get-Date
   $clock = [Diagnostics.Stopwatch]::StartNew()
   $app = Start-Process -FilePath $appExe.FullName -PassThru `
     -ArgumentList '--self-test', '--vault', "`"$vault`"", '--report', "`"$report`"", '--hold', "$holdSeconds", '--no-capture'
   $deadline = (Get-Date).AddMinutes(8)
-  while (-not (Test-Path -LiteralPath $report) -and -not $app.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
-  if (-not (Test-Path -LiteralPath $report)) {
+  # The report counts only if it was written after the launch.
+  function Test-Report { (Test-Path -LiteralPath $report) -and ((Get-Item -LiteralPath $report).LastWriteTime -gt $launched) }
+  while (-not (Test-Report) -and -not $app.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+  if (-not (Test-Report)) {
     $why = if ($app.HasExited) { "DayCube exited with $($app.ExitCode)" } else { 'no report within 8 minutes' }
     Fail "no self-test report: $why"
   }
   $selftest = $null
   for ($i = 0; $i -lt 10 -and -not $selftest; $i++) {
-    try { $selftest = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json } catch { Start-Sleep -Seconds 1 }
+    try { $selftest = [IO.File]::ReadAllText($report) | ConvertFrom-Json } catch { Start-Sleep -Seconds 1 }
   }
   if (-not $selftest) { Fail 'the self-test report cannot be read' }
   if (-not $selftest.pass) { Fail "the self-test failed: $($selftest.problems -join '; ')" }
   if (-not $selftest.port) { Fail 'the self-test report has no port' }
   $port = [int]$selftest.port
-  $token = (Get-Content -LiteralPath (Join-Path $vault '.token') -Raw).Trim()
+  $tokenFile = Join-Path $vault '.token'
+  $token = $null
+  $until = (Get-Date).AddSeconds(30)
+  while (-not $token -and (Get-Date) -lt $until) {
+    try { $token = [IO.File]::ReadAllText($tokenFile).Trim() } catch { Start-Sleep -Seconds 1 }
+    if (-not $token) { Start-Sleep -Seconds 1 }
+  }
+  if (-not $token) { Fail "the vault token did not appear within 30 s: $tokenFile" }
   $headers = @{ Authorization = "Bearer $token" }
   $result['app'] = [ordered]@{ ready_s = Get-Seconds $clock; self_test_s = $selftest.seconds; port = $port; vault = $vault }
   Write-Host "App up on port $port after $($result['app'].ready_s) s"
