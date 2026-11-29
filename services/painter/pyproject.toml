@@ -1,0 +1,32 @@
+[project]
+name = "daycube-painter"
+version = "0.1.0"
+description = "Imagined views: Wan 2.1 VACE paints what a video never saw. services/painter/paint.py, run as a child process by ingest.imagined (docs/imagined-server.md)"
+requires-python = ">=3.11,<3.13"
+# Its own environment, for the same reason as services/poses: a GPU stack the core never imports. The pins are the
+# ones the painter was measured with on an RTX 5070 (docs/imagined-server.md).
+dependencies = [
+  "torch==2.9.1",
+  "diffusers==0.43.0",  # WanVACEPipeline: Wan 2.1 VACE 1.3B, Apache-2.0
+  "transformers==5.24.1",  # the pipeline's text model (umT5) and tokenizer
+  "accelerate",  # the model offload (``enable_model_cpu_offload``)
+  "ftfy",  # the pipeline's prompt cleaning
+  "sentencepiece",  # the text model's tokenizer
+  "protobuf",  # read by sentencepiece's tokenizer files
+  "imageio",
+  "imageio-ffmpeg",  # the clips: read and written as H.264 by FFmpeg
+  "pillow",
+  "numpy",
+]
+
+[tool.uv]
+package = false
+
+# CUDA 12.8 on Windows and Linux: the RTX 5070 (Blackwell, sm_120) needs it. macOS has no CUDA build.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true

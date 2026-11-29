@@ -467,6 +467,7 @@ is written is a line of its own: `at`, `job`, `first_3d_ms`.
 | `moments/<id>/splat/scene.splat` | the trained splat for the viewer (without the higher spherical harmonics, and without splats that reach the walked path: the phone passed through that space, and a renderer draws a splat around the camera across the whole view; 5,578 of 3 M on 2026-10-24) |
 | `moments/<id>/splat/cameras.json` | where the camera was every 3 frames, for following the walk |
 | `moments/<id>/mesh/frames/` | the frames that saw the mesh (`000000.jpg`, ... in time order) and their `index.json`, for colouring the mesh in the viewer |
+| `moments/<id>/imagined/` | what a model painted where the video saw nothing: `points.bin`, `chase.mp4`, `imagined.json`; `scene.json` `imagined` ([imagined-server.md](imagined-server.md)) |
 | `moments/<id>/scene.json` `splat` | `status` (`lidar`, `training`, `trained`, `failed`), files, counts, bounds, training figures, error; `depth_by` (`model` for a video scan, absent for a LiDAR scan's) |
 
 - **Importer.** Since 2026-10-25 the importer keeps each scan's `depth/`, `confidence/`,
@@ -474,6 +475,8 @@ is written is a line of its own: `at`, `job`, `first_3d_ms`.
   without its original folder. An older scan's capture is found in `vault/inbox/phone/imported/`,
   matched by the video's name and size, or can be given with `--capture`.
 - **Re-import.** Importing the same capture again keeps `splat/` and the `splat` entry.
+
+**Imagined views.** After a video scan, where the painter pack is installed and the depth models run on a GPU, a background job paints what the video never saw and writes `moments/<id>/imagined/` (`points.bin`, `chase.mp4`, `imagined.json`) and the `imagined` entry of `scene.json`. It is kept apart from the world above: [imagined-server.md](imagined-server.md).
 
 ## Without a command ([jobs.md](jobs.md))
 
@@ -745,7 +748,7 @@ floor.
   - on completion the day opens on the scan's place with its world on the stage; a failure keeps its chip
     until dismissed; a drop that cannot be sent says why
 - `services/ingest/tests/test_eval_behind.py` checks the scorer of the simulated walk
-  (`eval/videoscan/behind.py` and `anyview.py`) on what runs without Blender or a depth model:
+  (`eval/videoscan/behind.py` and `ingest/splat/anyview.py`) on what runs without Blender or a depth model:
   - the similarity fitted on what the cameras saw: a known scale, turn and shift, recovered through
     outliers
   - a keyframe matched to the walk's picture it was cut from, in order, and to the capture's depth map

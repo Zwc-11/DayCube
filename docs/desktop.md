@@ -41,8 +41,8 @@ packs, and opens the vault, logs and extension folders.
 
 ## GPU packs
 
-Speech (transcripts, speakers, emotion), 3D memories (SHARP, recon) and 3D from video (poses) are CUDA
-PyTorch environments of 3–5 GB each. NSIS installers and GitHub release files are limited to 2 GB, so they
+Speech (transcripts, speakers, emotion), 3D memories (SHARP, recon), 3D from video (poses) and Imagined views
+(painter) are CUDA PyTorch environments of 3–7 GB each. NSIS installers and GitHub release files are limited to 2 GB, so they
 are not in the installer: **Install** in the tools window runs the bundled `uv sync --locked` on each
 service's own `pyproject.toml` and `uv.lock` into `%LOCALAPPDATA%\app.daycube.desktop\packs\<name>`, then
 restarts the receiver, which finds them. uv's output is in `packs\<name>.log`, and the tools window shows its
@@ -67,7 +67,17 @@ environment about 5 GB (PyTorch for CUDA 12.8; `torch\lib` alone is 4.2 GB), the
 - **Without it** a dropped video fails with `Install the "3D from video" pack first: the tray icon › Doctor
   and GPU packs…`.
 
-`DayCube.exe --install-pack <speech|recon|poses>` installs a pack with the code of the tools window's button
+**Imagined views** (`painter`, `services/painter`) is Wan 2.1 VACE 1.3B (diffusers, PyTorch for CUDA 12.8) in an
+environment of its own, which paints what a dropped video never saw, in the background, after its scan
+([imagined-server](imagined-server.md)). It is about 30 GB: the environment 4.85 GB installed on Windows (7.35 GB on
+Linux; computed from the wheels, not installed here) and the model 19.04 GB.
+- **The model is fetched at install time**, as the poses pack's are: after the sync the app runs the pack's interpreter
+  on `src\services\painter\paint.py --fetch Wan-AI/Wan2.1-VACE-1.3B-diffusers`, into the same cache and the same
+  `packs\painter.log`. If it fails, the install fails: `the painting model could not be fetched; see <log>`.
+- **It is found without a restart**, as the poses pack is: the app always sets `DAYCUBE_PAINTER_PYTHON`. A scan is
+  painted only where the file exists and the depth models run on a GPU; nothing fails without it, the scan is as it was.
+
+`DayCube.exe --install-pack <speech|recon|poses|painter>` installs a pack with the code of the tools window's button
 and the fetch above. It opens no window and starts no service, prints the end of the pack's log and the
 outcome on stdout, and exits 0 when the pack is installed and 1 when it is not (also for an unknown name or a
 build without the bundled uv). It works with no other DayCube running. With one running, the running app starts
@@ -83,7 +93,7 @@ DayCube.exe (Tauri) ── tray, settings.json, job objects (children die with t
  │    /api   the vault API, unchanged (its lifespan is run by the parent app)
  └─ runtime\core\python -m capture run --receive --gaze   (127.0.0.1:7700)
       ├─ runtime\gaze\pythonw -m gaze track
-      └─ packs\speech, packs\recon, packs\poses (when installed)
+      └─ packs\speech, packs\recon, packs\poses, packs\painter (when installed)
 ```
 
 - One origin: the viewer already calls `/api/...` (the Vite dev server proxies that prefix), so

@@ -271,6 +271,22 @@ export interface MomentSpeech {
   models: Record<string, string> | null;
 }
 
+/** What a model painted where a video's scan saw nothing (``imagined`` of a moment, docs/imagined.md): the Imagined
+ *  layer, kept apart from the world's real frames. Absent (null) until the painting is done. */
+export interface MomentImagined {
+  /** ``points.bin``, as a URL: ``count`` records of 16 bytes (x, y, z as float32 in the mesh's frame, r, g, b, a pad byte), little-endian. */
+  points: string;
+  count: number;
+  /** The size of a point's voxel, metres: what each point stands for. */
+  voxel_m: number;
+  /** ``chase.mp4``, as a URL: a 5 s fly-through from behind the camera, with the badge burned in. */
+  chase: string;
+  /** The share of the fly-through's picture that is painted, from 0 to 1. */
+  painted_share: number;
+  /** When it was made, ISO 8601. */
+  made: string;
+}
+
 /** Where a scan's camera was every few frames (world metres, y up), for following the walk in 3D. */
 export interface SplatCameras {
   t: number[];
@@ -473,8 +489,18 @@ export class DaycubeClient {
       splatCameras: (data.splat_cameras ?? null) as SplatCameras | null,
       /** Null unless the scene's mesh lists frames and their index is written. */
       meshFrames: (data.mesh_frames ?? null) as MeshFramesIndex | null,
+      /** Null until a model has painted what the video never saw; its files are URLs, as ``assetUrl`` makes them. */
+      imagined: this.imagined(date, id, data.imagined),
       speech: (data.speech ?? null) as MomentSpeech | null,
     };
+  }
+  /** A moment's ``imagined`` with its files as URLs: a file named in the moment's own folder (``imagined/points.bin``) is
+   *  served from the vault; a path that starts with a slash, or a full URL, is used as it is. */
+  private imagined(date: string, id: string, data: unknown): MomentImagined | null {
+    if (!data || typeof data !== 'object') return null;
+    const made = data as MomentImagined;
+    const url = (ref: string) => (/^(\/|https?:)/.test(ref) ? ref : this.assetUrl(date, `moments/${id}/${ref}`));
+    return { ...made, points: url(made.points), chase: url(made.chase) };
   }
   /** `date: null` searches every day in the vault. */
   async ask(date: string | null, question: string, signal?: AbortSignal): Promise<AskResult> {
@@ -510,6 +536,15 @@ export class DaycubeClient {
     return this.request(`/ingest/${encodeURIComponent(date)}`, { method: 'POST', body: JSON.stringify({ steps: ['index'] }) }) as Promise<{ job_id: string }>;
   }
   job(id: string) { return this.request(`/jobs/${encodeURIComponent(id)}`); }
+  /** The latest job of ``kind`` for a moment (``GET /jobs?kind=&moment=``): null when none was made. */
+  async latestJob(kind: string, moment: string, signal?: AbortSignal): Promise<Job | null> {
+    try {
+      return (await this.request(`/jobs?${new URLSearchParams({ kind, moment })}`, { signal })) as Job | null;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }
+  }
   /** Poll a job to its end: `onUpdate` gets each snapshot, and the last one (complete or failed) is returned. */
   async followJob(id: string, onUpdate: (job: Job) => void, signal?: AbortSignal): Promise<Job> {
     for (;;) {

@@ -38,7 +38,7 @@ from .time import instant
 from .vault import DELETIONS, Record, Vault, overlaps, read_json, read_lines, record_bounds, stored, text_lines
 
 Span = tuple[datetime, datetime]
-DERIVED = ("splat", "mesh", "speech")  # vault/derived/<kind>/<date>/<moment>: made from a recording
+DERIVED = ("splat", "mesh", "speech", "imagined")  # vault/derived/<kind>/<date>/<moment>: made from a recording
 
 
 def forget(vault: Vault, day: str, span: Span, *, reason: str | None = None, now: datetime | None = None) -> Record:

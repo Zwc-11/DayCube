@@ -1,0 +1,108 @@
+# The Imagined layer: what a model painted where the video saw nothing
+
+After a video's world is built, a diffusion model paints on the GPU, in the background and minutes
+later, what the video never saw (the server side is in [splat.md](splat.md)). The owner's rule
+(request 44): **a generated view never plays as the memory.** Whatever a model drew is in an Imagined
+layer, with a badge, and a real frame wins wherever there is one. This page is what the viewer does
+with it, in the Mesh view of a scan, on the day's stage and in the moment's dialog alike.
+
+## What the person sees
+
+- **While it paints**, a small status in the Mesh view's top right corner: "Imagining… 12 of 30", the
+  step the job is at. Nothing while the job is only queued behind other scans.
+- **When it is done** the points appear without the view being rebuilt, and three things sit in that
+  corner: the badge "Imagined 66%" (the share of the fly-through's picture that is painted), a switch (a
+  sparkle icon, "Show what the video never saw (imagined)") that is on, and a button (a clapperboard icon,
+  "Play the imagined fly-through").
+- **The switch** hides the points and the badge, and shows them again. It is on whenever the moment has a
+  layer, and is not remembered: a view that opens again has it on.
+- **The fly-through** opens `chase.mp4` in a dialog with the browser's own player: five seconds from behind
+  the camera, with the badge burned into its picture, and under it "Painted by a model where the video saw
+  nothing". Escape closes the clip and leaves the moment's dialog under it.
+- **A moment with no layer** shows none of this: no switch, no badge, no button.
+
+## The rule: real frames win, and the mesh is in front
+
+Each point is a disc as wide as its voxel (`voxel_m`, in the world's metres: it grows as the viewer comes
+near), in the colour the model painted, unlit. The points are drawn after the mesh and test their depth
+against it. A point lies on a surface of the mesh, so it would fight that surface for the pixel; the vertex
+shader (`lib/imaginedLayer.ts`) moves each one `PULL_BACK_VOXELS` = 1 voxel away from the viewer along the
+viewer's own ray, which changes the depth it is tested at and not where it is drawn. Wherever the mesh is
+drawn its pixels win. Where is the mesh drawn, then?
+
+- **Where a frame covers it.** A mesh made with frames is coloured from the active ones
+  (`lib/frameTexturing.ts`). A spot some active frame covers is drawn, in that frame's colour: it hides what is
+  painted behind it. This is the real frames winning.
+- **Where no frame covers it**, while the layer is shown, the mesh is not drawn: its fragment is discarded and
+  the points behind it show. "No frame covers it" is the shader's own test: every active frame's weight at the
+  spot is zero (the frame does not see it, or it is outside the picture, or behind the border's fade). The
+  mesh's vertex colours are only its fallback there, and are what a spot has when the layer is off.
+  - The switch off, and a moment with no layer, leave the mesh exactly as it was: the same pixels
+    (`window.__mesh.imagined` is 0 and the shader's flag is 0).
+  - The flag is held until every active frame's picture is in. A frame whose picture is still coming covers
+    nothing yet, and the mesh would be holes where it is about to be drawn.
+  - Where no point is painted behind a spot that no frame covers, it is the background: with the layer on, the
+    mesh does not show its vertex-coloured fallback.
+- **A mesh with no frames** (a scan whose frames were not kept) has no notion of cover; its vertex colours are
+  all it has, it is always drawn, and the points behind it show only where it is not.
+
+The pull-back keeps the mesh in front of its own points where it is drawn:
+
+- One voxel because a point is within half a voxel of its surface and its disc is a voxel across: the
+  surface under the disc's far rim is deeper than under its middle by half a voxel over the tangent of the
+  angle between the ray and the surface. A voxel keeps the mesh in front over the whole disc for rays 27
+  degrees or more off the surface. Half a voxel left slivers of every disc over the mesh in the end-to-end
+  test's 37 degree view (1,746 pixels of a patch that had to show none; none with one voxel, 15,584 with no
+  pull back at all).
+- Shallower than 27 degrees a sliver of a disc can show over the mesh. The points carry no normals to tell
+  the surface's tilt (16 bytes a point: position, colour, a pad byte).
+
+## The contract
+
+The moment endpoint's answer has `imagined`, a layer or null:
+
+```json
+{"points": "imagined/points.bin", "count": 18432, "voxel_m": 0.04,
+ "chase": "imagined/chase.mp4", "painted_share": 0.662, "made": "2026-11-28T10:00:00+00:00"}
+```
+
+- `points` and `chase` are served as the vault's files. A name with no leading slash is in the moment's
+  folder (`DaycubeClient.moment` makes it `/api/vault/{date}/moments/{id}/imagined/points.bin`); a path
+  that starts with a slash, or a full URL, is used as it is.
+- `painted_share` is the share of the fly-through's picture that is painted, from 0 to 1; the badge shows it
+  as a whole percent.
+- `points.bin` is `count` records of 16 bytes, little-endian: x, y, z as float32 in the mesh's frame (the
+  frame of `scene.glb`), then r, g, b as uint8 (sRGB, as painted), then a pad byte. `parseImaginedPoints`
+  (`lib/imaginedPoints.ts`, unit-tested) reads it, and refuses a file that is not exactly `count` records
+  long: a short one was cut off, and is not drawn half.
+- `GET /api/jobs?kind=imagine&moment=ID` is the latest imagine job of the moment (`status`, `message`, `pct`,
+  `total`: the job the viewer knows), or none.
+
+## Painting in progress
+
+`useImagineJob` asks for the job when the Mesh view is ready and every 2 s while it is queued or running.
+It stops at the first answer with no job, at a job that ended, and when the view is left. When a job that
+was going completes, the moment is read again, once, and only its `imagined` is taken from the answer: the
+rest of what the view holds keeps its identity, so the mesh is not rebuilt. A job that fails shows nothing.
+The count in "k of N" is the one the job's message ends with (`step 12 of 30`).
+
+## For the tests
+
+In development builds `window.__mesh.imagined` is the number of points drawn now: all of them, or 0 while
+the switch is off or no layer is in. `apps/viewer/e2e/imagined.spec.ts` serves the moment, the layer's files
+and the job from mocks, and reads the canvas. With no frames: a patch past the mesh's edge is in its painted colour, a patch on
+the ground has no pixel showing, a patch above the ground shows over it. With frames: the same patch on the
+ground shows its painted colour where no frame covers it and the frame's colour where one does, and the
+switch off draws the same pixels as a moment with no layer.
+
+## Not done
+
+- A later real frame does not take points away from the file: where it covers a spot, the frame is drawn over
+  the points there (as the server says, v1), and the points stay in `points.bin`.
+- A mesh with no frames keeps its vertex colours over the points; only a mesh with frames lets them show.
+- With the layer on and no frame covering the view at all, the mesh is not drawn: only the points and the
+  background are. The switch brings the mesh back.
+- Points with no mesh hit, such as the sky, are only in the clip.
+- The Splat and the LiDAR points views have no Imagined layer; it is in the Mesh view.
+- Polling ends with the job. A job queued after the view opened (a drop preempted the painting and it was
+  queued again) is not seen until the view is opened again.

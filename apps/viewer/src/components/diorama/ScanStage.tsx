@@ -1,6 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { Footprints, Maximize2 } from 'lucide-react';
-import type { MeshFramesIndex, SceneMesh, SceneSplat, SplatCameras } from '@daycube/api-client';
+import type { MeshFramesIndex, MomentImagined, SceneMesh, SceneSplat, SplatCameras } from '@daycube/api-client';
 import { backendBridge } from '../../lib/backendBridge';
 import { meshCaption, pointsCaption } from '../../lib/scanWording';
 import type { Stand } from '../../lib/meshStand';
@@ -77,6 +77,8 @@ interface Loaded {
   /** A mesh's frames, when it is to be coloured from the ones that saw each spot, and the folder of their pictures. */
   frames: MeshFramesIndex | null;
   pictures: string;
+  /** What a model painted of the scan's surroundings, once it has. */
+  imagined: MomentImagined | null;
   start: number;
   duration: number;
 }
@@ -113,6 +115,13 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
   play.walks = daySchedule(layers);
   const span = useRef({ start: 0, duration: 0 });
   if (loaded && loaded !== 'loading') span.current = { start: loaded.start, duration: loaded.duration };
+  // The Imagined layer is the one thing read again when a model finishes painting: the rest of what is loaded
+  // keeps its identity, so the mesh view is not rebuilt for it.
+  const readImagined = useCallback(
+    () =>
+      void backendBridge.moment(date, momentId).then((m) => m && setLoaded((now) => (now && now !== 'loading' ? { ...now, imagined: m.imagined } : now))),
+    [date, momentId]
+  );
   const readTime = useCallback(() => {
     const { start, duration } = span.current;
     // Between the app's ticks, carried on as the app will carry it.
@@ -138,7 +147,7 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
           return;
         }
         const start = hoursOf(m.meta.t0);
-        setLoaded({ scene, cameras: m.splatCameras, frames: m.meshFrames, pictures: file('mesh/frames/'), start, duration: m.meta.duration_s });
+        setLoaded({ scene, cameras: m.splatCameras, frames: m.meshFrames, pictures: file('mesh/frames/'), imagined: m.imagined, start, duration: m.meta.duration_s });
         onSpan?.([start, start + m.meta.duration_s / 3600]);
       },
       () => {
@@ -177,7 +186,11 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
   return (
     <div className="scan-stage" data-testid="scan-stage" data-state="ready" data-kind={loaded.scene.kind}>
       <Suspense fallback={<div className="splat__status">Loading the 3D view…</div>}>
-        {loaded.scene.kind === 'mesh' ? <MeshView {...view} frames={loaded.frames} pictures={loaded.pictures} stand={stand} /> : <SplatView {...view} />}
+        {loaded.scene.kind === 'mesh' ? (
+          <MeshView {...view} frames={loaded.frames} pictures={loaded.pictures} stand={stand} imagined={{ moment: momentId, layer: loaded.imagined, onMade: readImagined }} />
+        ) : (
+          <SplatView {...view} />
+        )}
       </Suspense>
       <div className="scan-stage__bar">
         <span className="scan-stage__caption num" data-testid="scan-caption">

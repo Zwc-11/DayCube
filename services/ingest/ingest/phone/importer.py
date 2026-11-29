@@ -55,8 +55,8 @@ KIND_NAMES = {"house": "Home", "venue": "Building", "outdoor": "Outdoors"}
 
 
 # Made from a moment's capture after its import, kept when the same capture is imported again.
-KEPT_FILES = ("splat", "mesh", "speech.json", "transcript.json", "transcript.whisper.json")
-KEPT_SCENE = ("splat", "mesh")  # scene.json entries, kept with their folder
+KEPT_FILES = ("splat", "mesh", "imagined", "speech.json", "transcript.json", "transcript.whisper.json")
+KEPT_SCENE = ("splat", "mesh", "imagined")  # scene.json entries, kept with their folder
 
 
 @dataclass

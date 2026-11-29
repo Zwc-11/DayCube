@@ -51,3 +51,14 @@ export function splatSummary(splat: SceneSplat): string {
   if (splat.status === 'failed') return `${pointsName(splat, true)}; training failed (${(splat.error ?? '').split('\n')[0].slice(0, 80)})`;
   return `${splat.points.toLocaleString()} ${pointsName(splat)}; not trained yet`;
 }
+
+/** The Imagined badge: "Imagined 66%", the share of the view that a model painted (``painted_share``, 0 to 1). */
+export function imaginedBadge(paintedShare: number): string {
+  return `Imagined ${Math.round(100 * paintedShare)}%`;
+}
+
+/** What a running imagine job is at: "Imagining… 12 of 30" from the count its message ends with, else "Imagining…". */
+export function imagineStatus(message: string): string {
+  const counted = /(\d+) of (\d+)\s*$/.exec(message);
+  return counted ? `Imagining… ${counted[1]} of ${counted[2]}` : 'Imagining…';
+}

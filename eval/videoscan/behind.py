@@ -61,7 +61,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
-from anyview import Scan, View, directions
+from ingest.splat.anyview import Scan, View, directions
 from PIL import Image
 from tum import align, distances, read_odometry
 

@@ -1,4 +1,4 @@
-"""The scorer of the simulated walk (``eval/videoscan/behind.py``) and the drawing it uses (``anyview.py``), on
+"""The scorer of the simulated walk (``eval/videoscan/behind.py``) and the drawing it uses (``ingest.splat.anyview``), on
 what runs without Blender, a depth model or a rendered walk. Not covered: ``town.py`` itself."""
 
 from __future__ import annotations
@@ -11,11 +11,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from ingest.config import PROJECT_ROOT
+from ingest.splat import anyview
 from PIL import Image
 
 sys.path.insert(0, str(PROJECT_ROOT / "eval/videoscan"))
 
-import anyview  # noqa: E402
 import behind  # noqa: E402
 
 
@@ -92,7 +92,9 @@ def test_score_view_counts_a_pixel_drawn_over_sky_as_wrong() -> None:
     true = np.broadcast_to((np.arange(20) * 8).astype(np.uint8)[None, :, None], (10, 20, 3)).copy()  # a ramp
     true_z = np.full((10, 20), 5.0)
     true_z[:, 15:] = 0  # sky on the right quarter
-    view = anyview.View(true + 5, np.ones((10, 20), bool), true_z * 1.2)  # 5 levels off; a metre of 1.2 true ones
+    view = anyview.View(
+        true + 5, np.ones((10, 20), bool), true_z * 1.2, np.zeros((10, 20, 3), np.float32)
+    )  # 5 levels off; a metre of 1.2 true ones
 
     got = behind.score_view(view, true, true_z, 1.2)
 

@@ -23,7 +23,10 @@ pub struct Layout {
 /// The pack for scans of dropped videos and the items' camera poses: Depth Anything 3 in its own environment
 /// (``services/poses``), and its models, downloaded once the environment is built (``packs::after_sync``).
 pub const POSES: &str = "poses";
-pub const PACKS: [&str; 3] = ["speech", "recon", POSES];
+/// The pack for imagined views: Wan 2.1 VACE 1.3B in its own environment (``services/painter``), which paints what a
+/// dropped video never saw, and the model (19 GB), downloaded once the environment is built (``packs::after_sync``).
+pub const PAINTER: &str = "painter";
+pub const PACKS: [&str; 4] = ["speech", "recon", POSES, PAINTER];
 
 fn exe(name: &str) -> String {
     if cfg!(windows) {
@@ -157,6 +160,9 @@ impl Layout {
             // not restarted by an install, and ``environment_python`` (ingest/config.py) looks for the file at each
             // call, so a pack installed while the app runs is used by the next scan.
             env.push(("DAYCUBE_POSES_PYTHON".into(), self.pack_interpreter(POSES).into()));
+            // The same for the painter: a painting is queued after a scan only where the file exists
+            // (``ingest.imagined.job.wanted``), so installing the pack turns paintings on without a restart.
+            env.push(("DAYCUBE_PAINTER_PYTHON".into(), self.pack_interpreter(PAINTER).into()));
         }
         env
     }
@@ -218,12 +224,27 @@ mod tests {
         assert_eq!(layout.pack_python("poses", false), Some(poses.clone()));
         let later: std::collections::HashMap<_, _> = layout.python_env(&vault).into_iter().collect();
         assert_eq!(later["DAYCUBE_POSES_PYTHON"], OsString::from(&poses));
+
+        // So is the painter's, for the same reason: one installed while the app runs paints the next scan.
+        let painter = if cfg!(windows) {
+            root.join("packs").join("painter").join("Scripts").join("python.exe")
+        } else {
+            root.join("packs").join("painter").join("bin").join("python")
+        };
+        assert!(!painter.exists() && layout.pack_python(PAINTER, false).is_none());
+        assert_eq!(env["DAYCUBE_PAINTER_PYTHON"], OsString::from(&painter));
+        assert_eq!(layout.pack_interpreter(PAINTER), painter);
+        touch(&painter);
+        assert_eq!(layout.pack_python(PAINTER, false), Some(painter.clone()));
+        let after: std::collections::HashMap<_, _> = layout.python_env(&vault).into_iter().collect();
+        assert_eq!(after["DAYCUBE_PAINTER_PYTHON"], OsString::from(&painter));
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn the_poses_pack_is_one_of_the_packs_and_a_windowless_interpreter_is_preferred_where_there_is_one() {
-        assert_eq!(PACKS, ["speech", "recon", "poses"]);
+    fn the_poses_and_painter_packs_are_packs_and_a_windowless_interpreter_is_preferred_where_there_is_one() {
+        assert_eq!(PACKS, ["speech", "recon", "poses", "painter"]);
+        assert_eq!((POSES, PAINTER), ("poses", "painter"), "the folder names services/<name> and tools.html use");
         let root = std::env::temp_dir().join(format!("daycube-layout-quiet-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let layout = Layout::installed(&root.join("res"), root.join("packs"));
@@ -252,6 +273,7 @@ mod tests {
         let env: std::collections::HashMap<_, _> = layout.python_env(Path::new("/repo/vault")).into_iter().collect();
         assert!(!env.contains_key("DAYCUBE_GAZE_PYTHON"));
         assert!(!env.contains_key("DAYCUBE_POSES_PYTHON") && !env.contains_key("HF_HOME"));
+        assert!(!env.contains_key("DAYCUBE_PAINTER_PYTHON"), "a checkout's painter is services/painter/.venv");
         assert_eq!(layout.viewer, PathBuf::from("/repo/apps/viewer/dist"));
     }
 }

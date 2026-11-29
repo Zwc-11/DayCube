@@ -4,9 +4,11 @@ import { SceneResources, disposeMaterials, disposeObject } from '../../lib/scene
 import { DRAW_TAIL_MS } from './SplatView';
 import { createCameraPose, poseAt, type CameraPose } from '../../lib/cameraPose';
 import type { FrameTexturing } from '../../lib/frameTexturing';
+import { type ImaginedLayer, loadImaginedLayer } from '../../lib/imaginedLayer';
 import type { Vec3 } from '../../lib/meshFrames';
 import { FIRST_HEADING, type Bounds, type Heading, type Stand, smoothedHeading, standUnit, standView } from '../../lib/meshStand';
 import type { PhoneTrail } from '../../lib/phoneTrail';
+import { ImaginedBar, type ImaginedProp } from './ImaginedBar';
 
 /**
  * A scan's surfaces as a mesh (the LiDAR's depth fused at ARKit's poses, coloured from the video):
@@ -14,8 +16,10 @@ import type { PhoneTrail } from '../../lib/phoneTrail';
  * colours: the vertex colours (4 cm), or, when the scan kept its frames, each pixel from the frames
  * that saw that spot (``lib/frameTexturing.ts``). Following, the camera walks where the phone walked,
  * as in the splat view, standing on the phone, behind it or above it (``lib/meshStand.ts``; behind and
- * above mark the phone and the path walked); dragging looks around. three.js and its glTF loader load
- * only when the mesh view opens.
+ * above mark the phone and the path walked); dragging looks around. When a model has painted what the
+ * video never saw, that is drawn over the mesh as its Imagined layer, under the real picture
+ * (``lib/imaginedLayer.ts``), with its badge, a switch and the fly-through (``ImaginedBar``). three.js and
+ * its glTF loader load only when the mesh view opens.
  */
 
 interface MeshViewProps {
@@ -32,6 +36,8 @@ interface MeshViewProps {
   following: boolean;
   /** Where the camera stands while following: on the phone (the default), behind it or above it. */
   stand?: Stand;
+  /** The moment's Imagined layer, when the view is to show it; none for a view that does not. */
+  imagined?: ImaginedProp;
   onLookAround: () => void;
   label: string;
 }
@@ -39,6 +45,7 @@ interface MeshViewProps {
 type Live = {
   /** The end-to-end tests hold the camera still (``pin``): following and the controls leave it. */
   pinned: boolean;
+  scene: import('three').Scene;
   pose: CameraPose;
   camera: import('three').PerspectiveCamera;
   controls: { target: import('three').Vector3; update: () => void; enabled: boolean };
@@ -54,6 +61,8 @@ type Live = {
   heading: Heading;
   /** What colours the mesh from its frames, once they are in; none for a scan without frames. */
   texturing: FrameTexturing | null;
+  /** The Imagined layer's points, once they are in the scene (``window.__mesh.imagined`` counts those drawn). */
+  layer: ImaginedLayer | null;
 };
 
 /** Whether the phone's pose has to be applied now: to the camera while following, and to the marker
@@ -95,10 +104,12 @@ function pin(v: Live, position: Vec3, forward: Vec3, up: Vec3, fovDeg: number): 
   v.touch();
 }
 
-const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictures, t, clock, following, stand = 'camera', onLookAround, label }) => {
+const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictures, t, clock, following, stand = 'camera', imagined, onLookAround, label }) => {
   const root = useRef<HTMLDivElement>(null);
   const live = useRef<Live | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [on, setOn] = useState(true); // the Imagined layer, on whenever there is one
+  const [layer, setLayer] = useState<ImaginedLayer | null>(null);
   const followRef = useRef(following);
   followRef.current = following;
   const standRef = useRef(stand);
@@ -140,11 +151,11 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
         drawUntil = Math.max(drawUntil, performance.now() + ms);
       };
       controls.addEventListener('change', () => touch());
-      const v: Live = { camera, controls, touch, frames: 0, active: [], pinned: false, pose: createCameraPose(), stand: 'camera', trail: null, heading: FIRST_HEADING, texturing: null };
+      const v: Live = { camera, controls, touch, scene, frames: 0, active: [], pinned: false, pose: createCameraPose(), stand: 'camera', trail: null, heading: FIRST_HEADING, texturing: null, layer: null };
       live.current = v;
       if (import.meta.env.DEV) {
-        // For the end-to-end tests: the view's own state, a way to hold its camera, and the mix's sharpness
-        // (set when given; NaN while the mesh has no frames in to mix).
+        // For the end-to-end tests: the view's own state, a way to hold its camera, the mix's sharpness
+        // (set when given; NaN while the mesh has no frames in to mix) and the Imagined points drawn now.
         const hold = (position: Vec3, forward: Vec3, up: Vec3, fovDeg: number) => pin(v, position, forward, up, fovDeg);
         const sharp = (value?: number): number => {
           if (!v.texturing) return Number.NaN;
@@ -152,6 +163,7 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
           touch();
           return v.texturing.sharpness;
         };
+        Object.defineProperty(v, 'imagined', { get: () => v.layer?.drawn ?? 0, configurable: true });
         (window as unknown as { __mesh?: unknown }).__mesh = Object.assign(v, { pin: hold, sharp });
       }
       const gltf = await new GLTFLoader().loadAsync(url);
@@ -194,7 +206,11 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
           }
         } else lastT = Number.NaN;
         if (now > drawUntil) return;
-        if (v.texturing) v.active = v.texturing.update(camera);
+        if (v.texturing) {
+          // Where no frame covers the mesh, the Imagined layer's points behind it show, while the layer is drawn.
+          v.texturing.discardUncovered = (v.layer?.drawn ?? 0) > 0;
+          v.active = v.texturing.update(camera);
+        }
         renderer.render(scene, camera);
         v.frames++;
       };
@@ -242,28 +258,67 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
     };
   }, [url, cameras, bounds, frames, pictures]);
 
+  // The Imagined layer: loaded once the mesh is drawn and again when a new one was made, and not with the
+  // mesh (a layer that finishes minutes after the view opened does not rebuild it).
+  const made = imagined?.layer ?? null;
+  const madeKey = made && `${made.points}|${made.made}`;
+  useEffect(() => {
+    const v = live.current;
+    if (!v || !made || state !== 'ready') return;
+    const stop = new AbortController();
+    loadImaginedLayer(made, stop.signal).then(
+      (loaded) => {
+        if (stop.signal.aborted) return loaded.dispose();
+        v.scene.add(loaded.object);
+        v.layer = loaded;
+        setLayer(loaded);
+      },
+      (error: unknown) => {
+        if (!stop.signal.aborted) console.warn('The imagined layer did not load:', error);
+      }
+    );
+    return () => {
+      stop.abort();
+      v.layer?.dispose();
+      v.layer = null;
+      setLayer(null);
+      v.touch();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [madeKey, state]);
+
+  useEffect(() => {
+    if (!layer) return;
+    layer.object.visible = on;
+    live.current?.touch(1000);
+  }, [layer, on]);
+
   useEffect(() => {
     const v = live.current;
     if (!v || !cameras || state !== 'ready' || clock || !tracks(v, stand, following)) return;
     follow(v, cameras, bounds, t, stand, following);
   }, [t, following, stand, cameras, bounds, state, clock]);
 
+  // The Imagined corner is beside the picture, not in it: what is inside a ``role="img"`` is not reached by assistive technology.
   return (
-    <div className="splat" aria-label={label} role="img">
-      <div
-        ref={root}
-        className="splat__canvas"
-        data-testid="mesh-view"
-        data-state={state}
-        onPointerDown={() => followRef.current && onLookAround()}
-        onWheel={() => followRef.current && onLookAround()}
-      />
-      {state !== 'ready' && (
-        <div className="splat__status" role="status">
-          {state === 'failed' ? 'This browser could not draw the mesh (it needs WebGL 2).' : 'Loading the mesh…'}
-        </div>
-      )}
-    </div>
+    <>
+      <div className="splat" aria-label={label} role="img">
+        <div
+          ref={root}
+          className="splat__canvas"
+          data-testid="mesh-view"
+          data-state={state}
+          onPointerDown={() => followRef.current && onLookAround()}
+          onWheel={() => followRef.current && onLookAround()}
+        />
+        {state !== 'ready' && (
+          <div className="splat__status" role="status">
+            {state === 'failed' ? 'This browser could not draw the mesh (it needs WebGL 2).' : 'Loading the mesh…'}
+          </div>
+        )}
+      </div>
+      {imagined && state === 'ready' && <ImaginedBar imagined={imagined} on={on} drawn={layer !== null && on} onToggle={() => setOn((was) => !was)} />}
+    </>
   );
 };
 

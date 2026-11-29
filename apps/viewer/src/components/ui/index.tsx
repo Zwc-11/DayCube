@@ -125,6 +125,9 @@ export const Dialog: React.FC<{
     first?.focus();
 
     const onKey = (e: KeyboardEvent) => {
+      // Over another dialog (a clip opened from a moment), the keys are the top one's.
+      const open = document.querySelectorAll('.dialog');
+      if (open[open.length - 1] !== node) return;
       if (e.key === 'Escape') {
         e.stopPropagation();
         onClose();

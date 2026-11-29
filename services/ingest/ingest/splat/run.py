@@ -120,10 +120,11 @@ def depth_by(capture: Path) -> dict:
     return {"depth_by": "model"} if dataset.read_source(capture).reach_m is not None else {}
 
 
-def _write_scene(vault: Vault, moment: Path, splat: dict, key: str = "splat") -> None:
+def write_scene(vault: Vault, moment: Path, entry: dict, key: str = "splat") -> None:
+    """The moment's ``scene.json`` with its ``key`` entry (``splat``, ``mesh``, ``imagined``) set to ``entry``."""
     with vault.lock:
         scene = read_json(moment / "scene.json")
-        scene[key] = splat
+        scene[key] = entry
         vault.write_json(moment / "scene.json", scene)
 
 
@@ -185,7 +186,7 @@ def mesh_moment(vault: Vault, date: str, moment_id: str, *, capture: Path | None
         | depth_by(capture)
         | saw
     )
-    _write_scene(vault, moment, entry, "mesh")
+    write_scene(vault, moment, entry, "mesh")
     return entry
 
 
@@ -253,13 +254,13 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
     previous = scene.get("splat") or {}
     if previous.get("trained") and (moment / previous["trained"]).is_file():
         splat |= {k: previous[k] for k in ("trained", "training", "splats") if k in previous} | {"status": "trained"}
-    _write_scene(vault, moment, splat)
+    write_scene(vault, moment, splat)
     say(f"{'Point' if by else 'LiDAR'} preview: {lidar['splats']:,} points in {out / 'lidar.splat'}")
     if not train:
         return splat
 
     splat["status"] = "training"
-    _write_scene(vault, moment, splat)
+    write_scene(vault, moment, splat)
 
     # The Training page follows it: each held-out evaluation and the splat count as it grows.
     run = Run(vault.root, "splat", f"3D of {moment.name}, {date}", steps_total=steps, source=f"{date}/{moment.name}",
@@ -275,7 +276,7 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
     except Exception as error:
         splat["status"] = "failed"
         splat["error"] = str(error)[:2000]
-        _write_scene(vault, moment, splat)
+        write_scene(vault, moment, splat)
         raise
     path = np.array(
         [
@@ -303,7 +304,7 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
         },
     }
     splat.pop("error", None)
-    _write_scene(vault, moment, splat)
+    write_scene(vault, moment, splat)
     # The frames can be made again from the video; the trained PLY (with view-dependent colour) stays.
     shutil.rmtree(train_dir / "images", ignore_errors=True)
     say(f"Trained: {trained['splats']:,} splats in {result.seconds / 60:.0f} min"

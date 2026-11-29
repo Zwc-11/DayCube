@@ -7,7 +7,7 @@ import ts from 'typescript';
 // scan (depth_by: 'model') has a depth model's estimate, which is never called a measurement.
 const source = await readFile(new URL('../apps/viewer/src/lib/scanWording.ts', import.meta.url), 'utf8');
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
-const { meshCaption, meshSummary, pointsCaption, pointsName, pointsTab, splatSummary } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
+const { imagineStatus, imaginedBadge, meshCaption, meshSummary, pointsCaption, pointsName, pointsTab, splatSummary } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
 
 const splat = (more) => ({ status: 'lidar', lidar: 'splat/lidar.splat', cameras: 'splat/cameras.json', points: 3000, bounds: null, ...more });
 const mesh = (more) => ({ status: 'made', file: 'mesh/scene.glb', triangles: 12345, vertices: 7000, voxel_m: 0.04, bounds: null,
@@ -59,4 +59,15 @@ test('a mesh coloured from frames says so, and one without is worded as it alway
   assert.equal(meshCaption(mesh({ frames })), 'mesh, 12,345 triangles, coloured from 87 frames');
   assert.equal(meshCaption(mesh()), 'mesh, 12,345 triangles');
   assert.equal(meshSummary(mesh({ frames: undefined })), '12,345 triangles, 1.2 cm from the LiDAR');
+});
+
+test('the Imagined badge and the painting status are as short as they can be', () => {
+  assert.equal(imaginedBadge(0.662), 'Imagined 66%');
+  assert.equal(imaginedBadge(0.665), 'Imagined 67%');
+  assert.equal(imaginedBadge(1), 'Imagined 100%');
+  assert.equal(imaginedBadge(0), 'Imagined 0%');
+  assert.equal(imagineStatus('Imagining what the video did not see 12 of 30'), 'Imagining… 12 of 30');
+  assert.equal(imagineStatus('Imagining what the video did not see, step 3 of 30'), 'Imagining… 3 of 30');
+  assert.equal(imagineStatus('Imagining what the video did not see'), 'Imagining…');
+  assert.equal(imagineStatus('Queued'), 'Imagining…');
 });

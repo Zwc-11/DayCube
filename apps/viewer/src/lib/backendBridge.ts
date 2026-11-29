@@ -569,6 +569,11 @@ export class BackendBridge {
     return this.client.followJob(id, onUpdate, signal);
   }
 
+  /** The latest imagine job of a moment (a model painting what its video never saw), or null when none was made. */
+  imagineJob(moment: string, signal?: AbortSignal): Promise<Job | null> {
+    return this.client.latestJob('imagine', moment, signal);
+  }
+
   /** What a video scan has drawn of its world so far; throws an `ApiError` of 404 once the job has ended. */
   liveFrames(id: string, signal?: AbortSignal): Promise<LiveAnswer> {
     return this.client.liveFrames(id, signal);

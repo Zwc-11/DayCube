@@ -1,5 +1,5 @@
-//! GPU packs: the speech worker's, the 3D/memories (recon) and the 3D from video (poses) environments.
-//! Each is CUDA PyTorch, 3–5 GB, over the 2 GB that an installer or a release file may hold, so the app
+//! GPU packs: the speech worker's, the 3D/memories (recon), the 3D from video (poses) and the imagined views
+//! (painter) environments. Each is CUDA PyTorch, 3–7 GB, over the 2 GB that an installer or a release file may hold, so the app
 //! installs them on request with its bundled uv, from the same pyproject.toml and uv.lock the repository
 //! uses (``uv sync --locked``), into ``%LOCALAPPDATA%\app.daycube.desktop\packs\<name>``. A pack may have a
 //! step after that (``after_sync``). Their output goes to ``packs\<name>.log``; the tools page shows its end.
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use crate::layout::{Layout, PACKS, POSES};
+use crate::layout::{Layout, PACKS, PAINTER, POSES};
 use crate::process::Tree;
 use crate::services::tail;
 
@@ -52,21 +52,34 @@ pub fn sync_command(layout: &Layout, uv: &Path, name: &str) -> Command {
     command
 }
 
-/// What a failed ``after_sync`` says: the only one there is fetches the depth models.
-const FETCH_FAILED: &str = "the depth models could not be fetched";
+/// The model the painter pack downloads, and the one ``ingest.imagined.job`` asks ``paint.py`` for (Apache-2.0,
+/// 19.04 GB). A test in the ingest service reads this line, so that the two cannot drift apart.
+pub const PAINTER_MODEL: &str = "Wan-AI/Wan2.1-VACE-1.3B-diffusers";
+
+/// What a failed ``after_sync`` says: it fetches the pack's models.
+fn fetch_failed(name: &str) -> &'static str {
+    if name == PAINTER {
+        "the painting model could not be fetched"
+    } else {
+        "the depth models could not be fetched"
+    }
+}
 
 /// The command that runs once ``uv sync`` has built the pack ``name``, with the same log; None for a pack with
 /// nothing more to do. ``poses`` downloads its models now (``poses.py --fetch``, into the model cache, 1.8 GB), so
-/// that the first scan of a dropped video does not wait for them.
+/// that the first scan of a dropped video does not wait for them; ``painter`` downloads the painting model
+/// (``paint.py --fetch``, 19 GB), so that the first painting does not.
 pub fn after_sync(layout: &Layout, name: &str) -> Option<Command> {
-    if name != POSES {
-        return None;
-    }
-    let script = layout.src.join("services").join("ingest").join("ingest").join("items").join("poses.py");
+    let services = layout.src.join("services");
+    let (script, args): (PathBuf, Vec<&str>) = match name {
+        POSES => (services.join("ingest").join("ingest").join("items").join("poses.py"), vec!["--fetch"]),
+        PAINTER => (services.join("painter").join("paint.py"), vec!["--fetch", PAINTER_MODEL]),
+        _ => return None,
+    };
     let mut command = Command::new(layout.pack_interpreter(name));
     command
         .arg(script)
-        .arg("--fetch")
+        .args(args)
         .envs(layout.model_cache())
         .env("PYTHONNOUSERSITE", "1")
         .env("PYTHONUTF8", "1")
@@ -113,7 +126,7 @@ impl Packs {
         std::thread::spawn(move || {
             let outcome = run(&mut command, &log, false).and_then(|()| match then {
                 Some(mut then) => {
-                    run(&mut then, &log, true).map_err(|_| format!("{FETCH_FAILED}; see {}", log.display()))
+                    run(&mut then, &log, true).map_err(|_| format!("{}; see {}", fetch_failed(&name), log.display()))
                 }
                 None => Ok(()),
             });
@@ -188,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_poses_pack_has_a_step_after_its_sync_and_it_fetches_the_models_into_the_cache() {
+    fn only_the_poses_and_painter_packs_have_a_step_after_their_sync_and_it_fetches_the_models_into_the_cache() {
         let layout = Layout::installed(Path::new("/app/res"), PathBuf::from("/data/packs"));
         assert!(after_sync(&layout, "speech").is_none() && after_sync(&layout, "recon").is_none());
         let fetch = after_sync(&layout, "poses").unwrap();
@@ -207,6 +220,49 @@ mod tests {
             assert_eq!(var(name), Some(Path::new("1")), "{name}");
         }
         assert_eq!(var("VIRTUAL_ENV"), None, "removed, not inherited");
+    }
+
+    #[test]
+    fn the_painter_pack_downloads_the_painting_model_with_its_own_script_into_the_same_cache() {
+        let layout = Layout::installed(Path::new("/app/res"), PathBuf::from("/data/packs"));
+        let fetch = after_sync(&layout, "painter").unwrap();
+        assert_eq!(Path::new(fetch.get_program()), layout.pack_interpreter("painter"));
+        let args: Vec<_> = fetch.get_args().collect();
+        assert_eq!(args.len(), 3);
+        // The file is the pack's own (``services/painter/paint.py``, which imports nothing of the core's), not poses.py.
+        let script = Path::new("/app/res").join("src").join("services").join("painter").join("paint.py");
+        assert_eq!(Path::new(args[0]), script);
+        assert_eq!([args[1], args[2]], [OsStr::new("--fetch"), OsStr::new("Wan-AI/Wan2.1-VACE-1.3B-diffusers")]);
+        assert_eq!(PAINTER_MODEL, "Wan-AI/Wan2.1-VACE-1.3B-diffusers");
+        let envs: HashMap<_, _> = fetch.get_envs().collect();
+        let cache = Path::new("/data").join("cache").join("huggingface");
+        assert_eq!(envs[OsStr::new("HF_HOME")].map(Path::new), Some(cache.as_path()), "where a painting looks for it");
+        assert_eq!(envs[OsStr::new("HF_HUB_DISABLE_PROGRESS_BARS")], Some(OsStr::new("1")));
+        assert_eq!(envs[OsStr::new("VIRTUAL_ENV")], None, "removed, not inherited");
+    }
+
+    #[test]
+    fn a_pack_installs_from_its_own_project_and_the_painters_is_the_painters() {
+        let layout = Layout::installed(Path::new("/app/res"), PathBuf::from("/data/packs"));
+        let command = sync_command(&layout, Path::new("/app/res/runtime/uv"), "painter");
+        let project = Path::new("/app/res").join("src").join("services").join("painter");
+        assert!(command.get_args().any(|a| Path::new(a) == project), "{:?}", command.get_args().collect::<Vec<_>>());
+        let envs: HashMap<_, _> = command.get_envs().filter_map(|(k, v)| Some((k.to_os_string(), v?))).collect();
+        assert_eq!(
+            Path::new(envs[&OsString::from("UV_PROJECT_ENVIRONMENT")]),
+            Path::new("/data/packs").join("painter")
+        );
+        assert_eq!(
+            envs[&OsString::from("UV_LINK_MODE")],
+            "copy",
+            "files are copied into the pack, never linked to the cache"
+        );
+    }
+
+    #[test]
+    fn a_failed_fetch_names_the_models_it_was_for() {
+        assert_eq!(fetch_failed("poses"), "the depth models could not be fetched");
+        assert_eq!(fetch_failed("painter"), "the painting model could not be fetched");
     }
 
     #[test]
@@ -283,14 +339,19 @@ mod tests {
         assert!(failed.contains("sh failed") && failed.contains("poses.log"), "{failed}");
     }
 
-    /// A layout whose uv and poses interpreter are stand-ins: uv succeeds, the interpreter runs ``fetch``.
+    /// A layout whose uv and pack ``name``'s interpreter are stand-ins: uv succeeds, the interpreter runs ``fetch``.
     #[cfg(unix)]
-    fn poses_layout(dir: &Path, fetch: &str) -> Layout {
+    fn pack_layout(dir: &Path, name: &str, fetch: &str) -> Layout {
         script(&dir.join("uv"), "echo \"synced $UV_PROJECT_ENVIRONMENT\"");
         let mut layout = Layout::installed(dir, dir.join("packs"));
         layout.uv = Some(dir.join("uv"));
-        script(&layout.pack_interpreter("poses"), fetch);
+        script(&layout.pack_interpreter(name), fetch);
         layout
+    }
+
+    #[cfg(unix)]
+    fn poses_layout(dir: &Path, fetch: &str) -> Layout {
+        pack_layout(dir, "poses", fetch)
     }
 
     #[cfg(unix)]
@@ -310,6 +371,42 @@ mod tests {
         let fetched = state.log.find(&format!("fetching --fetch into {}", cache.display())).expect(&state.log);
         assert!(synced < fetched);
         assert!(done.load(Ordering::SeqCst), "what follows an install (the receiver's restart) ran");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_painter_pack_fetches_its_model_after_the_sync_into_the_same_log() {
+        let dir = temp("painter");
+        // The stand-in interpreter says what it was asked: the script, the flag and the model (``$1``, ``$2``, ``$3``).
+        let layout = pack_layout(&dir, "painter", "echo \"$(basename $1) $2 $3 into $HF_HOME\"");
+        let packs = Packs::default();
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let after = done.clone();
+        packs.install(&layout, "painter", move || after.store(true, Ordering::SeqCst)).unwrap();
+        let state = wait(&packs, &layout, "painter");
+        assert!(state.failed.is_none() && state.installed, "{state:?}");
+        let synced = state.log.find("synced").expect(&state.log);
+        let cache = dir.join("cache").join("huggingface");
+        let asked = format!("paint.py --fetch {PAINTER_MODEL} into {}", cache.display());
+        let fetched = state.log.find(&asked).expect(&state.log);
+        assert!(synced < fetched);
+        assert!(done.load(Ordering::SeqCst), "what follows an install (the receiver's restart) ran");
+        // The pack's state is its own: the poses pack is not installed by it.
+        assert!(!packs.state(&layout, "poses").installed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_painting_model_that_cannot_be_fetched_fails_the_install_and_names_the_log() {
+        let dir = temp("nopaint");
+        let layout = pack_layout(&dir, "painter", "echo 'paint: no route to the hub' >&2\nexit 1");
+        let packs = Packs::default();
+        packs.install(&layout, "painter", || panic!("must not run after a failure")).unwrap();
+        let why = wait(&packs, &layout, "painter").failed.unwrap();
+        assert_eq!(
+            why,
+            format!("the painting model could not be fetched; see {}", dir.join("packs").join("painter.log").display())
+        );
     }
 
     #[cfg(unix)]

@@ -13,12 +13,14 @@ import shutil
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from ..imagined import job as imagined
 from ..store import LifeStore
 from ..vault import Record, Vault
 from ..videoscan.live import Live
@@ -95,6 +97,17 @@ def stamped(jobs: Jobs, job_id: str, depth: Depth | None) -> Callable[[str], Non
     return told
 
 
+def paint_later(vault: Vault, jobs: Jobs, depth: Depth | None, day: str, moment: str) -> None:
+    """Queue the painting of what the new world never saw (``ingest.imagined``): behind every scan waiting, and only
+    where the painter pack is installed and the depth models run on a GPU. The scan is done, whatever this does."""
+    if not imagined.wanted(depth, vault.day_path(day) / "moments" / moment):
+        return
+    try:
+        jobs.admit_imagine(day, moment, partial(imagined.imagine, vault, depth, day, moment))
+    except HTTPException:
+        log.warning("%s is not painted: the registry holds too many active jobs", moment)
+
+
 def timed(vault: Vault, store: LifeStore, jobs: Jobs, depth: Depth | None, job_id: str, folder: Path, video: Path,
           step: Step) -> Record:  # fmt: skip
     """``scan``, with its timeline (``Jobs.stamp``) kept and its line written to ``SCANS`` whichever way it ends."""
@@ -104,6 +117,7 @@ def timed(vault: Vault, store: LifeStore, jobs: Jobs, depth: Depth | None, job_i
         done = scan(vault, store, folder, video, step, depth, live)
         capture = done["capture"]
         jobs.stamp(job_id, "complete_ms")
+        paint_later(vault, jobs, depth, done["day"], done["moment"])
         return {"day": done["day"], "moment": done["moment"]}
     finally:
         timeline = jobs.close_timeline(job_id)

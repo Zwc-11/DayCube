@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 from contextlib import suppress
+from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
@@ -18,7 +20,7 @@ from .deps import AUTHORIZED, RequestModel, TheDepth, TheSettings, TheStore, The
 router = APIRouter()
 
 MEDIA_SUFFIXES = frozenset(
-    {".jpg", ".jpeg", ".png", ".svg", ".mp4", ".wav", ".m4a", ".mp3", ".glb", ".ply", ".spz", ".splat"}
+    {".jpg", ".jpeg", ".png", ".svg", ".mp4", ".wav", ".m4a", ".mp3", ".glb", ".ply", ".spz", ".splat", ".bin"}
 )
 # Types the platform may not know (Windows has no .m4a in its registry by default).
 MEDIA_TYPES = {
@@ -27,6 +29,7 @@ MEDIA_TYPES = {
     ".glb": "model/gltf-binary",
     ".spz": "application/octet-stream",
     ".splat": "application/octet-stream",
+    ".bin": "application/octet-stream",  # imagined/points.bin (``ingest.imagined.lift``)
 }
 MESH_FRAMES = 120  # frames of a mesh's index sent with the moment at most (``splat.frames.MOST`` are written)
 SAFE_ID = re.compile(r"[A-Za-z0-9_-]+")
@@ -126,6 +129,21 @@ def day_seen(date: str, vault: TheVault, store: TheStore) -> Record:
     return seen(store, date)
 
 
+def imagined(path: Path, scene: Any) -> Record | None:
+    """The moment's imagined layer (``ingest.imagined.lift``) as the viewer takes it: the names of the two files in the
+    moment's folder, as ``scene.json`` has them (the client makes each the URL of ``asset``, with the API's own prefix
+    that only it knows), what ``imagined.json`` says of the points, and the share of the clip that was painted. None for
+    a moment with none, or one whose files do not parse."""
+    entry = scene.get("imagined") if isinstance(scene, dict) else None
+    with suppress(ValueError, KeyError, TypeError, OSError):
+        info = read_json(path / "imagined" / "imagined.json")
+        return {
+            "points": entry["points"], "count": info["points"], "voxel_m": info["voxel_m"], "chase": entry["chase"],
+            "painted_share": entry["painted_share"], "made": info["made"],
+        }  # fmt: skip
+    return None
+
+
 @router.get("/moment/{moment_id}")
 def moment(moment_id: str, vault: TheVault, date: str = Query(...)) -> Record:
     if not SAFE_ID.fullmatch(moment_id):
@@ -150,6 +168,8 @@ def moment(moment_id: str, vault: TheVault, date: str = Query(...)) -> Record:
         with suppress(ValueError, KeyError, TypeError):
             frames = read_json(index)
             out["mesh_frames"] = {"size": frames["size"], "frames": frames["frames"][:MESH_FRAMES]}
+    # What a model painted where no frame saw: points and a clip (``ingest.imagined``), or null.
+    out["imagined"] = imagined(path, scene)
     # A recording's speech (services/speech): per turn its emotion and fillers, sound events,
     # and whose voice each speaker is.
     if (path / "speech.json").is_file():

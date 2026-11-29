@@ -19,7 +19,9 @@ import { ViewPoints } from './viewPoints';
  * colours are mixed by those weights (``MIX_SHARPNESS``), and the vertex colour is mixed in by the
  * share of the spot that no frame covers: a spot fully covered by one frame is that frame's
  * colour, a spot no frame covers is as it was before, and between them the colours fade into each
- * other.
+ * other. While the Imagined layer shows (``discardUncovered``) a spot that no frame covers at all
+ * is not drawn, so that what a model painted behind it is seen: real frames win where there are
+ * frames, and the vertex colours are only the mesh's fallback.
  *
  * It is the mesh's own ``MeshBasicMaterial`` with a few lines added, so tone mapping, fog and the
  * output colour space are the ones the vertex colours had; the pictures are sRGB textures and the
@@ -126,6 +128,7 @@ uniform vec3 uOrigin[ ${ACTIVE} ];
 uniform vec2 uFocal[ ${ACTIVE} ];
 uniform float uOn[ ${ACTIVE} ];
 uniform float uSharp;
+uniform float uDiscardUncovered;
 varying vec3 vFrameWorld;
 
 const float FRAME_NEAR = ${glsl(PICTURE_NEAR_M)};
@@ -187,8 +190,11 @@ vec3 frameColour( vec3 vertexColour ) {
 		}
 	}
 	#pragma unroll_loop_end
-	// No frame covers the spot: the vertex colour, as before.
-	if ( heaviest <= 0.0 ) return vertexColour;
+	// No frame covers the spot: the vertex colour, as before, or nothing while the Imagined layer shows.
+	if ( heaviest <= 0.0 ) {
+		if ( uDiscardUncovered > 0.5 ) discard;
+		return vertexColour;
+	}
 	// Second pass: the mix, each frame by its weight over the heaviest, raised to the sharpness.
 	vec3 sum = vec3( 0.0 );
 	float shares = 0.0;
@@ -235,6 +241,14 @@ export class FrameTexturing {
     this.uniforms.uSharp.value = Math.max(0, value);
   }
 
+  /**
+   * Whether a spot that no active frame covers (every frame's weight there is zero) is left undrawn instead of
+   * in its vertex colour. It is for the Imagined layer, whose points lie behind such spots; the colour of every
+   * other spot is the same either way. It takes effect once every active frame's picture is in: until then a
+   * frame covers nothing yet, and the mesh would be holes where it is about to be drawn.
+   */
+  discardUncovered = false;
+
   private readonly slots: Slot[];
   private readonly loader = new THREE.TextureLoader();
   private readonly depthScene = new THREE.Scene();
@@ -247,6 +261,7 @@ export class FrameTexturing {
     uFocal: { value: Array.from({ length: ACTIVE }, () => new THREE.Vector2()) },
     uOn: { value: Array<number>(ACTIVE).fill(0) },
     uSharp: { value: MIX_SHARPNESS },
+    uDiscardUncovered: { value: 0 },
   };
   /** Where the viewer was and looked when the active set was last worked out. */
   private readonly eye = new THREE.Vector3();
@@ -318,6 +333,13 @@ export class FrameTexturing {
    * Call it before drawing.
    */
   update(camera: THREE.PerspectiveCamera): readonly number[] {
+    const active = this.choose(camera);
+    const pictures = this.slots.every((slot, i) => slot.frame < 0 || this.uniforms.uOn.value[i] > 0);
+    this.uniforms.uDiscardUncovered.value = this.discardUncovered && pictures ? 1 : 0;
+    return active;
+  }
+
+  private choose(camera: THREE.PerspectiveCamera): readonly number[] {
     camera.getWorldDirection(this.facing);
     if (this.looked && camera.position.distanceTo(this.eye) < MOVE_M && this.facing.dot(this.seen) > COS_TURN) return this.active;
     this.looked = true;

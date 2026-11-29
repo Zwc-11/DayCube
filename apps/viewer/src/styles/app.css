@@ -3790,6 +3790,55 @@ button.np-link:hover {
   padding: 0 7px;
 }
 
+/* The Imagined layer's corner of the mesh view (components/modals/ImaginedBar.tsx): the painting status, the
+   badge while its points show, the switch and the fly-through. */
+.imagined {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 2;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.imagined__status {
+  padding: 3px 9px;
+  color: var(--fg-3);
+  font-size: 11.5px;
+}
+
+.imagined .icon-btn {
+  background: var(--overlay);
+}
+
+.imagined-clip {
+  position: relative;
+  width: min(880px, 100%);
+}
+
+.imagined-clip video {
+  display: block;
+  width: 100%;
+  max-height: calc(100vh - 130px);
+  background: #000;
+}
+
+.imagined-clip__close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 1;
+  background: var(--overlay);
+}
+
+.imagined-clip__line {
+  margin: 0;
+  padding: 10px 16px 12px;
+  color: var(--fg-3);
+  font-size: 12.5px;
+}
+
 .splat__pip {
   position: absolute;
   right: 12px;
@@ -5349,16 +5398,20 @@ button.np-link:hover {
   touch-action: none;
 }
 
-.live-world__badge {
-  position: absolute;
-  top: 12px;
-  left: 12px;
+.live-world__badge,
+.imagined__badge {
   padding: 3px 9px;
   border-radius: var(--radius-l);
   background: var(--overlay);
   color: var(--fg-2);
   font-size: 11.5px;
   pointer-events: none;
+}
+
+.live-world__badge {
+  position: absolute;
+  top: 12px;
+  left: 12px;
 }
 
 .live-world__close {

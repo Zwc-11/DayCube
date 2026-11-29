@@ -1,5 +1,6 @@
-"""A video scan (``daycube scan-video`` then ``daycube mesh``, docs/splat.md) drawn from any viewpoint with the
-recording's own pixels, the way the viewer paints the mesh: no model is trained and nothing is baked.
+"""A scan's mesh drawn from any viewpoint with the recording's own pixels, the way the viewer paints it: no model is
+trained and nothing is baked. ``ingest.imagined.request`` makes the view that a model paints the rest of from it, and
+``eval/videoscan/behind.py`` scores it against a simulated walk.
 
 For each pixel of the view, the surface the fused mesh has there; its colour is the colour of the frame that
 saw that surface from the direction most like the view's. A frame saw a surface when the mesh in front of that
@@ -33,6 +34,7 @@ class View(NamedTuple):
     picture: np.ndarray  # (h, w, 3) uint8, grey (128) where nothing is drawn
     drawn: np.ndarray  # (h, w) bool: a surface of the mesh is there and a frame saw it
     depth: np.ndarray  # (h, w) metres along the view's forward, 0 where nothing is drawn
+    points: np.ndarray  # (h, w, 3) float32: where each pixel's ray meets the mesh, NaN where it meets none
 
 
 def unit(v: np.ndarray) -> np.ndarray:
@@ -47,14 +49,18 @@ def read_glb(path: Path) -> tuple[np.ndarray, np.ndarray]:
     binary = base64.b64decode(doc["buffers"][0]["uri"].split(",", 1)[1])
     primitive = doc["meshes"][0]["primitives"][0]
 
-    def accessor(index: int, dtype: str, width: int) -> np.ndarray:
+    kinds = {5123: "<u2", 5125: "<u4", 5126: "<f4"}  # glTF component types: unsigned short, unsigned int, float
+
+    def accessor(index: int, width: int) -> np.ndarray:
         a = doc["accessors"][index]
         view = doc["bufferViews"][a["bufferView"]]
-        return np.frombuffer(binary, dtype, a["count"] * width, view.get("byteOffset", 0) + a.get("byteOffset", 0))
+        offset = view.get("byteOffset", 0) + a.get("byteOffset", 0)
+        return np.frombuffer(binary, kinds[a["componentType"]], a["count"] * width, offset)
 
+    # Open3D writes the indices as 16 bit when the mesh has fewer than 65536 vertices, and as 32 bit otherwise.
     return (
-        accessor(primitive["attributes"]["POSITION"], "<f4", 3).reshape(-1, 3),
-        accessor(primitive["indices"], "<u4", 1).reshape(-1, 3),
+        accessor(primitive["attributes"]["POSITION"], 3).reshape(-1, 3),
+        accessor(primitive["indices"], 1).reshape(-1, 3).astype(np.uint32),
     )
 
 
@@ -178,4 +184,4 @@ class Scan:
         picture[hit] = np.where(got[:, None], rgb, 128)
         drawn[hit] = got
         depth = np.where(drawn, ((points - eye) * forward).sum(-1), 0.0)
-        return View(picture, drawn, depth)
+        return View(picture, drawn, depth, np.where(hit[..., None], points, np.nan).astype(np.float32))

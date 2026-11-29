@@ -540,6 +540,7 @@ struct ToolsState {
     speech: PackState,
     recon: PackState,
     poses: PackState,
+    painter: PackState,
     calibrating: bool,
     gaze_installed: bool,
 }
@@ -559,6 +560,7 @@ fn tools_state(shell: tauri::State<Shell>) -> ToolsState {
         speech: shell.packs.state(&shell.layout, "speech"),
         recon: shell.packs.state(&shell.layout, "recon"),
         poses: shell.packs.state(&shell.layout, layout::POSES),
+        painter: shell.packs.state(&shell.layout, layout::PAINTER),
         calibrating,
         gaze_installed: shell.layout.gaze.is_some(),
     }

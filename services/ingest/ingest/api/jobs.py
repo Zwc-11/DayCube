@@ -1,9 +1,10 @@
-"""Jobs: bring a day's search records up to date, or scan a dropped video (``api.videos``), in the
-background; and follow one."""
+"""Jobs: bring a day's search records up to date, scan a dropped video (``api.videos``), or paint what the video
+never saw (``ingest.imagined``), in the background; and follow one."""
 
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import queue
@@ -20,6 +21,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import Field
 
+from ..imagined import Preempted
 from ..store import LifeStore
 from ..vault import Record
 from .deps import AUTHORIZED, RequestModel, TheStore, TheVault, state
@@ -30,7 +32,15 @@ router = APIRouter()
 MAX_JOBS = 100
 ACTIVE, FINISHED = {"queued", "running"}, {"complete", "failed"}
 Step = Callable[[str, int, int], None]  # ``step(name, done, total)``: which step a scan is at; 0 total, no count
-Scan = Callable[[str, Step], Record]  # ``scan(job_id, step)``: the work, telling its steps
+Work = Callable[[str, Step], Record]  # ``work(job_id, step)``: a scan or a painting, telling its steps
+# ``imagine(step, stopped, preempted)``: a painting (``ingest.imagined.job``), which asks ``stopped()`` as it goes.
+Imagine = Callable[[Step, Callable[[], bool], int], Record]
+VIDEO, IMAGINE = 0, 1  # what waiting work is ranked by, the lower first: a scan goes before any painting
+WORDS = {  # what the log says and what the job says (a failure that is not meant for people) when work fails
+    "video": ("Video scan failed", "The video could not be scanned"),
+    "imagine": ("Imagining failed", "What the video did not see could not be imagined"),
+}
+WAITING = "Waiting for the video that was dropped"  # a painting that gave way
 
 
 @dataclass
@@ -55,11 +65,15 @@ class Jobs:
         self.jobs: dict[str, Record] = {}
         self.uploads: dict[str, Upload] = {}  # the video jobs' (``api.videos``), kept as long as their jobs
         self.lock = threading.Lock()
-        self.scans: queue.SimpleQueue[tuple[str, Scan]] = queue.SimpleQueue()  # in the order they were admitted
-        self.scanner: threading.Thread | None = None  # started with the first video
+        # Waiting scans and paintings, scans first, each in the order they were admitted (the counter breaks ties, so the
+        # work itself is never compared).
+        self.work: queue.PriorityQueue[tuple[int, int, str, Work]] = queue.PriorityQueue()
+        self.order = itertools.count()
+        self.worker: threading.Thread | None = None  # started with the first scan or painting
 
-    def register(self, stage: str, date: str | None) -> str:
-        """A new queued job (``self.lock`` held). A full registry gives up its oldest finished job."""
+    def register(self, stage: str, date: str | None, **more: object) -> str:
+        """A new queued job (``self.lock`` held) of ``kind`` ``stage``, with the fields ``more``. A full registry gives
+        up its oldest finished job."""
         if len(self.jobs) >= MAX_JOBS:
             finished = next((key for key, job in self.jobs.items() if job["status"] in FINISHED), None)
             if finished is None:
@@ -72,9 +86,11 @@ class Jobs:
             "date": date,
             "status": "queued",
             "stage": stage,
+            "kind": stage,
             "pct": 0,
             "message": "Queued",
             "created_at": datetime.now(UTC).isoformat(),
+            **more,
         }
         return job_id
 
@@ -89,20 +105,64 @@ class Jobs:
             tasks.add_task(self.run, job_id, date, store)
             return job_id
 
-    def admit_video(self, scan: Scan, folder: Path, started: float) -> str:
+    def admit_video(self, scan: Work, folder: Path, started: float) -> str:
         """A video scan: ``scan(job_id, step)`` runs after the ones admitted before it, one at a time (the
         models are one set), and the job is queued until then. Its ``result`` is what ``scan`` returns;
         ``message`` is the step it is at (see ``tell``). ``folder`` holds the dropped copy and ``started`` is
-        when its POST arrived (``time.monotonic()``): the job's ``timeline`` counts from it."""
+        when its POST arrived (``time.monotonic()``): the job's ``timeline`` counts from it. A painting that
+        is running gives way to it (``dropped``)."""
         with self.lock:
             job_id = self.register("video", None)  # the day is the video's own, known when it is scanned
             self.uploads[job_id] = Upload(folder, started)
-            if self.scanner is None:
-                self.scanner = threading.Thread(target=self.scan_videos, name="video-scans", daemon=True)
-                self.scanner.start()
+            self.start()
         self.stamp(job_id, "received_ms")  # the body is all on disk
-        self.scans.put((job_id, scan))
+        self.work.put((VIDEO, next(self.order), job_id, scan))
         return job_id
+
+    def admit_imagine(self, date: str, moment: str, imagine: Imagine) -> str:
+        """The painting of what the scan ``moment`` of ``date`` never saw: the job already queued or running for the
+        moment, else a new one, which waits behind every scan. ``imagine(step, stopped, preempted)`` is the work;
+        ``stopped()`` turns true while a video waits, and the work then raises ``Preempted``: the job is queued
+        again, behind that scan, with its ``preempted`` one more. Its ``result`` is what ``imagine`` returns."""
+        with self.lock:
+            for key, job in self.jobs.items():
+                if job["kind"] == "imagine" and job["moment"] == moment and job["status"] in ACTIVE:
+                    return key
+            job_id = self.register("imagine", date, moment=moment, preempted=0)
+            self.start()
+        self.work.put(
+            (IMAGINE, next(self.order), job_id, lambda key, step: imagine(step, self.dropped, self.preempted(key)))
+        )
+        return job_id
+
+    def start(self) -> None:
+        """The thread that does the work, one at a time, begun once (``self.lock`` held)."""
+        if self.worker is None:
+            self.worker = threading.Thread(target=self.work_through, name="video-scans", daemon=True)
+            self.worker.start()
+
+    def dropped(self) -> bool:
+        """Whether a video waits to be scanned: a painting gives way to it."""
+        with self.lock:
+            return any(job["kind"] == "video" and job["status"] == "queued" for job in self.jobs.values())
+
+    def preempted(self, job_id: str) -> int:
+        """How many times the painting ``job_id`` gave way to a video."""
+        with self.lock:
+            return int(self.jobs[job_id]["preempted"])
+
+    def latest(self, kind: str, moment: str) -> Record | None:
+        """The newest job of this ``kind`` for the scan ``moment`` (paintings carry one), or None."""
+        with self.lock:
+            found = next(
+                (
+                    key
+                    for key, job in reversed(self.jobs.items())
+                    if job["kind"] == kind and job.get("moment") == moment
+                ),
+                None,
+            )
+        return None if found is None else self.get(found)
 
     def stamp(self, job_id: str, name: str, value: float | str | None = None) -> bool:
         """Put ``name`` in a video job's timeline, once: ``value``, or the milliseconds since its POST arrived.
@@ -125,9 +185,10 @@ class Jobs:
         with self.lock:
             return self.uploads.get(job_id)
 
-    def scan_videos(self) -> None:
+    def work_through(self) -> None:
         while True:
-            self.run_scan(*self.scans.get())
+            *_, job_id, work = self.work.get()
+            self.run_work(job_id, work)
 
     def tell(self, job_id: str, name: str, done: int, total: int) -> None:
         """A step of a scan: its ``name`` is the message, with how far it is when it has a count (``total``
@@ -138,15 +199,22 @@ class Jobs:
         else:
             self.update(job_id, message=name, total=0)
 
-    def run_scan(self, job_id: str, scan: Scan) -> None:
+    def run_work(self, job_id: str, work: Work) -> None:
+        """A scan or a painting, to its end. A painting that gives way to a video is queued again."""
         self.update(job_id, status="running")
+        logged, said = WORDS[self.jobs[job_id]["kind"]]
         try:
-            result = scan(job_id, lambda name, done, total: self.tell(job_id, name, done, total))
+            result = work(job_id, lambda name, done, total: self.tell(job_id, name, done, total))
+        except Preempted:
+            with self.lock:
+                job = self.jobs[job_id]
+                job.update(status="queued", message=WAITING, pct=0, total=0, preempted=job["preempted"] + 1)
+            self.work.put((IMAGINE, next(self.order), job_id, work))
         except (RuntimeError, ValueError) as error:  # worded for a person (``videoscan.run``, ``splat.run``)
             self.update(job_id, status="failed", message=str(error))
         except Exception:
-            log.exception("Video scan failed")
-            self.update(job_id, status="failed", message="The video could not be scanned")
+            log.exception(logged)
+            self.update(job_id, status="failed", message=said)
         else:
             self.update(job_id, status="complete", pct=100, result=result)
 
@@ -185,6 +253,12 @@ def ingest_day(
     if set(body.steps) != {"index"}:
         raise HTTPException(501, "Only the index stage is implemented. Capture/moments/summaries are planned.")
     return {"job_id": jobs.admit(date, tasks, store)}
+
+
+@router.get("/jobs", response_model=None)
+def latest(kind: str, moment: str, jobs: TheJobs) -> Record | None:
+    """The newest job of this ``kind`` for the scan ``moment`` (an ``imagine`` job carries one), or null."""
+    return jobs.latest(kind, moment)
 
 
 @router.get("/jobs/{job_id}", response_model=None)

@@ -187,6 +187,10 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   }, [date, momentId]);
 
   const refresh = () => backendBridge.moment(date, momentId).then((m) => m && setMoment(m));
+  // The Imagined layer is the one thing read again when a model finishes painting: the scan's own data keep
+  // their identity, so the mesh view is not rebuilt for it.
+  const readImagined = () =>
+    backendBridge.moment(date, momentId).then((m) => m && setMoment((now) => (now && now !== 'loading' ? { ...now, imagined: m.imagined } : now)));
   const segments = moment && moment !== 'loading' ? moment.transcript.segments : [];
   const active = segments.findIndex((s) => t >= s.start && t <= s.end);
   useEffect(() => {
@@ -303,6 +307,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                   clock={readVideo}
                   following={following}
                   stand={stand}
+                  imagined={{ moment: meta.id, layer: moment.imagined, onMade: readImagined }}
                   onLookAround={() => setFollowing(false)}
                   label={`The scan's surfaces: ${meshSummary(mesh!)}`}
                 />
