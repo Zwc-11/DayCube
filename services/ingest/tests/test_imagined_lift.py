@@ -198,3 +198,26 @@ def test_a_moment_forgotten_or_imported_again_treats_the_painting_like_the_rest_
 
     assert "imagined" in forget.DERIVED  # vault/derived/imagined/<date>/<moment> goes with the recording
     assert "imagined" in importer.KEPT_FILES and "imagined" in importer.KEPT_SCENE
+
+
+def test_the_files_of_a_painting_are_written_from_arrays_alone(tmp_path: Path, vault: Vault) -> None:
+    """The layout of ``imagined/`` from a hand-made request, so that it is checked without Open3D."""
+    moment, folder = tmp_path / "mo", tmp_path / "request"
+    moment.mkdir()
+    folder.mkdir()
+    (moment / "scene.json").write_text(json.dumps({"kind": "camera-path"}))
+    mask = np.zeros((1, 2, 2), bool)
+    mask[0, 0] = True  # two painted pixels, in one voxel
+    hits = np.full((1, 2, 2, 3), np.nan, np.float32)
+    hits[0, 0] = [[0.01, 0.01, 0.01], [0.03, 0.03, 0.03]]
+    np.save(folder / "mask.npy", mask)
+    np.save(folder / "hits.npy", hits)
+    np.save(folder / "painted.npy", np.full((1, 2, 2, 3), PAINT, np.uint8))
+    (folder / "request.json").write_text(json.dumps({"real_share": 0.5}))
+    (folder / "run.json").write_text(json.dumps({"model": "m", "steps": 1, "seconds": 1.0, "painted_share": 0.5}))
+    (folder / "filled.mp4").write_bytes(b"clip")
+    info = lift.write(vault, moment, folder, voxel_m=0.25)
+    records = np.frombuffer((moment / "imagined" / "points.bin").read_bytes(), lift.RECORD)
+    assert (info["points"], info["pixels"], len(records)) == (1, 2, 1)
+    assert np.allclose(records["xyz"][0], 0.02) and records["rgb"][0].tolist() == list(PAINT)
+    assert json.loads((moment / "scene.json").read_text())["imagined"]["chase"] == "imagined/chase.mp4"

@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 
 import numpy as np
-import open3d as o3d
+import pytest
 from PIL import Image
 
 LOW, HIGH = (-4.0, 0.0, -4.0), (4.0, 3.0, 4.0)  # the room's corners, metres
@@ -28,6 +28,7 @@ def walk_z(seconds: float) -> float:
 
 def make_moment(moment: Path) -> None:
     """``moment`` (a folder) holding ``scene.json``, ``splat/cameras.json``, ``mesh/scene.glb`` and ``mesh/frames/``."""
+    o3d = pytest.importorskip("open3d")  # the mesh extra's: a test that needs the room is skipped without it
     (moment / "splat").mkdir(parents=True)
     (moment / "mesh" / "frames").mkdir(parents=True)
     (x0, y0, z0), (x1, y1, z1) = LOW, HIGH

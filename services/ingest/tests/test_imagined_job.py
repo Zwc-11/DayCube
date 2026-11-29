@@ -108,6 +108,16 @@ def painter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, events: list[str]) 
 
 
 @pytest.fixture
+def files(vault: Vault) -> Path:
+    """A moment holding only the files ``wanted`` looks for, empty: what the job's orchestration needs, with no Open3D."""
+    moment = vault.day_path(DAY) / "moments" / MOMENT
+    for name in ("mesh/scene.glb", "mesh/frames/index.json", "splat/cameras.json"):
+        (moment / name).parent.mkdir(parents=True, exist_ok=True)
+        (moment / name).write_bytes(b"")
+    return moment
+
+
+@pytest.fixture
 def scan(vault: Vault) -> Path:
     """The scan moment the painting is of: the box room, in its day of the vault."""
     moment = vault.day_path(DAY) / "moments" / MOMENT
@@ -126,21 +136,21 @@ def lines(vault: Vault) -> list[dict]:
 
 
 def test_a_scan_is_painted_only_where_the_pack_is_installed_and_the_models_run_on_a_gpu(
-    scan: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    files: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     here = tmp_path / "python"
     here.write_text("")
     monkeypatch.setenv("DAYCUBE_PAINTER_PYTHON", str(here))
     assert job.painter_python() == here
-    assert job.wanted(SimpleNamespace(status=lambda: GPU), scan)  # type: ignore[arg-type]
+    assert job.wanted(SimpleNamespace(status=lambda: GPU), files)  # type: ignore[arg-type]
     for device in (CPU, OFF):  # on a processor a painting would take days; with no models there is no GPU to know of
-        assert not job.wanted(SimpleNamespace(status=lambda device=device: device), scan)  # type: ignore[arg-type]
-    assert not job.wanted(None, scan)  # an API that keeps no depth models
+        assert not job.wanted(SimpleNamespace(status=lambda device=device: device), files)  # type: ignore[arg-type]
+    assert not job.wanted(None, files)  # an API that keeps no depth models
     monkeypatch.setenv("DAYCUBE_PAINTER_PYTHON", str(tmp_path / "nowhere"))
-    assert job.painter_python() is None and not job.wanted(SimpleNamespace(status=lambda: GPU), scan)  # type: ignore[arg-type]
+    assert job.painter_python() is None and not job.wanted(SimpleNamespace(status=lambda: GPU), files)  # type: ignore[arg-type]
     monkeypatch.setenv("DAYCUBE_PAINTER_PYTHON", str(here))
-    (scan / "mesh" / "scene.glb").unlink()  # a scan with no mesh has nothing to paint behind
-    assert not job.wanted(SimpleNamespace(status=lambda: GPU), scan)  # type: ignore[arg-type]
+    (files / "mesh" / "scene.glb").unlink()  # a scan with no mesh has nothing to paint behind
+    assert not job.wanted(SimpleNamespace(status=lambda: GPU), files)  # type: ignore[arg-type]
 
 
 def test_the_model_the_job_asks_for_is_the_one_the_desktop_pack_downloads() -> None:
