@@ -120,7 +120,7 @@ class Depth:
                 raise RuntimeError(status["error"] or "The depth models are not running")
             assert child.stdin is not None and child.stdout is not None
             shot = Path(folder.name) / "shot.npy"
-            began = time.monotonic()
+            began = time.perf_counter()
             np.save(shot, pictures)
             with contextlib.suppress(OSError):  # it ended since the status was read: the reply is the end of its output
                 child.stdin.write(f"{kind} shot\n")
@@ -131,7 +131,7 @@ class Depth:
                 raise RuntimeError(f"The depth models failed: {why}" if reply else "The depth models stopped")
             with np.load(shot.with_suffix(".npz")) as answer:
                 found = dict(answer)
-            self.last_call_s = time.monotonic() - began
+            self.last_call_s = time.perf_counter() - began
             return found
 
     def close(self) -> None:
