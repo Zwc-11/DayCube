@@ -24,7 +24,8 @@
 param(
   [Parameter(Mandatory = $true)][string]$Video,
   [Parameter(Mandatory = $true)][string]$Out,
-  [string]$Exe = ''   # DayCube.exe, where the app is not found by itself
+  [string]$Exe = '',   # DayCube.exe, where the app is not found by itself
+  [switch]$NoDrag      # never touch the mouse: no control window, no OLE drop; the video is POSTed as the page would
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # 5.1 draws Invoke-WebRequest's progress bar, which slows it down
@@ -250,8 +251,10 @@ try {
   # 0. The two C# sources, compiled before anything is downloaded.
   Add-Type -AssemblyName System.Windows.Forms, System.Drawing
   try {
-    Add-Type -Path (Join-Path $PSScriptRoot 'DropFile.cs') -ReferencedAssemblies System.Windows.Forms
-    Add-Type -TypeDefinition $probeSource -ReferencedAssemblies System.Windows.Forms, System.Drawing
+    if (-not $NoDrag) {   # the drop helpers are not needed (or compiled) where the mouse is left alone
+      Add-Type -Path (Join-Path $PSScriptRoot 'DropFile.cs') -ReferencedAssemblies System.Windows.Forms
+      Add-Type -TypeDefinition $probeSource -ReferencedAssemblies System.Windows.Forms, System.Drawing
+    }
   } catch {
     Fail "the drop helpers did not compile: $($_.Exception.Message)"
   }
@@ -360,6 +363,12 @@ try {
   Save-Result
 
   # 2. Is a real drop possible here? The control: a plain window that takes files, dropped on with the same code.
+  if ($NoDrag) {
+    $oleOk = $false
+    $result['ole_ok'] = $false
+    $result['os_drop'] = 'skipped: -NoDrag'
+    Write-Host "os_drop: $($result['os_drop'])"
+  } else {
   $probe = New-Object DropProbe
   $why = $probe.Start(20000)
   if ($why) {
@@ -385,6 +394,7 @@ try {
   } else {
     $result['os_drop'] = "not testable on this runner: $oleNote"
     Write-Host "os_drop: $($result['os_drop'])"
+  }
   }
   Save-Result
 
