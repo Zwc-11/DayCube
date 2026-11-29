@@ -580,7 +580,15 @@ try {
     $result['pack']['pack_install_s'] = $packInstallS
     $result['pack']['pack_mb'] = Get-FolderMb (Join-Path $appData 'packs\poses')
     $result['pack']['models_mb'] = Get-FolderMb (Join-Path $appData 'cache\huggingface')
-    $result['pack']['state_file'] = if (Test-Path -LiteralPath (Join-Path $appData 'packs\poses.state')) { Get-Content -LiteralPath (Join-Path $appData 'packs\poses.state') -Raw } else { '' }
+    # A plain string from .NET, not Get-Content's: in Windows PowerShell 5.1 that one carries PSPath/PSDrive/PSProvider note
+    # properties, which ConvertTo-Json follows into an object graph that never ends. Its fields are stored, not its text.
+    $stateFile = Join-Path $appData 'packs\poses.state'
+    $result['pack']['state'] = $null
+    if (Test-Path -LiteralPath $stateFile) {
+      $stateJson = $null
+      try { $stateJson = [IO.File]::ReadAllText($stateFile) | ConvertFrom-Json } catch { $stateJson = $null }
+      if ($stateJson) { $result['pack']['state'] = [string]$stateJson.state; $result['pack']['state_at'] = [long]$stateJson.at }
+    }
     $result['depth'] = [ordered]@{ load_s = $depth.load_s; warm_s = $depth.warm_s; device = $depth.device; state = $depth.state }
     Write-Host ("Pack installed: asked {0:N0} s before the job left its wait (the app's own count: {1} s), {2} MB of environment, {3} MB of models" -f `
         $installSeconds, $packInstallS, $result['pack'].pack_mb, $result['pack'].models_mb)
