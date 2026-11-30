@@ -594,6 +594,17 @@ export class BackendBridge {
     return this.client.latestJob('imagine', moment, signal);
   }
 
+  /** The latest track job of a moment (its video made to play with its 3D, docs/live.md), or null when none was made since the API began. */
+  trackJob(moment: string, signal?: AbortSignal): Promise<Job | null> {
+    return this.client.latestJob('track', moment, signal);
+  }
+
+  /** Make a scan's track again, which only a person's ask does (needs the vault token): the job now queued or running for it. Throws an
+   *  `ApiError`: 409 when the scan has no video to make it from or its track is made, 404 for no such moment. */
+  retryTrack(moment: string, date: string): Promise<{ job_id: string }> {
+    return this.client.retryTrack(moment, date);
+  }
+
   /** What a video scan has drawn of its world so far; throws an `ApiError` of 404 once the job has ended. */
   liveFrames(id: string, signal?: AbortSignal): Promise<LiveAnswer> {
     return this.client.liveFrames(id, signal);

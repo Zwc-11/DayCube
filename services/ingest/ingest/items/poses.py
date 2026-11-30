@@ -20,6 +20,11 @@ pays for what a first call costs. It prints ``ready <device name> <seconds to lo
 done, then answers each line ``<video|metric> <name>`` as above, with the model that the first word names, and
 prints ``<name>`` back or ``error <name> <one-line message>``: a request that fails does not end the server.
 
+``--serve`` asks Hugging Face for nothing when both of its models are in the local cache (``cached``): it sets
+``HF_HUB_OFFLINE=1`` before the package is imported, since a load that is not offline makes a request to the hub each
+time, with the models on disk, and waits on it. Where a model is missing (the first use) it goes online as it did, and a
+load that fails offline is made again online. ``HF_HUB_OFFLINE`` set by whoever starts it is kept as it is.
+
 ``python poses.py --fetch`` loads each of ``MODELS`` once, which downloads it into ``HF_HOME``: what the
 desktop app's ``poses`` pack does once its environment is built, so that the first scan waits for no download.
 """
@@ -28,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import os
 import sys
 import time
 from collections.abc import Sequence
@@ -89,19 +95,67 @@ def main(folder: Path, model: str = MODEL) -> None:
         print(line.strip(), file=answers, flush=True)
 
 
+WEIGHTS = ("*.safetensors", "*.bin", "*.pt", "*.pth")  # what a model's snapshot holds besides its config
+
+
+def hub_cache() -> Path:
+    """Where Hugging Face keeps downloaded models: ``HF_HUB_CACHE``, else ``HUGGINGFACE_HUB_CACHE``, else ``hub`` in
+    ``HF_HOME``, else in ``XDG_CACHE_HOME``'s (or ``~/.cache``'s) ``huggingface`` (the library's own order)."""
+    env = os.environ
+    for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        if env.get(name):
+            return Path(env[name])
+    home = env.get("HF_HOME") or str(Path(env.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "huggingface")
+    return Path(home) / "hub"
+
+
+def cached(model: str) -> bool:
+    """Whether ``model`` (``owner/name``) is in the local cache whole enough to load: one of its snapshots has its
+    ``config.json`` and a weights file. Looks at the disk only; imports nothing, so it can run before the hub library
+    is imported."""
+    snapshots = hub_cache() / f"models--{model.replace('/', '--')}" / "snapshots"
+    return any(
+        (s / "config.json").is_file() and any(next(s.glob(w), None) for w in WEIGHTS) for s in snapshots.glob("*")
+    )
+
+
+def load(DepthAnything3: Any, model: str, made_offline: bool, say: Any = print) -> Any:
+    """``DepthAnything3.from_pretrained(model)``; when that fails in a process that ``serve`` made offline
+    (``made_offline``: the variable was not the caller's) the library is told it is online again and the load is made
+    once more: a model whose files the cache check read wrongly, or that wants one the cache lacks, is fetched as it
+    was before. A failure of any other load is the caller's."""
+    try:
+        return DepthAnything3.from_pretrained(model)
+    except Exception as error:
+        if not made_offline or os.environ.get("HF_HUB_OFFLINE") != "1":
+            raise
+        say(f"{model}: not loaded from the cache ({type(error).__name__}: {error}); trying the hub")
+        os.environ.pop("HF_HUB_OFFLINE")
+        with contextlib.suppress(ImportError, AttributeError):  # the library read the variable when it was imported
+            import huggingface_hub.constants as constants
+
+            constants.HF_HUB_OFFLINE = False
+        return DepthAnything3.from_pretrained(model)
+
+
 def serve(folder: Path, video_model: str = VIDEO_MODEL, warm: Sequence[tuple[str, int, int, int]] = ()) -> None:
     """Both of a scan's models, loaded once, and run once on each of the ``warm`` shapes (``shapes``); then each
     line ``<video|metric> <name>`` on the input answered with ``<name>``, or ``error <name> <what went wrong, on
     one line>``."""
     answers, sys.stdout = sys.stdout, sys.stderr
+    models = (("video", video_model), ("metric", METRIC_MODEL))
+    # Before the imports below: the hub library reads the variable once, when it is imported.
+    made_offline = "HF_HUB_OFFLINE" not in os.environ and all(cached(name) for _, name in models)
+    if made_offline:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        print("both models are in the local cache: not asking the hub", flush=True)
     import numpy as np
     import torch
     from depth_anything_3.api import DepthAnything3
 
     started = time.monotonic()
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    nets = {kind: DepthAnything3.from_pretrained(name).to(device).eval()
-            for kind, name in (("video", video_model), ("metric", METRIC_MODEL))}  # fmt: skip
+    nets = {kind: load(DepthAnything3, name, made_offline).to(device).eval() for kind, name in models}
     loaded = time.monotonic()
     for kind, count, width, height in warm:
         predict(nets[kind], np.zeros((count, height, width, 3), np.uint8))

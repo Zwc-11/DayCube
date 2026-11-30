@@ -1,12 +1,18 @@
-import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Footprints, X } from 'lucide-react';
 import type { MomentSpeech, SceneMesh, SceneSplat } from '@daycube/api-client';
 import { backendBridge } from '../../lib/backendBridge';
 import { meshSummary, pointsTab, splatSummary } from '../../lib/scanWording';
 import type { Stand } from '../../lib/meshStand';
+import { LIVE_STAND, MAX_FPS, historyLimitS } from '../../lib/trackPlayer';
+import { useTrackIndex } from '../../lib/useTrackIndex';
+import { useTrackJob } from '../../lib/useTrackJob';
+import { useVideoClock } from '../../lib/useVideoClock';
+import type { TrackProp } from '../live/TrackLayer';
 import { Dialog } from '../ui';
 import { CameraMap } from './CameraMap';
 import { StandButtons } from './StandButtons';
+import { TrackJobLine } from './TrackJobLine';
 
 /** A moment recorded on the phone and imported into the vault (a voice memo, a LiDAR scan): its
  * own media, transcript and camera path, not the sample reconstruction. */
@@ -48,6 +54,9 @@ export function personId(name: string): string | null {
   if (!slug) return null;
   return slug === 'you' || slug === 'me' ? 'person:me' : `person:${slug}`;
 }
+
+/** The history slider's step, seconds: a frame of the track at its own rate (``MAX_FPS``), so each step brings in or takes out one. */
+const HISTORY_STEP_S = 1 / MAX_FPS;
 
 // emotion2vec+ labels worth a tag; neutral, other and unknown are not.
 const FEELINGS = new Set(['angry', 'disgusted', 'fearful', 'happy', 'sad', 'surprised']);
@@ -172,10 +181,21 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   const [t, setT] = useState(0);
   const [view, setView] = useState<'video' | '3d' | null>(null); // null: 3D when there is a scene
   const [following, setFollowing] = useState(true);
-  const [stand, setStand] = useState<Stand>('camera');
+  const [picked, setPicked] = useState<Stand | null>(null); // null: the default of the layer, below
   const [source, setSource] = useState<'trained' | 'lidar' | 'mesh' | null>(null);
   const mediaRef = useRef<HTMLMediaElement | null>(null);
   const activeRowRef = useRef<HTMLButtonElement>(null);
+  // The track (docs/live.md): the inset video is its clock, and the person chooses Live or Memory and how much past Live shows.
+  const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
+  const attachVideo = useCallback((el: HTMLVideoElement | null) => {
+    mediaRef.current = el;
+    setVideoEl(el);
+  }, []);
+  const videoClock = useVideoClock(videoEl);
+  const [layer, setLayer] = useState<'live' | 'memory'>('live'); // Live is the default for a moment that has a track
+  const [chosenHistory, setChosenHistory] = useState<number | null>(null); // null: all the track offers
+  const trackUrl = moment && moment !== 'loading' ? moment.track?.frames ?? null : null;
+  const trackIndex = useTrackIndex(trackUrl);
 
   useEffect(() => {
     let live = true;
@@ -191,6 +211,18 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   // their identity, so the mesh view is not rebuilt for it.
   const readImagined = () =>
     backendBridge.moment(date, momentId).then((m) => m && setMoment((now) => (now && now !== 'loading' ? { ...now, imagined: m.imagined } : now)));
+  // The track is the same: read again when its job ends well, so that the toggle, the history and Live come without reopening the
+  // moment, and Live is the layer, as for a moment opened with a track.
+  const readTrack = () =>
+    backendBridge.moment(date, momentId).then((m) => {
+      if (!m?.track) return;
+      setMoment((now) => (now && now !== 'loading' ? { ...now, track: m.track } : now));
+      setLayer('live');
+    });
+  // The track job is followed, and the track offered, for a scan that can have one (``trackPossible``: a depth model's capture and its kept
+  // video) and has none yet. A LiDAR scan, a recording, and an API that does not say, are asked nothing.
+  const trackable = moment !== 'loading' && moment !== null && moment.trackPossible && moment.track === null;
+  const trackJob = useTrackJob(trackable ? momentId : null, date, readTrack);
   const segments = moment && moment !== 'loading' ? moment.transcript.segments : [];
   const active = segments.findIndex((s) => t >= s.start && t <= s.end);
   useEffect(() => {
@@ -216,8 +248,9 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   const { meta, scene, camera } = moment;
   const file = (name: unknown) => (typeof name === 'string' ? backendBridge.assetUrl(date, `moments/${meta.id}/${name}`) : null);
   const audio = file(scene.audio);
-  // The import's upright, smaller copy when there is one; the original otherwise.
-  const video = file(scene.preview ?? scene.video);
+  // The whole video the track counts its seconds in, when the moment kept it. Otherwise the import's upright, smaller copy when
+  // there is one, the original otherwise: for a dropped scan both are its keyframes alone, whose time is not the track's.
+  const video = moment.track?.video ?? file(scene.preview ?? scene.video);
   const keyframes = Array.isArray(scene.keyframes) ? (scene.keyframes as { file: string; t: number }[]) : [];
   const seek = (s: number) => {
     setT(s);
@@ -260,6 +293,14 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
     ...(splat ? [['lidar', pointsTab(splat)] as const] : []),
     ...(mesh ? [['mesh', 'Mesh'] as const] : []),
   ];
+  // The track, drawn over the scan at the video's time while Live. Its past runs from 0 to what the track offers (and memory holds).
+  const live = layer === 'live';
+  const maxHistory = trackIndex ? historyLimitS(trackIndex.fps, trackIndex.history_s) : 0;
+  const history = Math.min(chosenHistory ?? maxHistory, maxHistory);
+  const track: TrackProp | undefined =
+    trackIndex && trackUrl ? { index: trackIndex, base: trackUrl, live, historyS: history, clock: videoClock } : undefined;
+  // Where the mesh view's camera stands: Live, with a track, follows from behind unless another stand was picked; the scan alone from the phone.
+  const stand: Stand = picked ?? (track && live ? LIVE_STAND : 'camera');
 
   return (
     <Dialog onClose={onClose} title={meta.title ?? 'Moment'} className="viewer">
@@ -308,6 +349,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                   following={following}
                   stand={stand}
                   imagined={{ moment: meta.id, layer: moment.imagined, onMade: readImagined }}
+                  track={track}
                   onLookAround={() => setFollowing(false)}
                   label={`The scan's surfaces: ${meshSummary(mesh!)}`}
                 />
@@ -319,18 +361,49 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                   t={t}
                   clock={readVideo}
                   following={following}
+                  track={track}
                   onLookAround={() => setFollowing(false)}
                   label={`The scan in 3D: ${splat ? splatSummary(splat) : ''}`}
                 />
               )}
               <div className="splat__controls">
+                {!track && trackable && <TrackJobLine track={trackJob} />}
+                {track && (
+                  <>
+                    <div className="seg seg--sm" role="group" aria-label="Layer">
+                      <button type="button" className="seg__item" aria-pressed={live} title="The video's moment, with the seconds before it" onClick={() => setLayer('live')}>
+                        Live
+                      </button>
+                      <button type="button" className="seg__item" aria-pressed={!live} title="The scan as a whole" onClick={() => setLayer('memory')}>
+                        Memory
+                      </button>
+                    </div>
+                    {live && (
+                      <>
+                        <label className="splat__history num" title="Seconds before the video's moment that Live shows">
+                          History
+                          <input
+                            type="range"
+                            min={0}
+                            max={maxHistory}
+                            step={HISTORY_STEP_S}
+                            value={history}
+                            onChange={(e) => setChosenHistory(Number(e.currentTarget.value))}
+                          />
+                          {history.toFixed(1)} s
+                        </label>
+                        <span className="splat__badge">Live · depth estimate</span>
+                      </>
+                    )}
+                  </>
+                )}
                 {!following && moment.splatCameras && (
                   <button type="button" className="btn btn--secondary btn--sm" onClick={() => setFollowing(true)}>
                     <Footprints size={14} aria-hidden /> Follow the walk
                   </button>
                 )}
                 {meshUrl && moment.splatCameras && (
-                  <StandButtons stand={stand} following={following} onPick={(picked) => { setStand(picked); setFollowing(true); }} />
+                  <StandButtons stand={stand} following={following} onPick={(pickedStand) => { setPicked(pickedStand); setFollowing(true); }} />
                 )}
                 {scenes.length > 1 && (
                   <div className="seg seg--sm" role="group" aria-label="Scene">
@@ -347,9 +420,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
           {video ? (
             <video
               className={showing3d ? 'splat__pip' : undefined}
-              ref={(el) => {
-                mediaRef.current = el;
-              }}
+              ref={attachVideo}
               src={video}
               poster={keyframes[0] ? file(keyframes[0].file) ?? undefined : undefined}
               controls

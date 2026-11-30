@@ -7,8 +7,11 @@ docs/splat.md):
 - ``camera_matrix.csv``: the median intrinsics;
 - ``depth/NNNNNN.png`` (16-bit, millimetres) and ``confidence/NNNNNN.png`` (0, 1, 2), at the size the
   model worked at, which has the video's aspect;
+- ``movers/NNNNNN.png`` (8-bit, 255 where the pixel is something that moved, ``movers``), the same size: a
+  capture without the folder has no movers (a LiDAR phone's, and the captures made before it was written);
 - ``capture.json``: how it was made (``by`` and ``reach_m`` are what ``splat.dataset.read_source``
-  reads; ``sky``, the share of the picture that is sky, is what the importer files the scan by).
+  reads; ``sky``, the share of the picture that is sky, is what the importer files the scan by;
+  ``movers_share``, the share of the keyframes' pixels that are movers).
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from ..moments.media import executable
+from . import movers
 from .keyframes import Info
 
 LONG_SIDE = 1920  # the keyframe video is no larger than this, on its long side
@@ -75,18 +79,21 @@ def write_maps(folder: Path, maps: np.ndarray, pix_fmt: str) -> None:
 
 
 def write(out: Path, video: Path, info: Info, fps: float, idx: np.ndarray, scene: dict, depth: np.ndarray,
-          trust: np.ndarray, *, scale: float, sky: float, model: str, metric_model: str,
-          started: float) -> dict:  # fmt: skip
+          trust: np.ndarray, *, scale: float, sky: float, model: str, metric_model: str, started: float,
+          moving: list[np.ndarray] | None = None) -> dict:  # fmt: skip
     """Write the capture of ``video``'s keyframes ``idx`` (scanned at ``fps``) into ``out``. ``scene``
     holds the cameras (``c2w`` (n, 4, 4), OpenCV axes) and intrinsics ``K`` at the model's size;
     ``depth`` is in metres and ``trust`` 0, 1 or 2 per pixel (``settle``); ``scale`` is metres per
     model unit, ``sky`` the share of the picture that is sky (``settle.metres``) and ``started`` when
-    the conversion began (``time.monotonic``). Returns ``capture.json``."""
+    the conversion began (``time.monotonic``). ``moving``: each keyframe's mover mask (``movers.movers``), written
+    as ``movers/`` and counted in ``movers_share``; none, and the capture has neither. Returns ``capture.json``."""
     out.mkdir(parents=True, exist_ok=True)
     w, h = keyframe_video(video, out / "rgb.mp4", fps, idx, info, LONG_SIDE)
     mh, mw = depth.shape[1:]
     write_maps(out / "depth", np.clip(np.round(depth * 1000), 0, 65535).astype("<u2"), "gray16le")
     write_maps(out / "confidence", trust, "gray")
+    if moving is not None:
+        write_maps(out / "movers", np.stack(moving).astype(np.uint8) * 255, "gray")
     rows = ["timestamp, frame, x, y, z, qx, qy, qz, qw, fx, fy, cx, cy"]
     for k, i in enumerate(idx):
         c = scene["c2w"][k]
@@ -98,6 +105,9 @@ def write(out: Path, video: Path, info: Info, fps: float, idx: np.ndarray, scene
     meta = {"by": "depth model", "made_from": video.name, "model": model, "metric_model": metric_model,
             "keyframes": len(idx), "duration_s": info.duration, "video": [w, h], "depth": [mw, mh],
             "metres_per_unit": round(scale, 4), "reach_m": round(float(np.quantile(depth[trust > 0], 0.98)), 2),
-            "sky": round(sky, 4), "seconds": round(time.monotonic() - started, 1)}  # fmt: skip
+            "sky": round(sky, 4)}  # fmt: skip
+    if moving is not None:
+        meta["movers_share"] = round(movers.share(moving), 4)
+    meta["seconds"] = round(time.monotonic() - started, 1)
     (out / "capture.json").write_text(json.dumps(meta, indent=1))
     return meta

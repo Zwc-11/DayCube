@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import math
+import os
 import re
 import runpy
 import shutil
@@ -326,7 +327,7 @@ def test_a_video_becomes_a_capture_in_metres_with_up_and_depth(walked: tuple[Pat
     report = dataset.build(out, out.parent / "train", target=40, long_side=256, say=lambda _: None)
     assert report["check"]["ok"] is True and report["frames"] == len(order), why()
     assert list(meta) == ["by", "made_from", "model", "metric_model", "keyframes", "duration_s", "video", "depth",
-                          "metres_per_unit", "reach_m", "sky", "seconds"]  # fmt: skip
+                          "metres_per_unit", "reach_m", "sky", "movers_share", "seconds"]  # fmt: skip
     assert meta == json.loads((out / "capture.json").read_text()), why()
     assert (meta["by"], meta["made_from"], meta["model"], meta["metric_model"]) == (
         "depth model", "walk.mp4", run.MODEL, run.METRIC_MODEL), why()  # fmt: skip
@@ -409,6 +410,7 @@ def test_a_conversion_tells_its_steps_and_how_many_depth_windows_are_done(walked
         (run.STARTING, 0, 0),  # where the first window loads the models: no count, never "0 of N"
         *[(run.MEASURING, finished, windows) for finished in range(1, windows + 1)],  # after each window
         (run.SCALING, 0, 0),
+        (run.MOVING, 0, 0),
     ]  # fmt: skip
     # In words for a person: no step carries a number, a path or a model's name.
     assert all(name.replace(" ", "").isalpha() for name, _, _ in stand_in.steps)
@@ -421,6 +423,7 @@ def test_a_conversion_with_the_models_already_loaded_measures_from_its_first_win
         (run.READING, 0, 0),
         *[(run.MEASURING, finished, windows) for finished in range(windows + 1)],  # "0 of N" first, like the rest
         (run.SCALING, 0, 0),
+        (run.MOVING, 0, 0),
     ]  # nothing is started
 
 
@@ -788,18 +791,39 @@ class Call(NamedTuple):
 
 
 def run_serve(
-    monkeypatch: pytest.MonkeyPatch, folder: Path, requests: str, cuda: bool = True, *model: str, warm: str = ""
+    monkeypatch: pytest.MonkeyPatch,
+    folder: Path,
+    requests: str,
+    cuda: bool = True,
+    *model: str,
+    warm: str = "",
+    hub: Path | None = None,
+    offline: list[str | None] | None = None,
+    fails_offline: bool = False,
+    caller_offline: str | None = None,
 ) -> tuple[list[str], str, list[tuple[str, str]], list[Call]]:
     """``python poses.py --serve <folder>`` fed ``requests`` on its input, with stand-ins for the Depth Anything 3
     package and for torch (never the real ones). The stand-in model answers every picture with a depth map of its
     own number. ``model`` is the video model the command line names; ``warm`` is the ``--warm`` argument, if any.
     Returns what it printed on its output, what it printed on its error, the models it loaded with the device each
-    was moved to, and every inference it was asked for, in order."""
+    was moved to, and every inference it was asked for, in order. The hub's cache is ``hub`` (by default a folder with
+    no model in it, so that nothing of the machine's own is read); ``offline`` is given the value of ``HF_HUB_OFFLINE``
+    at each load; with ``fails_offline`` a load made offline raises, as the library does for a file the cache lacks;
+    ``caller_offline`` is the value the caller has given ``HF_HUB_OFFLINE`` before the command starts."""
     loaded: list[tuple[str, str]] = []
     calls: list[Call] = []
+    monkeypatch.setenv("HF_HUB_CACHE", str(hub if hub is not None else folder / "no-hub"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "unset")
+    monkeypatch.delenv("HF_HUB_OFFLINE")  # the process starts without it, and whatever serve sets is undone at the end
+    if caller_offline is not None:
+        monkeypatch.setenv("HF_HUB_OFFLINE", caller_offline)
 
     class Net:
         def __init__(self, name: str) -> None:
+            if offline is not None:
+                offline.append(os.environ.get("HF_HUB_OFFLINE"))
+            if fails_offline and os.environ.get("HF_HUB_OFFLINE") == "1":
+                raise OSError(f"{name} is not in the cache")
             self.name = name
 
         def to(self, device: str) -> Net:
@@ -861,6 +885,91 @@ def test_serve_loads_both_models_once_says_ready_and_answers_each_request_by_its
             2,
             2,
         )  # both loaded first
+
+
+def fill_hub(hub: Path, *names: str, weights: bool = True) -> Path:
+    """A Hugging Face cache with a snapshot of each model in ``names``: its ``config.json`` and, unless ``weights`` is
+    false (a download that was cut), a weights file. Returns ``hub``."""
+    for name in names:
+        snapshot = hub / f"models--{name.replace('/', '--')}" / "snapshots" / "0123abc"
+        snapshot.mkdir(parents=True)
+        (snapshot / "config.json").write_text("{}")
+        if weights:
+            (snapshot / "model.safetensors").write_bytes(b"\0")
+    return hub
+
+
+BOTH = (poses.VIDEO_MODEL, poses.METRIC_MODEL)
+
+
+def test_serve_loads_from_the_local_cache_only_when_both_models_are_in_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hub = fill_hub(tmp_path / "hub", *BOTH)
+    seen: list[str | None] = []
+    lines, errors, loaded, _ = run_serve(monkeypatch, tmp_path, "", hub=hub, offline=seen)
+    assert seen == ["1", "1"]  # set before the first load: the hub library reads it when it is imported
+    assert [name for name, _ in loaded] == list(BOTH) and lines[0].startswith("ready ")
+    assert "not asking the hub" in errors  # said on the error output, where the server's other lines go
+
+
+@pytest.mark.parametrize("cached", [(poses.VIDEO_MODEL,), (poses.METRIC_MODEL,), ()])
+def test_serve_goes_to_the_hub_as_before_when_a_model_is_not_cached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached: tuple[str, ...]
+) -> None:
+    seen: list[str | None] = []
+    _, errors, loaded, _ = run_serve(monkeypatch, tmp_path, "", hub=fill_hub(tmp_path / "hub", *cached), offline=seen)
+    assert seen == [None, None] and len(loaded) == 2 and errors == ""
+    assert "HF_HUB_OFFLINE" not in os.environ
+
+
+def test_serve_does_not_count_a_download_that_was_cut_as_cached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str | None] = []
+    run_serve(monkeypatch, tmp_path, "", hub=fill_hub(tmp_path / "hub", *BOTH, weights=False), offline=seen)
+    assert seen == [None, None]
+
+
+def test_serve_leaves_what_the_caller_set_for_the_hub_as_it_is(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hub = fill_hub(tmp_path / "hub", *BOTH)
+    seen: list[str | None] = []
+    _, errors, _, _ = run_serve(monkeypatch, tmp_path, "", hub=hub, offline=seen, caller_offline="0")
+    assert seen == ["0", "0"] and errors == ""  # cached, and the caller said online: online
+    seen.clear()
+    with pytest.raises(OSError, match="is not in the cache"):  # the caller's offline is theirs: no second try online
+        run_serve(monkeypatch, tmp_path, "", hub=hub, offline=seen, caller_offline="1", fails_offline=True)
+    assert seen == ["1"]
+
+
+def test_serve_that_made_the_hub_offline_asks_it_again_for_a_model_the_cache_cannot_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hub = fill_hub(tmp_path / "hub", *BOTH)
+    seen: list[str | None] = []
+    lines, errors, loaded, _ = run_serve(monkeypatch, tmp_path, "", hub=hub, offline=seen, fails_offline=True)
+    assert seen == ["1", None, None]  # the first load failed offline, was made again online, and the next is online
+    assert [name for name, _ in loaded] == list(BOTH) and lines[0].startswith("ready ")
+    assert "not loaded from the cache" in errors and "OSError" in errors and "trying the hub" in errors
+    assert "HF_HUB_OFFLINE" not in os.environ
+
+
+def test_the_hub_cache_is_found_as_the_library_does(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    assert poses.hub_cache() == tmp_path / "home" / ".cache" / "huggingface" / "hub"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    assert poses.hub_cache() == tmp_path / "xdg" / "huggingface" / "hub"
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    assert poses.hub_cache() == tmp_path / "hf" / "hub"
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(tmp_path / "old"))
+    assert poses.hub_cache() == tmp_path / "old"
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "new"))
+    assert poses.hub_cache() == tmp_path / "new"
+    fill_hub(tmp_path / "new", poses.VIDEO_MODEL)
+    assert poses.cached(poses.VIDEO_MODEL) and not poses.cached(poses.METRIC_MODEL)
 
 
 def test_serve_answers_a_request_that_fails_with_an_error_line_and_goes_on(
@@ -997,6 +1106,7 @@ def test_a_scan_loads_its_own_models_once_and_is_filed_with_its_3d(
         run.STARTING,
         run.MEASURING,
         run.SCALING,
+        run.MOVING,
         run.FILING,
         run.PREVIEW,
         *([run.MESH] if mesh.available() else []),
@@ -1006,6 +1116,8 @@ def test_a_scan_loads_its_own_models_once_and_is_filed_with_its_3d(
     assert counted == [(k, len(stand_in.windows)) for k in range(1, len(stand_in.windows) + 1)]
     assert all(total == 0 for name, _, total in steps if name != run.MEASURING)
     assert done["moment"].startswith("mo_scan_") and done["capture"]["keyframes"] == len(stand_in.keyframes())
+    kept = vault.day_path(done["day"]) / "moments" / done["moment"] / done["original"]
+    assert done["original"] == "original.mp4" and kept.read_bytes() == (tmp_path / "walk.mp4").read_bytes()  # a copy
     assert done["splat"]["status"] == "lidar" and done["splat"]["depth_by"] == "model"
     assert (done["mesh"] is None) == (not mesh.available())
     assert read_json(vault.day_path(done["day"]) / "moments" / done["moment"] / "scene.json")["splat"] == done["splat"]

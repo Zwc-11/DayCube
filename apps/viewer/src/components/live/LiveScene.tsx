@@ -1,9 +1,10 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import { OrbitControls } from '@react-three/drei';
-import { BufferAttribute, BufferGeometry, CanvasTexture, DoubleSide, Matrix4, MeshBasicMaterial, type PerspectiveCamera, SRGBColorSpace, Texture } from 'three';
+import { CanvasTexture, type PerspectiveCamera, SRGBColorSpace } from 'three';
 import { startView } from '../../lib/liveSheet';
 import type { LiveSheet, LiveSheets } from '../../lib/useLiveSheets';
+import { disposeSheetParts, sheetParts } from './sheetParts';
 
 /** The view's vertical field of view, degrees: a camera's usual. The first picture is shown at the width of the
  *  video's own, and the first sheet's start (``BACK_FRACTION``) leaves it room. */
@@ -45,22 +46,8 @@ const FlatPicture: React.FC<{ picture: HTMLCanvasElement }> = ({ picture }) => {
 
 /** One live frame: its sheet, textured with its picture, unlit and seen from both sides. */
 const SheetMesh: React.FC<{ live: LiveSheet }> = ({ live: { sheet, bitmap } }) => {
-  const parts = useMemo(() => {
-    const geometry = new BufferGeometry();
-    geometry.setAttribute('position', new BufferAttribute(sheet.positions, 3));
-    geometry.setAttribute('uv', new BufferAttribute(sheet.uvs, 2));
-    geometry.setIndex(new BufferAttribute(sheet.indices, 1));
-    const map = new Texture(bitmap);
-    map.flipY = false; // an ImageBitmap is not flipped on upload; the sheet's v counts down from the picture's top
-    map.colorSpace = SRGBColorSpace;
-    map.needsUpdate = true;
-    return { geometry, material: new MeshBasicMaterial({ map, side: DoubleSide }), matrix: new Matrix4().fromArray(sheet.placement) };
-  }, [sheet, bitmap]);
-  useEffect(() => () => {
-    parts.geometry.dispose();
-    parts.material.map?.dispose();
-    parts.material.dispose();
-  }, [parts]);
+  const parts = useMemo(() => sheetParts(sheet, bitmap), [sheet, bitmap]);
+  useEffect(() => () => disposeSheetParts(parts), [parts]);
   return <mesh geometry={parts.geometry} material={parts.material} matrix={parts.matrix} matrixAutoUpdate={false} />;
 };
 

@@ -39,11 +39,20 @@ def no_publish(stage: str) -> None:
     """For a caller that does not follow what is published."""
 
 
+def thin_step(width: int) -> int:
+    """Every how many pixels ``thin`` takes of a map ``width`` columns wide: 1, 2, 4... the first that leaves at most
+    ``LIVE_DEPTH_W`` columns."""
+    step = 1
+    while -(-width // step) > LIVE_DEPTH_W:
+        step *= 2
+    return step
+
+
 def thin(depth: np.ndarray) -> np.ndarray:
     """A depth map (h, w) as float16, halved while wider than ``LIVE_DEPTH_W`` by taking every other pixel (a mean
     would put depth between the two sides of a silhouette, where there is none). What is not a depth is 0."""
-    while depth.shape[1] > LIVE_DEPTH_W:
-        depth = depth[::2, ::2]
+    step = thin_step(depth.shape[1])
+    depth = depth[::step, ::step]
     return np.clip(np.nan_to_num(depth, nan=0.0, posinf=0.0, neginf=0.0), 0.0, F16_MAX).astype("<f2")
 
 

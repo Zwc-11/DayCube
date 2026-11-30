@@ -7,7 +7,7 @@ import ts from 'typescript';
 // the view shows, then by where the viewer looks), and where a world point lands in a frame's picture.
 const source = await readFile(new URL('../apps/viewer/src/lib/meshFrames.ts', import.meta.url), 'utf8');
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
-const { ACTIVE, PICTURE_FAR_M, PICTURE_NEAR_M, coveringFrames, nearestFrames, pictureMatrix } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
+const { ALPHA_MOVER, ALPHA_STILL, isMover, packMask, ACTIVE, PICTURE_FAR_M, PICTURE_NEAR_M, coveringFrames, nearestFrames, pictureMatrix } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
 
 const frame = (more) => ({ file: '000000.jpg', t: 0, position: [0, 0, 0], forward: [0, 0, -1], up: [0, 1, 0], fx: 1, fy: 1, cx: 0.5, cy: 0.5, ...more });
 /** A forward turned ``deg`` degrees about y from -z. */
@@ -134,4 +134,20 @@ test('with no points in view the covering frames are the nearest frames', () => 
   for (const count of [0, 2, ACTIVE]) {
     assert.deepEqual(coveringFrames([], frames, eye, looking, count), nearestFrames(frames, eye, looking, count));
   }
+});
+
+test("a frame's mover mask is packed into its picture's alpha, read at the nearest pixel from a smaller map; a set pixel does not cover the spot", () => {
+  // A 4 x 4 picture and a 2 x 2 mask (top-right set): each mask pixel is a 2 x 2 block of the picture.
+  const rgba = new Uint8ClampedArray(4 * 4 * 4).fill(77);
+  packMask(rgba, 4, 4, [0, 255, 0, 0], 2, 2);
+  const alpha = (x, y) => rgba[4 * (y * 4 + x) + 3];
+  for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) assert.equal(alpha(x, y), x >= 2 && y < 2 ? ALPHA_MOVER : ALPHA_STILL, `pixel ${x},${y}`);
+  assert.equal(rgba[0], 77); // the colours are left alone
+  // The per-pixel choice: of two frames at a spot, the one whose alpha is set there is not a candidate, so the other gives the colour.
+  const choose = (frames) => frames.find((f) => !isMover(f.alpha / 255))?.name ?? 'vertex';
+  assert.equal(choose([{ name: 'a', alpha: ALPHA_MOVER }, { name: 'b', alpha: ALPHA_STILL }]), 'b');
+  assert.equal(choose([{ name: 'a', alpha: ALPHA_STILL }, { name: 'b', alpha: ALPHA_STILL }]), 'a'); // no mask: covers as before
+  assert.equal(choose([{ name: 'a', alpha: ALPHA_MOVER }]), 'vertex'); // none covers: the vertex colour
+  assert.equal(isMover(1), false);
+  assert.equal(isMover(0), true);
 });

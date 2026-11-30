@@ -1,4 +1,4 @@
-import type { SceneMesh, SceneSplat } from '@daycube/api-client';
+import type { Job, SceneMesh, SceneSplat } from '@daycube/api-client';
 
 /**
  * What a scan's depth is called. A LiDAR measures it; a plain video's scan (``depth_by: 'model'`` in
@@ -61,4 +61,17 @@ export function imaginedBadge(paintedShare: number): string {
 export function imagineStatus(message: string): string {
   const counted = /(\d+) of (\d+)\s*$/.exec(message);
   return counted ? `Imagining… ${counted[1]} of ${counted[2]}` : 'Imagining…';
+}
+
+/**
+ * What a track job says over the 3D (docs/live.md), where the Live / Memory toggle will be: "Live replay · making it · 41%"; without a
+ * percentage until the job has one; "Live replay · waiting" while it is queued behind a scan; "Live replay failed: <why>" with the
+ * job's own words, which the API words for a person; and, with no job (``null``) for a scan that can have a track, "Live replay not made".
+ */
+export function trackStatus(job: Pick<Job, 'status' | 'message' | 'pct'> | null): string {
+  if (job === null) return 'Live replay not made';
+  if (job.status === 'failed') return `Live replay failed: ${job.message}`;
+  if (job.status === 'queued') return 'Live replay · waiting';
+  const pct = Math.round(job.pct ?? 0);
+  return pct > 0 ? `Live replay · making it · ${pct}%` : 'Live replay · making it';
 }

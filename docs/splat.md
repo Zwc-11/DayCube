@@ -181,11 +181,11 @@ and its depth is recorded as estimated by the model.
 A video can also be dropped on the viewer's window, on any page: the viewer sends the file to the API
 (`POST /videos`), follows the scan in a chip that names the step it is at (Reading the video, Starting the depth models
 while the first window loads them (not told when the models were loaded and ready before the drop: the first window is then
-Measuring depth 0 of N like the rest), Measuring depth with the windows done, Setting the scale, Filing it, Making the preview,
+Measuring depth 0 of N like the rest), Measuring depth with the windows done, Setting the scale, Finding what moves, Filing it, Making the preview,
 Building the world), and opens the new world
 on its place when it is done (it takes the first video of a drop, and later drops wait, one scan at a time). The copy is kept in `vault/inbox/videos` only
 while its job runs and is deleted when the job ends, whichever way it ends (the file you dropped is not touched; a
-process stopped mid-scan leaves its copy behind). It needs the depth model's environment, as the command does
+process stopped mid-scan leaves its copy behind); the moment keeps its own copy as `original.<ext>` ([live](live.md#the-track)). It needs the depth model's environment, as the command does
 (`uv sync --project services/poses`, below; in the Windows app, the **3D from video** pack, [desktop](desktop.md#gpu-packs)).
 The scan is also a row of the Worlds page ([worlds](world.md#viewer)).
 
@@ -338,7 +338,8 @@ Face (`DA3-BASE` 0.54 GB, `DA3METRIC-LARGE` 1.34 GB; `DA3-LARGE-1.1` is 1.64 GB)
   keyframes.
 - **No loop closure.** A window is laid on the one before and nothing ties the last to the first, so
   the scale and the path drift on a long video, and a place the camera comes back to is not found.
-- **Moving things are not handled.** Every step assumes a still scene.
+- **Moving things are left out of the memory layer, not removed from the pictures.** See "What moves" below. The mesh's frames are
+  whole pictures, each with its mover mask where it has one; the viewer must use it, else a walker is projected onto the wall behind them.
 - **A camera that does not move enough is refused.** Under 6 keyframes stops with a message, before
   a model runs: the camera has to move (a walk, a pan). A video with more motion than 120 steps gets
   keyframes further apart than a step.
@@ -375,6 +376,23 @@ how to make its video and run it.
 
 Not measured: anything on a GPU, a trained splat from such a capture, a phone's video, and a video
 longer than 87 s.
+
+### What moves (`ingest/videoscan/movers.py`)
+
+A pixel is a mover when views at least `MOVER_GAP_S` (1.0 s: a walker at about 1.4 m/s moves more than their 0.45 m
+shoulders) away look straight through the place it puts in the world; `settle.consensus` counts the same (`ahead` against `hit`)
+over the nearest views, which are near in time, so a slow walker agrees with them and survives. At least `MOVER_SHARE` (0.5, a
+majority) of the views that see the place, and at least `MOVER_MIN_VIEWS` (2, so that one view with a flying pixel cannot
+do it), look through it; the mask is grown by `MOVER_GROW` (2 px at 256 columns, `join.edges`' band). A person who stays the whole
+clip is not a mover. The masks are written as `capture/movers/NNNNNN.png` (255 = mover) and `movers_share` in `capture.json` and the scan's
+line. Where the folder is missing (a phone's scanner capture, a capture made before) there are no movers and nothing changes.
+
+- `dataset.py`: `lidar.ply`, `far.ply` and the pose check leave out mover pixels; `far.ply` (any capture's) also leaves out depth
+  edges (`join.edges >= join.EDGE`), the flying pixels seen as dark streaks.
+- `mesh.py`: fusion and the ground's views leave out mover pixels, and so does the held-out check.
+- `frames.py`: a picture of `mesh/frames` that saw a mover has `NNNNNN.mover.png` beside it (8-bit grey, 255 = mover, at the size of
+  the capture's mover map) and `"mover": "NNNNNN.mover.png"` in its `index.json` entry, for the viewer to leave that frame's colour out
+  where the mask is set. No mover pixel, or a capture without `movers/`: neither the file nor the field.
 
 ### The live world, the warm models and the timeline
 

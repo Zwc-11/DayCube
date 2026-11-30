@@ -7,8 +7,9 @@ training: the ground under the follow camera, and geometry for the world-model d
 
 About ``FUSE_PER_S`` depth maps a second are fused (medium or high confidence, within the depth's
 reach: ``max_depth_m`` for a scanner, ``reach_m`` of a depth model's capture, see
-``dataset.read_source``); others are kept back to check the result: the median distance from their
-points to the mesh.
+``dataset.read_source``, and not where the capture's ``movers/`` say something moved: a walker is not a surface);
+others are kept back to check the result: the median distance from their points to the mesh, which leaves out
+the movers too.
 
 A depth model's capture also gets a level ground plane where its frames saw ground that the fusion could
 not confirm (``ground``); a scanner's ground is measured and its mesh is left as fused.
@@ -110,6 +111,11 @@ def build(
     conf_dir = capture / "confidence"
     conf_paths = [conf_dir / f"{int(odo.frame[i]):06d}.png" for i in fused]
     confs = dataset.read_maps(conf_paths, "gray", "u1") if all(p.is_file() for p in conf_paths) else None
+    moving = dataset.read_movers(capture, [int(odo.frame[i]) for i in fused], depths.shape[1:])
+    if moving is not None:
+        depths = np.where(moving, 0, depths).astype(
+            depths.dtype
+        )  # no depth: not fused, and no frame vouches for ground there
     s = dw / width
 
     # Open3D's tensor TSDF (VoxelBlockGrid): its legacy ScalableTSDFVolume fused nothing at all
@@ -233,6 +239,9 @@ def _check(
     depths = dataset.read_maps([depth_of[int(odo.frame[i])] for i in held], "gray16le", "<u2")
     conf_paths = [capture / "confidence" / f"{int(odo.frame[i]):06d}.png" for i in held]
     confs = dataset.read_maps(conf_paths, "gray", "u1") if all(p.is_file() for p in conf_paths) else None
+    moving = dataset.read_movers(
+        capture, [int(odo.frame[i]) for i in held], depths.shape[1:]
+    )  # not the mesh's to match
     rng = np.random.default_rng(0)
     points = []
     for k, i in enumerate(held):
@@ -240,6 +249,8 @@ def _check(
         mask = (d > 0.2) & (d < reach_m)
         if confs is not None:
             mask &= confs[k] >= max(min_confidence, 2)
+        if moving is not None:
+            mask &= ~moving[k]
         pts = dataset.back_project(d, odo.K[i], odo.c2w[i], mask, s)
         if len(pts):
             points.append(pts[rng.choice(len(pts), min(400, len(pts)), replace=False)])

@@ -243,6 +243,9 @@ export interface MeshFrame {
   fy: number;
   cx: number;
   cy: number;
+  /** An 8-bit grey PNG beside the picture, 255 where the frame saw something that moved and 0 elsewhere, at the size of the
+   *  capture's mover map (smaller than the picture). Absent for a frame with no movers and for every scanner capture. */
+  mover?: string;
 }
 
 /** ``mesh/frames/index.json``, as a moment carries it: the pictures a mesh is coloured from, at most
@@ -285,6 +288,60 @@ export interface MomentImagined {
   painted_share: number;
   /** When it was made, ISO 8601. */
   made: string;
+}
+
+/** What a video scan's track is (``track`` of a moment, written next to its world): every frame at about ``fps``, with
+ *  depth, pose and a mask of what moved, for the viewer to draw at the video's own time. ``frames`` is ``frames.json``'s
+ *  URL; the frames' files are beside it (``TrackIndex``). Null on a moment that has none. */
+export interface MomentTrack {
+  /** ``track/frames.json``, as a URL. */
+  frames: string;
+  /** Frames a second the track was made at. */
+  fps: number;
+  /** How many frames it has. */
+  count: number;
+  /** The share of the scan's keyframe pixels that were marked as moving, from 0 to 1. */
+  movers_share: number;
+  /** How long the track took to make, in seconds. */
+  seconds: number;
+  /** The card or processor that made it. */
+  device: string;
+  /** The whole video the track's ``t`` count seconds into, as a URL: the moment keeps the video as it was dropped beside the
+   *  track. The moment's own video (``scene.video``, ``scene.preview``) of a dropped scan is its keyframes alone (``rgb.mp4``), whose time is
+   *  not the track's. Absent from a track made before the moment kept it. */
+  video?: string;
+}
+
+/** A file of a track frame: its ``file`` name in the track's folder (a live frame's is ``name``) and its size in samples
+ *  (a picture's pixels; a depth map's and a mask's columns and rows). */
+export interface TrackFile { file: string; w: number; h: number }
+
+/** One frame of a track (``track/frames.json``): the ``Live`` frame of ``videoscan/live.py`` plus a mask. ``K`` (3x3, rows) is
+ *  at the picture's size. ``c2w`` (4x4, rows) takes the camera, in OpenCV axes (x right, y down, z forward), into the frame
+ *  of ``splat/cameras.json``: the scan's own world, metres, y up, so a frame at a keyframe's time lands on that keyframe's
+ *  camera. ``depth`` is little-endian float16 metres along the camera's z (0 unknown); ``mask`` is one byte a pixel at the
+ *  depth's size (1 moved, 0 static). */
+export interface TrackFrame {
+  key: string;
+  index: number;
+  /** Seconds into the video. */
+  t: number;
+  keyframe: boolean;
+  K: number[][];
+  c2w: number[][];
+  image: TrackFile;
+  depth: TrackFile;
+  mask: TrackFile;
+}
+
+/** ``track/frames.json``. The frames are in time order. */
+export interface TrackIndex {
+  version: number;
+  stage: 'track';
+  fps: number;
+  /** How much past the viewer may show with the frame at the video's time, seconds. */
+  history_s: number;
+  frames: TrackFrame[];
 }
 
 /** Where a scan's camera was every few frames (world metres, y up), for following the walk in 3D. */
@@ -528,8 +585,21 @@ export class DaycubeClient {
       meshFrames: (data.mesh_frames ?? null) as MeshFramesIndex | null,
       /** Null until a model has painted what the video never saw; its files are URLs, as ``assetUrl`` makes them. */
       imagined: this.imagined(date, id, data.imagined),
+      /** Null until the video's frames have been made into a track; its ``frames`` is a URL, as ``assetUrl`` makes them. */
+      track: this.track(date, id, data.track),
+      /** Whether a track can be made for the scan (``track_possible``: a depth model's capture and its kept video), made or not. False from an API
+       *  that does not say, so that an older one shows nothing of it. */
+      trackPossible: data.track_possible === true,
       speech: (data.speech ?? null) as MomentSpeech | null,
     };
+  }
+  /** A moment's ``track`` with ``frames`` as a URL, by the rule of ``imagined``; null when it is absent or has no ``frames`` name. */
+  private track(date: string, id: string, data: unknown): MomentTrack | null {
+    if (!data || typeof data !== 'object' || typeof (data as MomentTrack).frames !== 'string') return null;
+    const made = data as MomentTrack;
+    const url = (ref: string) => (/^(\/|https?:)/.test(ref) ? ref : this.assetUrl(date, `moments/${id}/${ref}`));
+    const { video, ...rest } = made;
+    return { ...rest, frames: url(made.frames), ...(typeof video === 'string' && video ? { video: url(video) } : {}) };
   }
   /** A moment's ``imagined`` with its files as URLs: a file named in the moment's own folder (``imagined/points.bin``) is
    *  served from the vault; a path that starts with a slash, or a full URL, is used as it is. */
@@ -581,6 +651,12 @@ export class DaycubeClient {
       if (error instanceof ApiError && error.status === 404) return null;
       throw error;
     }
+  }
+  /** Queue the track of a scan again (`POST /moment/{id}/track?date=`): the one that failed is never made again until it is asked.
+   *  Answers the job, which `latestJob('track', id)` then finds. The moment is found by its `date`, as `moment` does. A 409 says the
+   *  scan has no video to make it from, or that its track is made. Needs the vault token. */
+  retryTrack(momentId: string, date: string) {
+    return this.request(`/moment/${encodeURIComponent(momentId)}/track?${new URLSearchParams({ date })}`, { method: 'POST' }) as Promise<{ job_id: string }>;
   }
   /** Poll a job to its end: `onUpdate` gets each snapshot, and the last one (complete or failed) is returned. */
   async followJob(id: string, onUpdate: (job: Job) => void, signal?: AbortSignal): Promise<Job> {

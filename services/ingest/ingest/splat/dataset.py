@@ -19,9 +19,15 @@ confidence is medium or high and the depth is in the LiDAR's reliable range (5.5
 the frame's pose, coloured from the frame, and merged on a voxel grid (the grid coarsens until at
 most ``max_points`` remain). Beyond that range ARKit's depth is its estimate rather than a LiDAR
 return (to 15 m, any confidence): a quarter of those pixels, on a 10 cm grid, seed the trees and
-walls the LiDAR cannot reach, so Brush does not have to grow them from nothing. Brush starts from
-these points instead of random splats, which is what lets a forward walk, with little parallax,
-train.
+walls the LiDAR cannot reach, so Brush does not have to grow them from nothing, but not the pixels at a
+depth step (``join.edges``): their depth is a blend of two surfaces, which seen from the side are dark streaks of
+points flying between them. Brush starts from these points instead of random splats, which is what lets a forward
+walk, with little parallax, train.
+
+**Movers.** A capture of a depth model has a ``movers/`` folder (``videoscan.movers``): 255 where a pixel is
+something that moved (a walker, kept at every place they stood, which is not a place). Those pixels are left out of
+the points, both tiers, and of the pose check. A capture without the folder (a LiDAR phone's, and any made before
+it) has no movers, and its points are what they were.
 
 **Check.** Points seen from one frame are projected into the next kept frame with that frame's
 pose and intrinsics; their colours must match the frame's far better than at a pose turned by
@@ -52,6 +58,7 @@ from pathlib import Path
 import numpy as np
 
 from ..moments.media import executable
+from ..videoscan.join import EDGE, edges
 
 DEPTH_W, DEPTH_H = 256, 192  # Stray Scanner's depth maps; any other capture's are read from its PNGs
 ASPECT_TOL = 0.02  # how far (relative) a capture's depth maps' aspect may differ from its video's
@@ -312,6 +319,23 @@ def frames_at(
     if found.sum() < len(picks) - 1:
         raise RuntimeError(f"{video.name}: {int(found.sum())} of {len(picks)} frames decoded")
     return out, found
+
+
+def read_movers(capture: Path, frames: list[int], shape: tuple[int, int]) -> np.ndarray | None:
+    """Where the capture's ``movers/NNNNNN.png`` says the pixels of ``frames`` (numbers, as the depth files are named)
+    moved: bool (n, h, w), ``shape`` being the depth maps' (h, w). None for a capture without the folder or the files:
+    no movers. A frame whose file is missing has none. Raises ValueError for maps of another size than the depth's."""
+    paths = [capture / "movers" / f"{frame:06d}.png" for frame in frames]
+    have = [p.is_file() for p in paths]
+    if not any(have):
+        return None
+    found = read_maps([p for p in paths if p.is_file()], "gray", "u1") > 0
+    if found.shape[1:] != tuple(shape):
+        raise ValueError(f"{capture.name}: its movers are {found.shape[2]}x{found.shape[1]} but its depth is "
+                         f"{shape[1]}x{shape[0]}; they must be the one size")  # fmt: skip
+    out = np.zeros((len(paths), *shape), bool)
+    out[have] = found
+    return out
 
 
 def read_maps(paths: list[Path], pix_fmt: str, dtype: str) -> np.ndarray:
@@ -617,6 +641,7 @@ def build(
         depth = read_maps([depth_of[int(odo.frame[picks[k]])] for k in with_depth], "gray16le", "<u2")
         conf_paths = [conf_dir / f"{int(odo.frame[picks[k]]):06d}.png" for k in with_depth]
         conf = read_maps(conf_paths, "gray", "u1") if all(p.is_file() for p in conf_paths) else None
+        moving = read_movers(capture, [int(odo.frame[picks[k]]) for k in with_depth], depth.shape[1:])
         rng = np.random.default_rng(0)
         # Frames about 0.9 s apart are compared: closer, a wrong pose barely moves anything.
         duration = float(odo.t[picks[-1]] - odo.t[picks[0]]) or 1.0
@@ -627,6 +652,8 @@ def build(
             mask = (d > 0.2) & (d < near_m)
             if conf is not None:
                 mask &= conf[j] >= min_confidence
+            if moving is not None:
+                mask &= ~moving[j]
             pts = back_project(d, odo.K[i], odo.c2w[i], mask, dw / width)
             v, u = np.nonzero(mask)
             col = small[k][v, u]
@@ -634,7 +661,9 @@ def build(
             colours.append(col)
             # ARKit marks most of what is past the LiDAR as low confidence: as seeds they only
             # need to be near, so any confidence will do.
-            beyond = (d >= near_m) & (d < far_m) & (rng.random(d.shape) < 0.25)
+            beyond = (d >= near_m) & (d < far_m) & (rng.random(d.shape) < 0.25) & (edges(d) < EDGE)
+            if moving is not None:
+                beyond &= ~moving[j]
             if beyond.any():
                 fv, fu = np.nonzero(beyond)
                 far.append(back_project(d, odo.K[i], odo.c2w[i], beyond, dw / width))
@@ -644,6 +673,8 @@ def build(
                 pick = np.sort(rng.choice(len(pts), min(3000, len(pts)), replace=False))
                 d_next = depth[j + gap].astype(np.float32) / 1000.0
                 good = (d_next > 0.2) & (d_next < near_m) & (conf[j + gap] >= 2 if conf is not None else True)
+                if moving is not None:
+                    good &= ~moving[j + gap]
                 samples.append({
                     "points": pts[pick], "u": u[pick], "v": v[pick], "z": d[v[pick], u[pick]], "colours": col[pick],
                     "K_from": odo.K[i], "c2w_from": odo.c2w[i],

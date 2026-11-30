@@ -1,7 +1,7 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { TOLERANCE, away, drawnAt, flatQuadsGlb, glb, halvesJpeg, srgb } from './fixtures/meshView';
+import { TOLERANCE, away, drawnAt, flatQuadsGlb, glb, greyPng, halvesJpeg, srgb } from './fixtures/meshView';
 
 // fixtures/phone-day, imported by scripts/start-api-test.mjs: home, a drive, a walk in a park with a
 // LiDAR scan, the drive back with a voice memo, upstairs at home.
@@ -349,6 +349,52 @@ test('a mesh with frames is coloured from the frames that saw each spot, not fro
   } finally {
     await restore();
   }
+});
+
+test("a frame's mover mask: where it is set the frame does not cover the spot, so the next frame's colour is drawn; with no mask the frame covers as before", async ({ page }) => {
+  test.setTimeout(120_000);
+  // The ground is 12 m square and dull. Frame 0 hangs 3 m up at x = 0 looking straight down (up in the picture is -z), flat red; frame 1 hangs 1.4 m beside it (it sees x from -0.1, not the still spot),
+  // flat blue. Both see the moved spot. The viewer is over frame 0, so frame 0 wins wherever it covers. Its mover mask is 16 x 16
+  // (the picture is 128 x 128): set at columns 9-12 and rows 1-4, which is u from 0.56 to 0.81 and v from 0.06 to 0.31: the ground from
+  // x = 0.19 to 0.94 and z from -1.31 to -0.56 (u = 0.5 + x / 3, v = 0.5 + z / 3: up in the picture is -z).
+  const red = [235, 40, 40];
+  const blue = [30, 90, 235];
+  const grey = new Uint8Array(16 * 16);
+  for (let row = 1; row <= 4; row++) for (let column = 9; column <= 12; column++) grey[row * 16 + column] = 255;
+  const mask = await greyPng(16, 16, grey);
+  const spots = { moved: [0.7, 0, -1], still: [-0.7, 0, -1], low: [0.7, 0, 1] };
+  const run = async (masked: boolean) => {
+    const pictures: Record<string, Buffer> = { '000000.jpg': await halvesJpeg(page, [red, red], 'rows'), '000001.jpg': await halvesJpeg(page, [blue, blue], 'rows') };
+    if (masked) pictures['000000.mover.png'] = mask;
+    const list = [{ ...overhead('000000.jpg', 1, [0, 3, 0]), ...(masked ? { mover: '000000.mover.png' } : {}) }, overhead('000001.jpg', 2, [1.4, 3, 0])];
+    const t = Array.from({ length: 100 }, (_, k) => k * 0.1);
+    const restore = await installMeshScan({
+      quads: [{ y: 0, x: [-6, 6], z: [-6, 6], colour: [0.3, 0.34, 0.3] }],
+      bounds: { min: [-6, 0, -6], max: [6, 3, 6] },
+      path: { t, position: t.map(() => [0, 12, 0]), forward: t.map(() => [0, -0.7071, -0.7071]) },
+      frames: { size: [128, 128], list, pictures },
+    });
+    try {
+      await page.goto('/?date=2026-10-21');
+      await page.getByRole('button', { name: /Outdoors/ }).first().click();
+      const stage = page.getByRole('main', { name: 'Diorama' });
+      await expect(stage.getByTestId('mesh-view')).toHaveAttribute('data-state', 'ready', { timeout: 30000 });
+      await page.evaluate(() => (window as any).__mesh.pin([0, 6, 0], [0, -1, 0], [0, 0, -1], 60));
+      const drawn = () => drawnAt(page, '[data-testid="scan-stage"] [data-testid="mesh-view"]', spots);
+      await expect.poll(async () => away((await drawn()).still, red), { timeout: 30000 }).toBeLessThan(TOLERANCE);
+      await expect.poll(() => page.evaluate(() => (window as any).__mesh.active as number[]), { timeout: 30000 }).toEqual([0, 1]);
+      await page.waitForTimeout(1500); // frame 1's picture too
+      return await drawn();
+    } finally {
+      await restore();
+    }
+  };
+  const without = await run(false);
+  expect(away(without.moved, red), `no mask: ${without.moved}`).toBeLessThan(TOLERANCE);
+  const withMask = await run(true);
+  expect(away(withMask.moved, blue), `masked: the moved spot takes frame 1's colour, drawn ${withMask.moved}`).toBeLessThan(TOLERANCE);
+  expect(away(withMask.still, red), `masked, a spot the mask leaves: ${withMask.still}`).toBeLessThan(TOLERANCE);
+  expect(away(withMask.low, red), `masked, a spot the mask leaves: ${withMask.low}`).toBeLessThan(TOLERANCE);
 });
 
 test('from above, frames far apart are both chosen for what the view shows, and a picture fades out toward its border', async ({ page }) => {

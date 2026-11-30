@@ -25,10 +25,12 @@ def edges(depth: np.ndarray) -> np.ndarray:
     return np.maximum(np.maximum(gx, np.roll(gx, 1, 1)), np.maximum(gy, np.roll(gy, 1, 0)))
 
 
-def lift(depth: np.ndarray, K: np.ndarray, c2w: np.ndarray) -> np.ndarray:
-    """Every pixel of one view as a world point (h, w, 3)."""
+def lift(depth: np.ndarray, K: np.ndarray, c2w: np.ndarray, step: int = 1) -> np.ndarray:
+    """Every pixel of one view as a world point (h, w, 3). ``depth`` may be a view's map taken at every
+    ``step``-th pixel (``depth[::step, ::step]``): each sample is lifted from the pixel it was taken at, so ``K``
+    stays the full map's."""
     h, w = depth.shape
-    u, v = np.meshgrid(np.arange(w, dtype=np.float64) + 0.5, np.arange(h, dtype=np.float64) + 0.5)
+    u, v = np.meshgrid(np.arange(w, dtype=np.float64) * step + 0.5, np.arange(h, dtype=np.float64) * step + 0.5)
     cam = np.stack([(u - K[0, 2]) / K[0, 0] * depth, (v - K[1, 2]) / K[1, 1] * depth, depth], -1)
     return cam @ c2w[:3, :3].T + c2w[:3, 3]
 
@@ -43,6 +45,18 @@ def solve(see: Look, pictures: np.ndarray) -> dict:
             "depth": np.asarray(answer["depth"], np.float32), "conf": np.asarray(answer["conf"], np.float32)}  # fmt: skip
 
 
+def depth_ratios(
+    mine: np.ndarray, conf: np.ndarray, theirs: np.ndarray, usable: np.ndarray | None = None
+) -> np.ndarray:
+    """The log of the ratio of the two depths a pair of views gives the same pixels: ``theirs`` over ``mine``,
+    where ``mine`` is above its own median confidence ``conf``, is away from silhouettes and both are depths;
+    and, with ``usable``, only where that is true."""
+    ok = (conf > np.median(conf)) & (edges(mine) < EDGE) & (mine > 1e-6) & (theirs > 1e-6)
+    if usable is not None:
+        ok &= usable
+    return np.log(theirs[ok] / mine[ok])
+
+
 def scale_between(win: dict, done: dict, a: int, m: int) -> float:
     """How many of the earlier window's units one of this window's is: the median, over the pixels of
     the ``m`` keyframes both hold (the earlier window's from its keyframe ``a``), of the ratio of the
@@ -50,11 +64,7 @@ def scale_between(win: dict, done: dict, a: int, m: int) -> float:
     fitted to the 3D points (Umeyama) is led by the far points, where depth is worst: on an 87 s
     recording against motion capture the path was 8 cm off over 21.5 m this way and 37 cm off with
     that fit."""
-    ratios = []
-    for j in range(m):
-        mine, theirs = win["depth"][j], done["depth"][a + j]
-        ok = (win["conf"][j] > np.median(win["conf"][j])) & (edges(mine) < EDGE) & (mine > 1e-6) & (theirs > 1e-6)
-        ratios.append(np.log(theirs[ok] / mine[ok]))
+    ratios = [depth_ratios(win["depth"][j], win["conf"][j], done["depth"][a + j]) for j in range(m)]
     return float(np.exp(np.median(np.concatenate(ratios))))
 
 

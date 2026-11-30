@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import numpy as np
 
 from .join import EDGE, Look, edges, lift
@@ -19,6 +21,7 @@ from .join import EDGE, Look, edges, lift
 METRIC_FOCAL = 300.0  # the DA3 metric model's depth is for this focal length (its README): metres = out * f / 300
 NEIGHBOURS = 6  # other views each view's depth is checked against
 CONF_QUANTILE = 0.15  # share of each view's least sure pixels left out
+SEEN_MIN = 100  # pixels two views must have in common for the spread of their disagreement to be read
 
 
 def metres(metric: Look, pictures: np.ndarray, scene: dict, count: int) -> tuple[float, dict[int, np.ndarray], float]:
@@ -99,12 +102,24 @@ def level(scene: dict, up: np.ndarray, scale: float) -> dict:
     return {**scene, "c2w": c2w, "depth": scene["depth"] * scale}
 
 
+def nearest(scene: dict, centre: np.ndarray, forward: np.ndarray, use: np.ndarray, near: int,
+            skip: int | None = None) -> list[int]:  # fmt: skip
+    """The views in ``use`` (but ``skip``) whose cameras stand closest to ``centre`` and look roughly the way
+    ``forward`` does: at most ``near`` of them, nearest first."""
+    c, f = scene["c2w"][:, :3, 3], scene["c2w"][:, :3, 2]
+    same_way = f[use] @ forward > 0
+    order = np.argsort(np.linalg.norm(c[use] - centre, axis=1) + np.where(same_way, 0, np.inf))
+    return [int(use[k]) for k in order if use[k] != skip and same_way[k]][:near]
+
+
 def neighbours(scene: dict, i: int, use: np.ndarray, near: int) -> list[int]:
     """The views in ``use`` that stand closest to view i and look roughly the same way."""
-    c, f = scene["c2w"][:, :3, 3], scene["c2w"][:, :3, 2]
-    same_way = f[use] @ f[i] > 0
-    order = np.argsort(np.linalg.norm(c[use] - c[i], axis=1) + np.where(same_way, 0, np.inf))
-    return [int(use[k]) for k in order if use[k] != i and same_way[k]][:near]
+    return nearest(scene, scene["c2w"][i, :3, 3], scene["c2w"][i, :3, 2], use, near, skip=i)
+
+
+def smooth_maps(scene: dict) -> list[np.ndarray]:
+    """Per view, where its depth is smooth: away from silhouettes (``join.edges``)."""
+    return [edges(d) < EDGE for d in scene["depth"]]
 
 
 def sample(image: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -123,6 +138,39 @@ def sample(image: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
     return top * (1 - fy) + bottom * fy
 
 
+class Sighting(NamedTuple):
+    """World points as view j sees them: where they land in its picture, how deep they are in its camera and how
+    deep it measured there."""
+
+    mx: np.ndarray  # where they land, in the coordinates ``sample`` reads (a pixel's centre is its integer coordinate)
+    my: np.ndarray
+    u: np.ndarray  # and in a model's (a pixel's corner is the integer)
+    v: np.ndarray
+    ds: np.ndarray  # the depth view j measured there
+    seen: np.ndarray  # view j has a measurement there, on smooth pixels, and the point is in front of its camera
+    rel: np.ndarray  # how much deeper the point is than that measurement, as a fraction of it: < 0, j looks past it
+    tol: float  # this pair's spread: 3 median absolute deviations of ``rel``, as a standard deviation's
+
+
+def sight(P: np.ndarray, scene: dict, j: int, smooth: list[np.ndarray]) -> Sighting | None:
+    """World points ``P`` (n, 3) as view j sees them (``Sighting``), or None when they share fewer than
+    ``SEEN_MIN`` pixels with it."""
+    Kj, cj = scene["K"][j], scene["c2w"][j]
+    to = np.linalg.inv(cj)
+    cam = P @ to[:3, :3].T + to[:3, 3]
+    z = np.maximum(cam[:, 2], 1e-9)
+    u, v = cam[:, 0] / z * Kj[0, 0] + Kj[0, 2], cam[:, 1] / z * Kj[1, 1] + Kj[1, 2]
+    mx, my = u - 0.5, v - 0.5  # pixel centres are at integer coordinates
+    ds = sample(scene["depth"][j], mx, my)
+    ok = sample(smooth[j], mx, my) > 0.99  # all four taps on smooth, in-picture pixels
+    seen = ok & (cam[:, 2] > 1e-6) & (ds > 0)
+    if seen.sum() < SEEN_MIN:
+        return None
+    rel = (z - ds) / np.maximum(ds, 1e-9)
+    tol = 3 * 1.4826 * np.median(np.abs(rel[seen] - np.median(rel[seen]))) + 1e-3
+    return Sighting(mx, my, u, v, ds, seen, rel, float(tol))
+
+
 def consensus(
     i: int, scene: dict, others: list[int], smooth: list[np.ndarray]
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -138,26 +186,20 @@ def consensus(
     hit, ahead = np.zeros(h * w, np.int16), np.zeros(h * w, np.int16)
     for j in others:
         Kj, cj = scene["K"][j], scene["c2w"][j]
-        to = np.linalg.inv(cj)
-        cam = P @ to[:3, :3].T + to[:3, 3]
-        z = np.maximum(cam[:, 2], 1e-9)
-        u, v = cam[:, 0] / z * Kj[0, 0] + Kj[0, 2], cam[:, 1] / z * Kj[1, 1] + Kj[1, 2]
-        mx, my = (u - 0.5).reshape(h, w), (v - 0.5).reshape(h, w)  # pixel centres are at integer coordinates
-        ds = sample(scene["depth"][j], mx, my).ravel()
-        ok = sample(smooth[j], mx, my).ravel() > 0.99  # all four taps on smooth, in-picture pixels
-        cs = sample(scene["conf"][j], mx, my).ravel()
-        seen = ok & (cam[:, 2] > 1e-6) & (ds > 0)
-        if seen.sum() < 100:
+        s = sight(P, scene, j, smooth)
+        if s is None:
             continue
-        rel = (z - ds) / np.maximum(ds, 1e-9)
-        tol = 3 * 1.4826 * np.median(np.abs(rel[seen] - np.median(rel[seen]))) + 1e-3
-        good = seen & (np.abs(rel) <= tol)
-        Q = np.stack([(u - Kj[0, 2]) / Kj[0, 0] * ds, (v - Kj[1, 2]) / Kj[1, 1] * ds, ds], 1) @ cj[:3, :3].T + cj[:3, 3]
+        cs = sample(scene["conf"][j], s.mx, s.my)
+        good = s.seen & (np.abs(s.rel) <= s.tol)
+        Q = (
+            np.stack([(s.u - Kj[0, 2]) / Kj[0, 0] * s.ds, (s.v - Kj[1, 2]) / Kj[1, 1] * s.ds, s.ds], 1) @ cj[:3, :3].T
+            + cj[:3, 3]
+        )
         zi = Q @ back[2, :3] + back[2, 3]  # the depth view j proposes for this pixel of view i
         num[good] += cs[good] * zi[good]
         den[good] += cs[good]
         hit += good
-        ahead += seen & (rel < -tol)
+        ahead += s.seen & (s.rel < -s.tol)
     return (num / den).reshape(h, w).astype(np.float32), hit.reshape(h, w), ahead.reshape(h, w)
 
 
@@ -167,7 +209,7 @@ def settle(scene: dict, sky: dict[int, np.ndarray]) -> tuple[np.ndarray, np.ndar
     unsure pixel, a silhouette, one other views look through, and sky)."""
     n = len(scene["c2w"])
     use = np.arange(n)
-    smooth = [edges(d) < EDGE for d in scene["depth"]]
+    smooth = smooth_maps(scene)
     depth, trust = np.zeros_like(scene["depth"]), np.zeros(scene["depth"].shape, np.uint8)
     for i in range(n):
         d, hit, ahead = consensus(i, scene, neighbours(scene, i, use, NEIGHBOURS), smooth)

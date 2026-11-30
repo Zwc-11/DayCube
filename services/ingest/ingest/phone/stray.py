@@ -252,13 +252,13 @@ def camera_path(scan: Scan) -> list[dict]:
 
 
 def keep_capture(files: dict[str, Path], target: Path) -> dict | None:
-    """The capture's depth, confidence and poses copied beside the moment, so it can be fused or
+    """The capture's depth, confidence, movers and poses copied beside the moment, so it can be fused or
     trained into 3D later (ingest/splat) without the original folder. None without depth."""
     depth = files.get("depth")
     if depth is None or not depth.is_dir():
         return None
     target.mkdir(parents=True, exist_ok=True)
-    for name in ("depth", "confidence"):
+    for name in ("depth", "confidence", "movers"):  # movers: what moved, from a depth model's capture (``videoscan``)
         source = depth.parent / name if name != "depth" else depth
         if source.is_dir():
             shutil.copytree(source, target / name, dirs_exist_ok=True)

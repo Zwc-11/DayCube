@@ -1,5 +1,6 @@
-"""Jobs: bring a day's search records up to date, scan a dropped video (``api.videos``), or paint what the video
-never saw (``ingest.imagined``), in the background; and follow one."""
+"""Jobs: bring a day's search records up to date, scan a dropped video (``api.videos``), make its video play in its 3D
+(``ingest.videoscan.trackjob``), or paint what the video never saw (``ingest.imagined``), in the background; and follow
+one."""
 
 from __future__ import annotations
 
@@ -33,12 +34,17 @@ router = APIRouter()
 MAX_JOBS = 100
 ACTIVE, FINISHED = {"queued", "running"}, {"complete", "failed"}
 Step = Callable[[str, int, int], None]  # ``step(name, done, total)``: which step a scan is at; 0 total, no count
-Work = Callable[[str, Step], Record]  # ``work(job_id, step)``: a scan or a painting, telling its steps
-# ``imagine(step, stopped, preempted)``: a painting (``ingest.imagined.job``), which asks ``stopped()`` as it goes.
+Work = Callable[[str, Step], Record]  # ``work(job_id, step)``: a scan, a track or a painting, telling its steps
+# ``imagine(step, stopped, preempted)``: a painting (``ingest.imagined.job``), which asks ``stopped()`` as it goes. A track
+# (``ingest.videoscan.trackjob``) is the same call.
 Imagine = Callable[[Step, Callable[[], bool], int], Record]
-VIDEO, IMAGINE = 0, 1  # what waiting work is ranked by, the lower first: a scan goes before any painting
+# What waiting work is ranked by, the lower first: every scan goes before any track, and every track before any painting.
+# A track needs the depth models, which a painting takes off the card (``imagined.job``).
+VIDEO, TRACK, IMAGINE = 0, 1, 2
+RANK = {"video": VIDEO, "track": TRACK, "imagine": IMAGINE}
 WORDS = {  # what the log says and what the job says (a failure that is not meant for people) when work fails
     "video": ("Video scan failed", "The video could not be scanned"),
+    "track": ("Track failed", "The video could not be made to play with its 3D"),
     "imagine": ("Imagining failed", "What the video did not see could not be imagined"),
 }
 WAITING = "Waiting for the video that was dropped"  # a painting that gave way
@@ -169,6 +175,23 @@ class Jobs:
         )
         return job_id
 
+    def admit_track(self, date: str, moment: str, track: Imagine) -> str:
+        """The track of the scan ``moment`` of ``date`` (its video playing in its 3D): the job already queued or running
+        for the moment, else a new one, which waits behind every scan and before every painting. ``track(step, stopped,
+        preempted)`` is the work, as ``admit_imagine``'s: ``stopped()`` turns true while a video waits, and the work then
+        raises ``Preempted``: the job is queued again, behind that scan, with its ``preempted`` one more. Its ``result``
+        is what ``track`` returns."""
+        with self.lock:
+            for key, job in self.jobs.items():
+                if job["kind"] == "track" and job["moment"] == moment and job["status"] in ACTIVE:
+                    return key
+            job_id = self.register("track", date, moment=moment, preempted=0)
+            self.start()
+        self.work.put(
+            (TRACK, next(self.order), job_id, lambda key, step: track(step, self.dropped, self.preempted(key)))
+        )
+        return job_id
+
     def start(self) -> None:
         """The thread that does the work, one at a time, begun once (``self.lock`` held)."""
         if self.worker is None:
@@ -220,12 +243,12 @@ class Jobs:
             )
 
     def preempted(self, job_id: str) -> int:
-        """How many times the painting ``job_id`` gave way to a video."""
+        """How many times the track or painting ``job_id`` gave way to a video."""
         with self.lock:
             return int(self.jobs[job_id]["preempted"])
 
     def latest(self, kind: str, moment: str) -> Record | None:
-        """The newest job of this ``kind`` for the scan ``moment`` (paintings carry one), or None."""
+        """The newest job of this ``kind`` for the scan ``moment`` (tracks and paintings carry one), or None."""
         with self.lock:
             found = next(
                 (
@@ -273,7 +296,7 @@ class Jobs:
             self.update(job_id, message=name, total=0)
 
     def run_work(self, job_id: str, work: Work) -> None:
-        """A scan or a painting, to its end. A painting that gives way to a video is queued again. A job that was
+        """A scan, a track or a painting, to its end. A track or a painting that gives way to a video is queued again. A job that was
         cancelled while it waited its turn (``cancel``) is not run, whether or not the registry has let it go since."""
         with self.lock:
             job = self.jobs.get(job_id)
@@ -287,7 +310,7 @@ class Jobs:
             with self.lock:
                 job = self.jobs[job_id]
                 job.update(status="queued", message=WAITING, pct=0, total=0, preempted=job["preempted"] + 1)
-            self.work.put((IMAGINE, next(self.order), job_id, work))
+            self.work.put((RANK[job["kind"]], next(self.order), job_id, work))
         except (RuntimeError, ValueError) as error:  # worded for a person (``videoscan.run``, ``splat.run``)
             self.update(job_id, status="failed", message=str(error))
         except Exception:

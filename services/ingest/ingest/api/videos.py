@@ -1,6 +1,8 @@
 """A video dropped on the viewer: kept in the vault's inbox while it is scanned into a world, then
 removed. The scan is a job (``api.jobs``), followed at ``GET /jobs/{id}``; what it has seen so far is at
-``/jobs/{id}/live`` (``api.live``). Each scan leaves a line in ``vault/logs/scans.jsonl``: its timeline."""
+``/jobs/{id}/live`` (``api.live``). Each scan leaves a line in ``vault/logs/scans.jsonl``: its timeline. The video is
+copied into its moment first (``videoscan.original``: the moment keeps it as it was recorded), and a second job, the
+track (``videoscan.trackjob``), makes it play in the world's 3D; its line in the log is its own."""
 
 from __future__ import annotations
 
@@ -20,11 +22,13 @@ from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from ..imagined import Preempted
 from ..imagined import job as imagined
 from ..store import LifeStore
 from ..vault import Record, Vault
 from ..videoscan.live import Live
 from ..videoscan.warm import Depth
+from .days import SAFE_ID
 from .deps import AUTHORIZED, TheDepths, TheStore, TheVault
 from .jobs import Jobs, Step, TheJobs
 
@@ -34,6 +38,7 @@ MAX_BYTES = 8 * 1024**3  # the most the phone receiver takes of one file
 NAME_MAX = 128  # and of a file's name
 UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 LIVE = "live"  # the folder in the copy's own that holds the scan's live view (``videoscan.live``)
+NO_MOMENT = "No such moment"  # what ``make_track`` says of a moment, or a day, that is not in the vault
 SCANS = Path("logs") / "scans.jsonl"  # a line a scan: its timeline (docs/splat.md); ``api.live`` adds the viewer's
 
 
@@ -97,6 +102,46 @@ def stamped(jobs: Jobs, job_id: str, depth: Depth | None) -> Callable[[str], Non
     return told
 
 
+def track_later(vault: Vault, jobs: Jobs, depth: Depth | None, day: str, moment: str) -> str | None:
+    """Queue the track of the world ``moment`` of ``day`` (``videoscan.trackjob``): behind every scan waiting and before any
+    painting; the job already queued or running for it, if there is one. Returns the job's id, or None where the scan has no
+    video to make one with (``trackjob.wanted``) or the registry holds too many active jobs. A scan is done whatever this
+    does; ``POST /moment/{id}/track`` asks for it again, as a track that failed is never made again until it is asked."""
+    from ..videoscan import trackjob  # the track's code loads with the first video, as the scan's
+
+    if not trackjob.wanted(vault.day_path(day) / "moments" / moment):
+        return None
+    try:
+        return jobs.admit_track(day, moment, partial(tracked, vault, depth, day, moment))
+    except HTTPException:
+        log.warning("%s has no track: the registry holds too many active jobs", moment)
+        return None
+
+
+def tracked(vault: Vault, depth: Depth | None, day: str, moment: str, step: Step, stopped: Callable[[], bool],
+            preempted: int) -> Record:  # fmt: skip
+    """The track job's work (``trackjob.make``) with its line written to ``SCANS`` whichever way it ends, except by
+    giving way to a dropped video (``Preempted``: it is queued again, and its line is the run that ends)."""
+    from ..videoscan import trackjob
+
+    line: Record = {"at": datetime.now(UTC).isoformat(), "moment": moment, "kind": "track", "status": "failed",
+                    "preempted": preempted}  # fmt: skip
+    try:
+        result = trackjob.make(vault, depth, day, moment, step, stopped, preempted)
+        line |= {"status": "complete", "frames": result["count"], "fps": result["fps"], "seconds": result["seconds"],
+                 "device": result["device"], "movers_share": result["movers_share"]}  # fmt: skip
+        return result
+    except Preempted:
+        line = {}
+        raise
+    finally:
+        if line:
+            try:
+                vault.append_lines(vault.root / SCANS, [line])
+            except OSError:
+                log.exception("Writing %s failed", SCANS)  # the log never stops a track
+
+
 def paint_later(vault: Vault, jobs: Jobs, depth: Depth | None, day: str, moment: str) -> None:
     """Queue the painting of what the new world never saw (``ingest.imagined``): behind every scan waiting, and only
     where the painter pack is installed and the depth models run on a GPU. The scan is done, whatever this does."""
@@ -117,12 +162,14 @@ def timed(vault: Vault, store: LifeStore, jobs: Jobs, depth: Depth | None, job_i
         done = scan(vault, store, folder, video, step, depth, live)
         capture = done["capture"]
         jobs.stamp(job_id, "complete_ms")
+        track_later(vault, jobs, depth, done["day"], done["moment"])  # before the painting: it needs the models
         paint_later(vault, jobs, depth, done["day"], done["moment"])
         return {"day": done["day"], "moment": done["moment"]}
     finally:
         timeline = jobs.close_timeline(job_id)
         line = {"at": datetime.now(UTC).isoformat(), "name": video.name, "video_s": capture.get("duration_s"),
-                "keyframes": capture.get("keyframes"), "timeline": timeline, "device": timeline.get("device"),
+                "keyframes": capture.get("keyframes"), "movers_share": capture.get("movers_share"),
+                "timeline": timeline, "device": timeline.get("device"),
                 "status": "complete" if "complete_ms" in timeline else "failed"}  # fmt: skip
         try:
             vault.append_lines(vault.root / SCANS, [line])
@@ -168,4 +215,34 @@ async def drop_video(
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)  # a refused or broken upload leaves nothing behind
         raise
+    return {"job_id": job_id}
+
+
+@router.post("/moment/{moment_id}/track", dependencies=AUTHORIZED, status_code=202)
+def make_track(
+    moment_id: str, vault: TheVault, jobs: TheJobs, depths: TheDepths, date: Annotated[str, Query()]
+) -> Record:
+    """Queue the track of a scan whose track is not made (``track_later``), as when it was scanned: the job already queued
+    or running for it, if there is one, so that two askers follow one job. The moment is found as ``GET /moment/{id}``
+    does, by its ``date``. This is the only way back from a track that failed (the depth models stopped, say): it is not
+    queued again by a start or by a failure, which would spend the card at each start where the models cannot run. 404
+    for no such moment, 409 for a scan with no video kept to make it from, and for one whose track is made. Answers the
+    ``job_id``, which ``GET /jobs/{id}`` follows."""
+    from ..videoscan import trackjob
+
+    if not SAFE_ID.fullmatch(moment_id):
+        raise ValueError("Invalid moment id")
+    try:
+        folder = vault.day_path(date) / "moments" / moment_id
+    except FileNotFoundError:
+        raise HTTPException(404, NO_MOMENT) from None
+    if not (folder / "scene.json").is_file():
+        raise HTTPException(404, NO_MOMENT)
+    if not trackjob.wanted(folder):
+        raise HTTPException(409, "This scan has no video to play with")
+    if trackjob.has_track(folder):
+        raise HTTPException(409, "The track is already made")
+    job_id = track_later(vault, jobs, depths.ensure(), date, moment_id)
+    if job_id is None:
+        raise HTTPException(429, "Too many active jobs")
     return {"job_id": job_id}

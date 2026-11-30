@@ -1,7 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { SplatCameras } from '@daycube/api-client';
+import type { SplatCameras, TrackIndex } from '@daycube/api-client';
 import { SceneResources } from '../../lib/sceneResources';
 import { createCameraPose, poseAt, type CameraPose } from '../../lib/cameraPose';
+import { LIVE_STAND, trackHeadings, trackPoseAt } from '../../lib/trackPlayer';
+import { FIRST_HEADING, type Bounds, type Heading, smoothedHeading, standView } from '../../lib/meshStand';
+import { TrackLayer, type TrackHost, type TrackProp } from '../live/TrackLayer';
 export { poseAt } from '../../lib/cameraPose';
 import {
   type Budget,
@@ -62,10 +65,17 @@ interface SplatViewProps {
   following: boolean;
   onLookAround: () => void;
   label: string;
+  /** The moment's track, when the view is to draw it (``TrackLayer``): in Live, drawn at the video's time, and followed by the
+   * camera in place of the keyframes' path. */
+  track?: TrackProp;
 }
 
 type Live = {
   pose: CameraPose;
+  /** The heading the Live stand last took (``smoothedHeading``), kept for when no heading can be had. */
+  heading: Heading;
+  /** The three.js scene the track's layer is added to: drawn after the splats, over them (``scene`` below is the splat budget's). */
+  threeScene: import('three').Scene;
   camera: import('three').PerspectiveCamera;
   controls: { target: import('three').Vector3; update: () => void };
   /** Keep drawing for a while: something changed. */
@@ -84,13 +94,23 @@ type Live = {
   scene?: { splats: number; lod: boolean };
 };
 
-/** The camera where the phone was at ``t``, looking where it looked, kept level. The orbit
- * controls aim the camera at their target every frame, so the target moves with it. */
-export function follow(v: Live, cameras: SplatCameras, t: number): void {
-  const pose = poseAt(cameras, t, v.pose);
-  const [x, y, z] = pose.position;
-  v.camera.position.set(x, y, z);
-  v.controls.target.set(x + pose.forward[0] * 3, y + pose.forward[1] * 3, z + pose.forward[2] * 3);
+/** The camera where the phone was at ``t``, looking where it looked, kept level: by the keyframes' path, or, given the
+ * ``track``, at the Live stand (``LIVE_STAND``: behind the track's pose at ``t`` and above it, looking ahead of it, as the mesh
+ * view's "Behind"). The orbit controls aim the camera at their target every frame, so the target moves with it. */
+export function follow(v: Live, cameras: SplatCameras, t: number, track: TrackIndex | null = null, bounds: Bounds | null = null): void {
+  if (track) {
+    const pose = trackPoseAt(track.frames, t, v.pose);
+    const { times, forwards } = trackHeadings(track.frames);
+    v.heading = smoothedHeading(times, forwards, t, v.heading);
+    const view = standView(LIVE_STAND, pose.position, pose.forward, v.heading, bounds);
+    v.camera.position.set(...view.position);
+    v.controls.target.set(...view.target);
+  } else {
+    const pose = poseAt(cameras, t, v.pose);
+    const [x, y, z] = pose.position;
+    v.camera.position.set(x, y, z);
+    v.controls.target.set(x + pose.forward[0] * 3, y + pose.forward[1] * 3, z + pose.forward[2] * 3);
+  }
   v.controls.update();
   v.touch();
 }
@@ -102,16 +122,20 @@ function gpuHint(gpu: GpuInfo): string {
   return `${drawn} On a laptop with an NVIDIA GPU, set this browser to High performance: Windows Settings › System › Display › Graphics.`;
 }
 
-const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, following, onLookAround, label }) => {
+const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, following, onLookAround, label, track }) => {
   const root = useRef<HTMLDivElement>(null);
   const live = useRef<Live | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [progress, setProgress] = useState(0);
   const [quality, setQuality] = useState<{ gpu: GpuInfo; budget: Budget } | null>(null);
+  const [host, setHost] = useState<TrackHost | null>(null);
   const followRef = useRef(following);
   followRef.current = following;
   const clockRef = useRef(clock);
   clockRef.current = clock;
+  // The camera follows the track's frames in Live, and the keyframes' path otherwise.
+  const trackRef = useRef<TrackIndex | null>(null);
+  trackRef.current = track?.live ? track.index : null;
 
   useEffect(() => {
     let alive = true;
@@ -144,6 +168,14 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
       el.appendChild(renderer.domElement);
       const scene = new THREE.Scene();
       scene.background = new THREE.Color('#0b0c0e');
+      // The track's sheets are drawn in a pass of their own, over the splats (see ``TrackLayer``): the memory layer's blurred
+      // walkers and its splats nearer than the live frame's depth would otherwise hide the live frame, which is the picture to see.
+      // This makes the current moment win over the memory layer, as in the reference, whatever the depths say. Measured on a real
+      // 23.5 s walk (22 in-between track frames against the nearest keyframe): the live depth differs from the memory's by a median 6.8 %
+      // (the depth model's own error), with a signed bias of +1.6 %, but 10 % of the frames are 30 % or more off: with depth testing
+      // the memory's splats hid the sheet over its whole footprint. Acceptable for now; a depth fit per frame would make depth testing usable.
+      const overlay = new THREE.Scene();
+      renderer.autoClear = false; // the scene's background clears the first pass; the second keeps its colours
       let loading = true; // drawn every frame until the scene is in
       let drawUntil = 0;
       const touch = (ms = DRAW_TAIL_MS) => {
@@ -167,8 +199,9 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
       controls.target.set(at[0], at[1], at[2]);
       controls.update();
       controls.addEventListener('change', () => touch());
-      const v: Live = { camera, controls, touch, frames: 0, pose: createCameraPose(), gpu, budget, timed: Boolean(timer), frameMs: [], stalls: [] };
+      const v: Live = { camera, controls, touch, threeScene: overlay, frames: 0, pose: createCameraPose(), heading: FIRST_HEADING, gpu, budget, timed: Boolean(timer), frameMs: [], stalls: [] };
       live.current = v;
+      setHost({ scene: overlay, touch });
       // A new budget shows in the next frame drawn anyway; it does not draw one itself, so the
       // view still rests when still.
       const apply = (next: Budget) => {
@@ -194,6 +227,7 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
       let splats = loaded.mesh;
       scene.add(splats);
       let lastT = Number.NaN;
+      let lastTrack: TrackIndex | null = null;
       // Each drawn frame's GPU time (timer query), else the interval since the frame before when
       // that one was drawn too. Every half second their median proposes a budget; it is taken when
       // the next half second proposes the same direction (each change has Spark choose and upload
@@ -227,9 +261,10 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
         const read = clockRef.current;
         if (cameras && followRef.current && read) {
           const at = read();
-          if (at !== lastT) {
-            lastT = at;
-            follow(v, cameras, at);
+          const source = trackRef.current;
+          if (at !== lastT || source !== lastTrack) {
+            [lastT, lastTrack] = [at, source];
+            follow(v, cameras, at, source, bounds);
           }
         } else lastT = Number.NaN;
         if (!loading && now > drawUntil) {
@@ -238,6 +273,8 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
         }
         timer?.begin();
         renderer.render(scene, camera);
+        renderer.clearDepth();
+        renderer.render(overlay, camera);
         timer?.end();
         v.frames++;
         lastFrameAt = performance.now();
@@ -298,21 +335,26 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
       console.warn('The splat scene did not load:', error);
       resources.dispose();
       live.current = null;
-      if (alive) setState('failed');
+      if (alive) {
+        setState('failed');
+        setHost(null);
+      }
     });
     return () => {
       alive = false;
       live.current = null;
       resources.dispose();
+      setHost(null);
     };
   }, [url, cameras, bounds]);
 
   // Following without a clock: the camera moves when ``t`` does.
+  const source = track?.live ? track.index : null;
   useEffect(() => {
     const v = live.current;
     if (!v || !cameras || !following || state !== 'ready' || clock) return;
-    follow(v, cameras, t);
-  }, [t, following, cameras, state, clock]);
+    follow(v, cameras, t, source, bounds);
+  }, [t, following, cameras, bounds, state, clock, source]);
 
   return (
     <div className="splat" aria-label={label} role="img">
@@ -334,6 +376,7 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
           {budgetLabel(quality.gpu, quality.budget)}
         </div>
       )}
+      {track && <TrackLayer host={host} {...track} />}
     </div>
   );
 };

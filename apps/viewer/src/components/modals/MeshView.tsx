@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { MeshFramesIndex, SplatCameras } from '@daycube/api-client';
+import type { MeshFramesIndex, SplatCameras, TrackIndex } from '@daycube/api-client';
 import { SceneResources, disposeMaterials, disposeObject } from '../../lib/sceneResources';
 import { DRAW_TAIL_MS } from './SplatView';
 import { createCameraPose, poseAt, type CameraPose } from '../../lib/cameraPose';
+import { trackHeadings, trackPoseAt } from '../../lib/trackPlayer';
+import { TrackLayer, type TrackHost, type TrackProp } from '../live/TrackLayer';
 import type { FrameTexturing } from '../../lib/frameTexturing';
 import { type ImaginedLayer, loadImaginedLayer } from '../../lib/imaginedLayer';
 import type { Vec3 } from '../../lib/meshFrames';
@@ -18,7 +20,8 @@ import { ImaginedBar, type ImaginedProp } from './ImaginedBar';
  * as in the splat view, standing on the phone, behind it or above it (``lib/meshStand.ts``; behind and
  * above mark the phone and the path walked); dragging looks around. When a model has painted what the
  * video never saw, that is drawn over the mesh as its Imagined layer, under the real picture
- * (``lib/imaginedLayer.ts``), with its badge, a switch and the fly-through (``ImaginedBar``). three.js and
+ * (``lib/imaginedLayer.ts``), with its badge, a switch and the fly-through (``ImaginedBar``). In Live, the moment's
+ * track is drawn over all of that, in a pass of its own (``TrackLayer``; see ``overlay`` below). three.js and
  * its glTF loader load only when the mesh view opens.
  */
 
@@ -40,12 +43,18 @@ interface MeshViewProps {
   imagined?: ImaginedProp;
   onLookAround: () => void;
   label: string;
+  /** The moment's track, when the view is to draw it (``TrackLayer``): in Live, drawn at the video's time, and followed by the
+   * camera in place of the keyframes' path. */
+  track?: TrackProp;
 }
 
 type Live = {
   /** The end-to-end tests hold the camera still (``pin``): following and the controls leave it. */
   pinned: boolean;
+  /** The mesh, the Imagined layer and the frame texturing's scene: all that picking or raycasting would see. */
   scene: import('three').Scene;
+  /** What is drawn over ``scene`` with the depth cleared between: the track's sheets and the phone's marker and path. */
+  overlay: import('three').Scene;
   pose: CameraPose;
   camera: import('three').PerspectiveCamera;
   controls: { target: import('three').Vector3; update: () => void; enabled: boolean };
@@ -69,12 +78,17 @@ type Live = {
  * and path while standing off the phone (and once more when the stand goes back to it, to hide them). */
 const tracks = (v: Live, stand: Stand, following: boolean): boolean => following || stand !== 'camera' || v.stand !== 'camera';
 
-/** The phone's pose at ``t`` seconds applied: to the trail always, to the camera while ``following``. */
-function follow(v: Live, cameras: SplatCameras, bounds: Bounds | null, t: number, stand: Stand, following: boolean): void {
+/** The phone's pose at ``t`` seconds applied: to the trail always, to the camera while ``following``. The pose is the
+ * keyframes' path's, or the ``track``'s frames' when given. */
+function follow(v: Live, cameras: SplatCameras, bounds: Bounds | null, t: number, stand: Stand, following: boolean, track: TrackIndex | null): void {
   v.stand = stand;
-  const pose = poseAt(cameras, t, v.pose);
+  const pose = track ? trackPoseAt(track.frames, t, v.pose) : poseAt(cameras, t, v.pose);
   // The camera on the phone is exactly where the phone was; behind and above stand by its smoothed heading.
-  if (stand !== 'camera') v.heading = smoothedHeading(cameras.t, cameras.forward, t, v.heading);
+  if (stand !== 'camera') {
+    // The heading is the one of the path the pose is of: the track's frames' in Live, the keyframes' otherwise.
+    const path = track ? trackHeadings(track.frames) : { times: cameras.t, forwards: cameras.forward };
+    v.heading = smoothedHeading(path.times, path.forwards, t, v.heading);
+  }
   if (v.trail) {
     v.trail.object.visible = stand !== 'camera';
     v.trail.update(pose.position, pose.forward, t);
@@ -104,18 +118,22 @@ function pin(v: Live, position: Vec3, forward: Vec3, up: Vec3, fovDeg: number): 
   v.touch();
 }
 
-const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictures, t, clock, following, stand = 'camera', imagined, onLookAround, label }) => {
+const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictures, t, clock, following, stand = 'camera', imagined, onLookAround, label, track }) => {
   const root = useRef<HTMLDivElement>(null);
   const live = useRef<Live | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [on, setOn] = useState(true); // the Imagined layer, on whenever there is one
   const [layer, setLayer] = useState<ImaginedLayer | null>(null);
+  const [host, setHost] = useState<TrackHost | null>(null);
   const followRef = useRef(following);
   followRef.current = following;
   const standRef = useRef(stand);
   standRef.current = stand;
   const clockRef = useRef(clock);
   clockRef.current = clock;
+  // The camera follows the track's frames in Live, and the keyframes' path otherwise.
+  const trackRef = useRef<TrackIndex | null>(null);
+  trackRef.current = track?.live ? track.index : null;
 
   useEffect(() => {
     let alive = true;
@@ -134,6 +152,12 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
       el.appendChild(renderer.domElement);
       const scene = new THREE.Scene();
       scene.background = new THREE.Color('#0b0d10');
+      // The track's sheets are drawn in a pass of their own, over the mesh, as ``SplatView`` does over its splats: the current moment wins over
+      // memory, as in the reference, whatever the depths say. Measured on a real 23.5 s walk (22 in-between track frames against the nearest
+      // keyframe): the live depth differs from the memory's by a median 6.8 %, and 10 % of the frames are 30 % or more off, so with depth testing
+      // a mesh surface nearer than the sheet hid it (225 000 to 248 000 points drawn, the sheet all but invisible). The phone's marker and path
+      // are drawn in this pass too: they have no depth test, so that the phone is always found, and a sheet drawn after them would cover them.
+      const overlay = new THREE.Scene();
       const camera = new THREE.PerspectiveCamera(cameras ? Math.min(80, cameras.fov_long_deg) : 60, el.clientWidth / el.clientHeight, 0.05, 2000);
       camera.up.set(0, 1, 0);
       const controls = new OrbitControls(camera, renderer.domElement);
@@ -151,7 +175,7 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
         drawUntil = Math.max(drawUntil, performance.now() + ms);
       };
       controls.addEventListener('change', () => touch());
-      const v: Live = { camera, controls, touch, scene, frames: 0, active: [], pinned: false, pose: createCameraPose(), stand: 'camera', trail: null, heading: FIRST_HEADING, texturing: null, layer: null };
+      const v: Live = { camera, controls, touch, scene, overlay, frames: 0, active: [], pinned: false, pose: createCameraPose(), stand: 'camera', trail: null, heading: FIRST_HEADING, texturing: null, layer: null };
       live.current = v;
       if (import.meta.env.DEV) {
         // For the end-to-end tests: the view's own state, a way to hold its camera, the mix's sharpness
@@ -187,22 +211,23 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
         if (!alive) return;
         const trail = new PhoneTrail(cameras, standUnit(bounds));
         resources.own(() => trail.dispose());
-        scene.add(trail.object);
+        overlay.add(trail.object);
         v.trail = trail;
       }
       let frame = 0;
       let lastT = Number.NaN;
       let lastFollowing = followRef.current;
+      let lastTrack: TrackIndex | null = null;
       const draw = (now: number) => {
         frame = requestAnimationFrame(draw);
         if (document.visibilityState !== 'visible') return;
         const read = clockRef.current;
-        const [at, wants] = [read?.(), standRef.current];
+        const [at, wants, source] = [read?.(), standRef.current, trackRef.current];
         const following = followRef.current;
         if (cameras && at !== undefined && tracks(v, wants, following)) {
-          if (at !== lastT || wants !== v.stand || following !== lastFollowing) {
-            [lastT, lastFollowing] = [at, following];
-            follow(v, cameras, bounds, at, wants, following);
+          if (at !== lastT || wants !== v.stand || following !== lastFollowing || source !== lastTrack) {
+            [lastT, lastFollowing, lastTrack] = [at, following, source];
+            follow(v, cameras, bounds, at, wants, following, source);
           }
         } else lastT = Number.NaN;
         if (now > drawUntil) return;
@@ -212,6 +237,12 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
           v.active = v.texturing.update(camera);
         }
         renderer.render(scene, camera);
+        // The overlay keeps the colours just drawn (its scene has no background to clear them with) and starts from a clean depth. The clear
+        // is switched off for this pass only: the frame texturing's depth maps are drawn by this renderer too, and need theirs.
+        renderer.autoClear = false;
+        renderer.clearDepth();
+        renderer.render(overlay, camera);
+        renderer.autoClear = true;
         v.frames++;
       };
       touch(1000);
@@ -226,6 +257,7 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
       resources.own(() => resize.disconnect());
       resize.observe(el);
       setState('ready');
+      setHost({ scene: overlay, touch });
       // The mesh is shown at once, in its vertex colours; the frames take over when they are in. A scan
       // whose frames cannot be had keeps its vertex colours.
       if (frames) {
@@ -249,12 +281,16 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
     })().catch(() => {
       resources.dispose();
       live.current = null;
-      if (alive) setState('failed');
+      if (alive) {
+        setState('failed');
+        setHost(null);
+      }
     });
     return () => {
       alive = false;
       live.current = null;
       resources.dispose();
+      setHost(null);
     };
   }, [url, cameras, bounds, frames, pictures]);
 
@@ -293,11 +329,12 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
     live.current?.touch(1000);
   }, [layer, on]);
 
+  const source = track?.live ? track.index : null;
   useEffect(() => {
     const v = live.current;
     if (!v || !cameras || state !== 'ready' || clock || !tracks(v, stand, following)) return;
-    follow(v, cameras, bounds, t, stand, following);
-  }, [t, following, stand, cameras, bounds, state, clock]);
+    follow(v, cameras, bounds, t, stand, following, source);
+  }, [t, following, stand, cameras, bounds, state, clock, source]);
 
   // The Imagined corner is beside the picture, not in it: what is inside a ``role="img"`` is not reached by assistive technology.
   return (
@@ -318,6 +355,7 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
         )}
       </div>
       {imagined && state === 'ready' && <ImaginedBar imagined={imagined} on={on} drawn={layer !== null && on} onToggle={() => setOn((was) => !was)} />}
+      {track && <TrackLayer host={host} {...track} />}
     </>
   );
 };

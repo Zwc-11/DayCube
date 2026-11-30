@@ -14,6 +14,7 @@ from pydantic import Field
 from ..capture.synthesize import capture_days
 from ..generated.event import Event
 from ..vault import Record, read_json
+from ..videoscan import original
 from ..videoscan.warm import OFF
 from .deps import AUTHORIZED, RequestModel, TheDepth, TheSettings, TheStore, TheVault, conditional
 
@@ -21,19 +22,27 @@ router = APIRouter()
 
 MEDIA_SUFFIXES = frozenset(
     {".jpg", ".jpeg", ".png", ".svg", ".mp4", ".wav", ".m4a", ".mp3", ".glb", ".ply", ".spz", ".splat", ".bin"}
+    | {".f16", ".u8"}  # a track's depths and mover masks (``videoscan.track``)
+    | set(original.TYPES)  # the dropped video, kept in its moment (``videoscan.original``)
 )
 # Types the platform may not know (Windows has no .m4a in its registry by default).
 MEDIA_TYPES = {
+    **original.TYPES,  # the video is served with its own type, and as ranges: the viewer seeks in it
     ".m4a": "audio/mp4",
     ".mp3": "audio/mpeg",
     ".glb": "model/gltf-binary",
     ".spz": "application/octet-stream",
     ".splat": "application/octet-stream",
     ".bin": "application/octet-stream",  # imagined/points.bin (``ingest.imagined.lift``)
+    ".f16": "application/octet-stream",  # track/<key>.f16 and .u8 (``videoscan.track``): bytes the viewer decodes itself
+    ".u8": "application/octet-stream",
+    ".json": "application/json",  # only a track's index (``TRACK_INDEX``)
 }
 MESH_FRAMES = 120  # frames of a mesh's index sent with the moment at most (``splat.frames.MOST`` are written)
 SAFE_ID = re.compile(r"[A-Za-z0-9_-]+")
 SAFE_FILE = re.compile(r"[A-Za-z0-9_-]+\.json")
+TRACK_FRAMES = "track/frames.json"  # ``videoscan.trackjob.FRAMES``, which loads numpy: the API's start does not (a test holds them equal)
+TRACK_INDEX = re.compile(rf"moments/{SAFE_ID.pattern}/{re.escape(TRACK_FRAMES)}")  # the one .json file the route serves
 
 
 class EventsRequest(RequestModel):
@@ -144,6 +153,38 @@ def imagined(path: Path, scene: Any) -> Record | None:
     return None
 
 
+def track(path: Path, scene: Any) -> Record | None:
+    """The moment's track (``videoscan.trackjob``) as the viewer takes it: the name of its index in the moment's folder
+    (``frames``; the client makes it the URL of ``asset``, as for ``imagined``), its ``fps``, ``count`` of frames,
+    ``movers_share``, ``seconds`` it took and ``device``, and ``video``: the name of the dropped video kept beside it
+    (``videoscan.original``), which the viewer plays as the track's clock, or None when that file is gone. None for a
+    moment with no track, one whose index does not parse or does not hold ``count`` frames."""
+    entry = scene.get("track") if isinstance(scene, dict) else None
+    with suppress(ValueError, KeyError, TypeError, OSError, AttributeError):
+        if entry["frames"] != TRACK_FRAMES:
+            return None
+        index = read_json(path / TRACK_FRAMES)
+        if index["stage"] != "track" or len(index["frames"]) != entry["count"]:
+            return None
+        kept = original.find(path)
+        return {
+            "frames": entry["frames"], "fps": entry["fps"], "count": entry["count"], "movers_share": entry.get("movers_share"),
+            "seconds": entry.get("seconds"), "device": entry.get("device"),
+            "video": kept.name if kept is not None and kept.name == entry.get("video") else None,
+        }  # fmt: skip
+    return None
+
+
+def track_possible(path: Path) -> bool:
+    """Whether the scan in the moment's folder ``path`` has what its track is made from (``videoscan.trackjob.wanted``): a depth
+    model's capture and the video kept beside it. Whether or not its track is made. It costs, for a moment with no capture (a
+    recording), one failed open of ``capture/capture.json``; for a scan, the read of that file (a few hundred bytes), two stats and
+    the listing of the moment's folder for ``original.*``."""
+    from ..videoscan import trackjob  # loads the track's code with the first moment asked, not with the API's start
+
+    return trackjob.wanted(path)
+
+
 @router.get("/moment/{moment_id}")
 def moment(moment_id: str, vault: TheVault, date: str = Query(...)) -> Record:
     if not SAFE_ID.fullmatch(moment_id):
@@ -170,6 +211,11 @@ def moment(moment_id: str, vault: TheVault, date: str = Query(...)) -> Record:
             out["mesh_frames"] = {"size": frames["size"], "frames": frames["frames"][:MESH_FRAMES]}
     # What a model painted where no frame saw: points and a clip (``ingest.imagined``), or null.
     out["imagined"] = imagined(path, scene)
+    # The video playing in the scan's 3D (``ingest.videoscan.trackjob``): its index and numbers, or null.
+    out["track"] = track(path, scene)
+    # Whether a track can be made for the scan, now or again (a depth model's capture and its kept video): the viewer then offers to
+    # make it where there is none and no job of the API's memory says why (it has restarted). A few stats and one small JSON read.
+    out["track_possible"] = track_possible(path)
     # A recording's speech (services/speech): per turn its emotion and fillers, sound events,
     # and whose voice each speaker is.
     if (path / "speech.json").is_file():
@@ -178,19 +224,25 @@ def moment(moment_id: str, vault: TheVault, date: str = Query(...)) -> Record:
     return out
 
 
+def servable(day_path: Path, candidate: Path) -> bool:
+    """Whether the route serves the file ``candidate`` of the day: media by its suffix, and of the ``.json`` files only a
+    moment's track index (the viewer reads it; the others are records, which have their own routes)."""
+    suffix = candidate.suffix.lower()
+    if suffix == ".json":
+        return TRACK_INDEX.fullmatch(candidate.relative_to(day_path).as_posix()) is not None
+    return suffix in MEDIA_SUFFIXES
+
+
 @router.get("/vault/{date}/{asset_path:path}")
 def asset(date: str, asset_path: str, vault: TheVault) -> FileResponse:
     day_path = vault.day_path(date)
     candidate = (day_path / asset_path).resolve()
-    if (
-        not candidate.is_relative_to(day_path)
-        or candidate.suffix.lower() not in MEDIA_SUFFIXES
-        or not candidate.is_file()
-    ):
+    suffix = candidate.suffix.lower()
+    if not candidate.is_relative_to(day_path) or not candidate.is_file() or not servable(day_path, candidate):
         raise HTTPException(404, "Asset not found")
     return FileResponse(
         candidate,
-        media_type=MEDIA_TYPES.get(candidate.suffix.lower()),
+        media_type=MEDIA_TYPES.get(suffix),
         headers={"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; sandbox"},
     )
 

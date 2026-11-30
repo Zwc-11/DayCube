@@ -7,7 +7,7 @@ import ts from 'typescript';
 // scan (depth_by: 'model') has a depth model's estimate, which is never called a measurement.
 const source = await readFile(new URL('../apps/viewer/src/lib/scanWording.ts', import.meta.url), 'utf8');
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
-const { imagineStatus, imaginedBadge, meshCaption, meshSummary, pointsCaption, pointsName, pointsTab, splatSummary } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
+const { imagineStatus, imaginedBadge, meshCaption, meshSummary, pointsCaption, pointsName, pointsTab, splatSummary, trackStatus } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
 
 const splat = (more) => ({ status: 'lidar', lidar: 'splat/lidar.splat', cameras: 'splat/cameras.json', points: 3000, bounds: null, ...more });
 const mesh = (more) => ({ status: 'made', file: 'mesh/scene.glb', triangles: 12345, vertices: 7000, voxel_m: 0.04, bounds: null,
@@ -70,4 +70,19 @@ test('the Imagined badge and the painting status are as short as they can be', (
   assert.equal(imagineStatus('Imagining what the video did not see, step 3 of 30'), 'Imagining… 3 of 30');
   assert.equal(imagineStatus('Imagining what the video did not see'), 'Imagining…');
   assert.equal(imagineStatus('Queued'), 'Imagining…');
+});
+
+test('the track job says what it is at, in a few words, and a failure in its own words', () => {
+  assert.equal(trackStatus({ status: 'running', message: 'Making it play with the video 4 of 10', pct: 41 }), 'Live replay · making it · 41%');
+  assert.equal(trackStatus({ status: 'running', message: 'Making it play with the video 3 of 8', pct: 37.5 }), 'Live replay · making it · 38%');
+  // A step that has no count leaves the percentage at 0: none is made up.
+  assert.equal(trackStatus({ status: 'running', message: 'Making it play with the video', pct: 0 }), 'Live replay · making it');
+  assert.equal(trackStatus({ status: 'running', message: 'Making it play with the video' }), 'Live replay · making it');
+  assert.equal(trackStatus({ status: 'queued', message: 'Queued', pct: 0 }), 'Live replay · waiting');
+  assert.equal(trackStatus({ status: 'queued', message: 'Waiting for the video that was dropped', pct: 0 }), 'Live replay · waiting');
+  assert.equal(trackStatus({ status: 'failed', message: 'The depth models stopped', pct: 41 }), 'Live replay failed: The depth models stopped');
+  // No job at all (an API that has restarted, or a scan made before tracks were queued): it is not made.
+  assert.equal(trackStatus(null), 'Live replay not made');
+  for (const status of ['queued', 'running', 'failed']) assert.doesNotMatch(trackStatus({ status, message: 'x', pct: 5 }), /\bAI\b|LiDAR/);
+  assert.doesNotMatch(trackStatus(null), /\bAI\b|LiDAR/);
 });

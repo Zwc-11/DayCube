@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { MeshFramesIndex } from '@daycube/api-client';
-import { ACTIVE, PICTURE_FAR_M, PICTURE_NEAR_M, coveringFrames, pictureMatrix } from './meshFrames';
+import { ACTIVE, MOVER_ALPHA_BELOW, PICTURE_FAR_M, PICTURE_NEAR_M, coveringFrames, packMask, pictureMatrix } from './meshFrames';
 import { ViewPoints } from './viewPoints';
 
 /**
@@ -180,9 +180,13 @@ vec3 frameColour( vec3 vertexColour ) {
 			// the ray and the normal: a tap beside the spot may see the surface that much nearer.
 			float tilt = min( length( cross( facet, ray ) ) / max( abs( dot( facet, ray ) ), 1e-12 ), ${glsl(MAX_TILT)} );
 			// Sampled whatever p says, so that the samples are in uniform control flow.
-			colours[ i ] = texture2D( uPicture[ i ], q.xy ).rgb;
+			vec4 texel = texture2D( uPicture[ i ], q.xy );
+			colours[ i ] = texel.rgb;
 			float seen = seenShare( uDepth[ i ], q.xy, w, ${glsl(SOFT_BAND_M / 2)} * uFocal[ i ] / w, ${glsl(SOFT_BAND_M)} * tilt );
-			float cover = p.w > FRAME_NEAR && p.w < FRAME_FAR ? pictureWeight( q.xy ) * seen : 0.0;
+			// The picture's alpha is the frame's mover mask (a frame with none is opaque): where the frame saw something that moved it does
+			// not cover the spot, so the next frame that does, or none, gives the colour.
+			float still = texel.a >= ${glsl(MOVER_ALPHA_BELOW)} ? 1.0 : 0.0;
+			float cover = p.w > FRAME_NEAR && p.w < FRAME_FAR ? pictureWeight( q.xy ) * seen * still : 0.0;
 			float alike = max( dot( normalize( ray ), toEye ), 0.0 );
 			weights[ i ] = cover * ( ${glsl(WEIGHT_FLOOR)} + pow( alike, ${glsl(WEIGHT_POWER)} ) );
 			heaviest = max( heaviest, weights[ i ] );
@@ -219,6 +223,21 @@ interface Slot {
   target: THREE.WebGLRenderTarget;
   /** Bumped when the slot is released: a picture still loading for the frame before is dropped. */
   loading: number;
+}
+
+/** An image's pixels exactly as stored (no colour conversion, no premultiplication), rows from the top. */
+async function pixels(url: string): Promise<ImageData> {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${response.status} for ${url}`);
+  const bitmap = await createImageBitmap(await response.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+  const canvas = document.createElement('canvas');
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const g = canvas.getContext('2d', { willReadFrequently: true })!;
+  g.imageSmoothingEnabled = false;
+  g.drawImage(bitmap, 0, 0);
+  bitmap.close();
+  return g.getImageData(0, 0, canvas.width, canvas.height);
 }
 
 /**
@@ -372,14 +391,14 @@ export class FrameTexturing {
 
   private assign(i: number, frame: number, camera: THREE.Camera): void {
     const slot = this.slots[i];
-    const { file, position, fx, fy } = this.index.frames[frame];
+    const { file, mover, position, fx, fy } = this.index.frames[frame];
     slot.frame = frame;
     this.uniforms.uToPicture.value[i].fromArray(pictureMatrix(this.index.frames[frame]));
     this.uniforms.uOrigin.value[i].fromArray(position);
     this.uniforms.uFocal.value[i].set(fx, fy);
     this.renderDepth(i, camera);
     const generation = slot.loading;
-    this.loader.loadAsync(this.pictures + encodeURIComponent(file)).then(
+    this.load(this.pictures + encodeURIComponent(file), mover ? this.pictures + encodeURIComponent(mover) : null).then(
       (picture) => {
         if (this.disposed || slot.loading !== generation) {
           picture.dispose();
@@ -393,6 +412,30 @@ export class FrameTexturing {
       },
       (error: unknown) => console.warn(`The mesh's frame ${file} did not load:`, error)
     );
+  }
+
+  /**
+   * A frame's picture as a texture. With a mover mask the picture is decoded and the mask packed into its alpha (``packMask``), so that the
+   * mask costs no texture unit: the mix already holds ``ACTIVE`` pictures and ``ACTIVE`` depth maps, the 16 units WebGL 2 guarantees. A
+   * mask that cannot be had leaves the frame covering as it does without one.
+   */
+  private async load(pictureUrl: string, maskUrl: string | null): Promise<THREE.Texture> {
+    if (!maskUrl) return this.loader.loadAsync(pictureUrl);
+    try {
+      const [picture, mask] = await Promise.all([pixels(pictureUrl), pixels(maskUrl)]);
+      const grey = new Uint8Array(mask.width * mask.height);
+      for (let k = 0; k < grey.length; k++) grey[k] = mask.data[4 * k];
+      packMask(picture.data, picture.width, picture.height, grey, mask.width, mask.height);
+      const texture = new THREE.DataTexture(new Uint8Array(picture.data.buffer), picture.width, picture.height, THREE.RGBAFormat);
+      texture.generateMipmaps = true;
+      texture.minFilter = THREE.LinearMipmapLinearFilter;
+      texture.magFilter = THREE.LinearFilter;
+      texture.needsUpdate = true;
+      return texture;
+    } catch (error) {
+      console.warn(`The mesh frame's mover mask ${maskUrl} did not load; the frame covers all of its picture:`, error);
+      return this.loader.loadAsync(pictureUrl);
+    }
   }
 
   private release(i: number): void {

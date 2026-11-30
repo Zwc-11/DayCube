@@ -124,3 +124,27 @@ export function pictureMatrix(frame: MeshFrame, near = PICTURE_NEAR_M, far = PIC
   ];
   return Array.from({ length: 16 }, (_, k) => rows[k % 4][Math.floor(k / 4)]);
 }
+
+/** A packed picture's alpha where the frame saw something that moved, and where it did not: the shader treats a texel under
+ *  ``MOVER_ALPHA_BELOW`` as not covering the spot. */
+export const ALPHA_MOVER = 0;
+export const ALPHA_STILL = 255;
+export const MOVER_ALPHA_BELOW = 0.5;
+
+/**
+ * Packs a frame's mover mask into its picture's alpha, in place. ``rgba`` is the picture's pixels (``width`` x ``height``, rows from the
+ * top); ``mask`` is the capture's mover map (``maskWidth`` x ``maskHeight``, one byte a pixel, 0 or 255, rows from the top), which is smaller
+ * than the picture and is read at the nearest pixel. A pixel the mask sets gets ``ALPHA_MOVER``; every other, ``ALPHA_STILL``.
+ */
+export function packMask(rgba: Uint8ClampedArray | Uint8Array, width: number, height: number, mask: ArrayLike<number>, maskWidth: number, maskHeight: number): void {
+  for (let y = 0; y < height; y++) {
+    const row = Math.min(maskHeight - 1, Math.floor(((y + 0.5) * maskHeight) / height)) * maskWidth;
+    for (let x = 0; x < width; x++) {
+      const set = mask[row + Math.min(maskWidth - 1, Math.floor(((x + 0.5) * maskWidth) / width))] >= 128;
+      rgba[4 * (y * width + x) + 3] = set ? ALPHA_MOVER : ALPHA_STILL;
+    }
+  }
+}
+
+/** Whether a frame's packed alpha (0..1) says the frame saw something that moved at that pixel, and so does not cover the spot. */
+export const isMover = (alpha: number): boolean => alpha < MOVER_ALPHA_BELOW;

@@ -19,6 +19,13 @@ picture, its file, time, position, forward and up (``run.camera_poses``: world m
 OpenGL camera looking along its -z) and intrinsics as fractions of the picture. A point at camera
 coordinates (X right, Y up, Z back; in front means Z < 0) lands at ``u = cx + fx * X / -Z`` and
 ``v = cy - fy * Y / -Z``, ``v`` measured down from the top.
+
+**Movers.** A frame that saw something move (the capture's ``movers/NNNNNN.png``, ``videoscan.movers``) has beside its
+picture ``NNNNNN.mover.png``: 8-bit grey, 255 where the picture shows a mover, at the size of the capture's mover map
+(the viewer reads it over the whole picture, whatever its size), and its entry in ``index.json`` has ``"mover":
+"NNNNNN.mover.png"``. The mesh has no mover in it, so a frame's colour at those pixels is not the surface's: the viewer
+leaves it out. A frame with no mover pixel, and every frame of a capture without ``movers/`` (a scanner's), has neither
+the file nor the field.
 """
 
 from __future__ import annotations
@@ -91,6 +98,27 @@ def entries(odo: dataset.Odometry, picks: np.ndarray, width: int, height: int) -
     ]
 
 
+def write_movers(capture: Path, odo: dataset.Odometry, picks: np.ndarray, folder: Path, listed: list[dict]) -> None:
+    """For each picked frame with a mover pixel (the capture's ``movers/``): ``NNNNNN.mover.png`` in ``folder`` (the
+    mask as it is, 0 or 255) and ``"mover"`` in its entry of ``listed``. Nothing for a capture without movers."""
+    from ..videoscan.capture import write_maps
+
+    numbers = [int(odo.frame[i]) for i in picks]
+    first = next((p for p in (capture / "movers").glob("*.png")), None) if (capture / "movers").is_dir() else None
+    if first is None:
+        return
+    shape = dataset.read_maps([first], "gray", "u1").shape[1:]  # the mover map's own size
+    found = dataset.read_movers(capture, numbers, (shape[0], shape[1]))
+    if found is None:
+        return
+    for k in np.flatnonzero(found.any((1, 2))):
+        tmp = folder / f".mover{k}"
+        write_maps(tmp, found[k][None].astype(np.uint8) * 255, "gray")
+        (tmp / "000000.png").rename(folder / f"{k:06d}.mover.png")
+        tmp.rmdir()
+        listed[k]["mover"] = f"{k:06d}.mover.png"
+
+
 def write(
     capture: Path,
     video: Path,
@@ -116,7 +144,9 @@ def write(
         dataset.extract(video, picks, staged, size)  # its second output, a small copy, is not used
         for k in range(len(picks)):  # extract numbers its pictures with 5 digits
             (staged / f"{k:05d}.jpg").rename(staged / f"{k:06d}.jpg")
-        index = {"size": list(size), "frames": entries(odo, picks, width, height)}
+        listed = entries(odo, picks, width, height)
+        write_movers(capture, odo, picks, staged, listed)
+        index = {"size": list(size), "frames": listed}
         (staged / "index.json").write_text(json.dumps(index), encoding="utf-8")
         if folder.exists():
             shutil.rmtree(folder)

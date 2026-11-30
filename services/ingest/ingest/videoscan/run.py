@@ -22,7 +22,7 @@ from ..phone.importer import import_phone
 from ..splat import mesh
 from ..splat.run import mesh_moment, splat_moment
 from ..vault import Vault
-from . import capture, join, keyframes, settle
+from . import capture, join, keyframes, movers, original, settle
 from .join import SHARED, WINDOW
 from .keyframes import SIDE
 from .live import Live
@@ -37,7 +37,8 @@ FEWEST = 6  # fewer keyframes are no world: the pose check in ``splat.dataset.bu
 
 # The steps a scan goes through, in plain words for whoever follows it (the viewer's chip), as ``step`` is told them.
 READING, STARTING, MEASURING = "Reading the video", "Starting the depth models", "Measuring depth"
-SCALING, FILING, PREVIEW, MESH = "Setting the scale", "Filing it", "Making the preview", "Building the world"
+SCALING, MOVING, FILING = "Setting the scale", "Finding what moves", "Filing it"
+PREVIEW, MESH = "Making the preview", "Building the world"
 # What a scan that cannot start says. The desktop app sets ``DAYCUBE_DESKTOP`` for every Python child
 # (``layout.rs::python_env``), and there the environment is the "3D from video" pack: its name is the one
 # on the tools page (``apps/desktop/ui/tools.html``) and the tray's item is ``tray.rs``'s.
@@ -96,8 +97,11 @@ def convert(video: Path, out: Path, *, see: join.Look, metric: join.Look, model:
     depth, trust = settle.settle(scene, sky)
     say(f"metres per model unit {scale:.3f}; trusted pixels: {100 * (trust == 2).mean():.0f}% backed, "
         f"{100 * (trust == 1).mean():.0f}% alone")  # fmt: skip
+    step(MOVING, 0, 0)
+    moving = movers.movers({**scene, "depth": depth}, idx / fps)
+    say(f"movers: {100 * movers.share(moving):.1f}% of the keyframes' pixels")
     made = capture.write(out, video, info, fps, idx, scene, depth, trust, scale=scale, sky=sky_share,
-                         model=model, metric_model=metric_model, started=started)  # fmt: skip
+                         model=model, metric_model=metric_model, started=started, moving=moving)  # fmt: skip
     say(
         f"capture: {len(idx)} frames at {made['video'][0]}x{made['video'][1]}, depth {made['depth'][0]}x{made['depth'][1]}"
     )
@@ -110,11 +114,12 @@ def scan_video(vault: Vault, video: Path, *, frames: int = MOST, model: str = MO
     """Make ``video`` a scan moment of the vault: its capture (``convert``, with Depth Anything 3
     ``model`` and ``METRIC_MODEL`` in the ``services/poses`` environment), imported as a LiDAR scan
     is, then its point preview (with ``train``, its trained splat too) and, with Open3D, its mesh.
-    Returns the ``day`` and ``moment``, the capture's ``capture.json`` and the ``splat`` and ``mesh``
-    entries of its scene (``mesh`` is None without Open3D). ``step`` is told the step it is at (the step
-    names above, and the depth windows done); ``say`` has the lines for a terminal. ``depth`` is models
-    already loaded (the API's, ``warm.Depth``, whose ``model`` is the one used); without it the scan loads
-    its own, while the video is read, and lets them go at its end. ``live`` is told what is seen as it is. The first
+    Returns the ``day`` and ``moment``, the capture's ``capture.json``, the name of the kept ``original`` video
+    and the ``splat`` and ``mesh`` entries of its scene (``mesh`` is None without Open3D). The video is copied into the
+    moment as it is (``original``), before anything else is made from the world: the track is made from it.
+    ``step`` is told the step it is at (the step names above, and the depth windows done); ``say`` has the lines
+    for a terminal. ``depth`` is models already loaded
+    (the API's, ``warm.Depth``, whose ``model`` is the one used); without it the scan loads its own, while the video is read, and lets them go at its end. ``live`` is told what is seen as it is. The first
     window is told as ``STARTING`` unless the models were ready when the scan began (``depth.status()``)."""
     if poses_python() is None:
         raise RuntimeError(NO_POSES_APP if os.environ.get("DAYCUBE_DESKTOP") == "1" else NO_POSES_CHECKOUT)
@@ -135,10 +140,11 @@ def scan_video(vault: Vault, video: Path, *, frames: int = MOST, model: str = MO
         days = import_phone(vault, [Path(folder)], transcribe=False, say=say)["days"]
     day, written = next(iter(days.items()))
     moment = written["moments"][0]
+    kept = original.keep(vault.day_path(day) / "moments" / moment, video)
     step(PREVIEW, 0, 0)
     splat = splat_moment(vault, day, moment, train=train, say=say)
     meshed = None
     if mesh.available():
         step(MESH, 0, 0)
         meshed = mesh_moment(vault, day, moment, say=say)
-    return {"day": day, "moment": moment, "capture": made, "splat": splat, "mesh": meshed}
+    return {"day": day, "moment": moment, "capture": made, "original": kept, "splat": splat, "mesh": meshed}

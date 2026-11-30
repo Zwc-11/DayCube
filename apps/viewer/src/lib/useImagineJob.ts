@@ -1,12 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
 import type { Job } from '@daycube/api-client';
 import { backendBridge } from './backendBridge';
+import { useMomentJob, type AskJob } from './useMomentJob';
 
 /** How often a moment's imagine job is asked after: its steps are half a minute apart on a GPU, so a
  *  person sees each as it comes, and the answer is a few bytes of JSON. */
 export const IMAGINE_POLL_MS = 2000;
 
-const GOING = new Set<Job['status']>(['queued', 'running']);
+const askImagine: AskJob = (moment, signal) => backendBridge.imagineJob(moment, signal);
 
 /**
  * The latest imagine job of ``moment`` (a model painting what its video never saw), asked for at once and
@@ -15,29 +15,5 @@ const GOING = new Set<Job['status']>(['queued', 'running']);
  * ``onMade`` is called once: the moment has its layer now.
  */
 export function useImagineJob(moment: string, onMade: () => void): Job | null {
-  const [job, setJob] = useState<Job | null>(null);
-  const made = useRef(onMade);
-  made.current = onMade;
-
-  useEffect(() => {
-    const stop = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let going = false;
-    const ask = async () => {
-      const latest = await backendBridge.imagineJob(moment, stop.signal).catch(() => null);
-      if (stop.signal.aborted) return;
-      setJob(latest);
-      if (latest && GOING.has(latest.status)) {
-        going = true;
-        timer = setTimeout(ask, IMAGINE_POLL_MS);
-      } else if (going && latest?.status === 'complete') made.current();
-    };
-    void ask();
-    return () => {
-      stop.abort();
-      clearTimeout(timer);
-    };
-  }, [moment]);
-
-  return job;
+  return useMomentJob(askImagine, IMAGINE_POLL_MS, moment, onMade).job;
 }

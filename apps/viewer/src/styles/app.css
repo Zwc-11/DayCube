@@ -3785,6 +3785,48 @@ button.np-link:hover {
   background: rgba(23, 25, 29, 0.9);
 }
 
+/* The track's history slider (components/modals/RecordedMomentModal.tsx): how many seconds before the video's moment Live shows. */
+.splat__history {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-m);
+  background: rgba(23, 25, 29, 0.9);
+  color: var(--fg-2);
+  font-size: 12px;
+}
+
+.splat__history input {
+  width: 96px;
+  accent-color: var(--accent);
+}
+
+/* The track job's line, where the Live / Memory toggle will be (components/modals/TrackJobLine.tsx): how far the track is, or why it
+   failed and the button that makes it again. Of a size with the history slider; the failure's own words are the brighter text. */
+.track-job {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  max-width: 520px; /* a failure's words can be long: they wrap inside the chip, not over the rest of the controls */
+  min-height: 30px;
+  padding: 2px 10px;
+  border-radius: var(--radius-m);
+  background: rgba(23, 25, 29, 0.9);
+  color: var(--fg-2);
+  font-size: 12px;
+}
+
+.track-job[data-state='failed'] > span:first-child {
+  color: var(--fg);
+}
+
+.track-job__error {
+  color: var(--danger);
+}
+
 /* Icon-only segments (the mesh view's stands): the icon is the label. */
 .seg .seg__item--icon {
   padding: 0 7px;
@@ -5442,6 +5484,7 @@ button.np-link:hover {
 }
 
 .live-world__badge,
+.splat__badge,
 .imagined__badge {
   padding: 3px 9px;
   border-radius: var(--radius-l);

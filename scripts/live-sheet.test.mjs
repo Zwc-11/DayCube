@@ -7,7 +7,7 @@ import ts from 'typescript';
 // view starts. The camera frame is OpenCV's (x right, y down, z forward); the scene's is three.js's.
 const source = await readFile(new URL('../apps/viewer/src/lib/liveSheet.ts', import.meta.url), 'utf8');
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
-const { BACK_FRACTION, EDGE, RISE_FRACTION, decodeDepth, halfToFloat, medianDepth, sheetOf, startView, threeFromOpenCV } =
+const { BACK_FRACTION, EDGE, RISE_FRACTION, decodeDepth, halfToFloat, medianDepth, scanPlacement, sheetOf, startView, threeFromOpenCV } =
   await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
 
 const IDENTITY = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]];
@@ -128,4 +128,38 @@ test('the view starts behind and above the first frame\'s camera, looking at its
   // No known depth, no scale: the unit is 1.
   const unscaled = startView({ placement: threeFromOpenCV(IDENTITY), median: 0 });
   assert.deepEqual([plain(unscaled.target), unscaled.depth], [[0, 0, -1], 1]);
+});
+
+test("a mask puts the triangles that touch a mover last, so that a draw range of the first `still` leaves what moved out", () => {
+  // 4 x 3 samples, a plane at depth 2; the sample at column 1, row 1 moved: it is a corner of the four quads around it.
+  const mask = new Uint8Array(12);
+  mask[1 * 4 + 1] = 1;
+  const plain = sheetOf(frame(), depthOf(() => 2));
+  const masked = sheetOf(frame(), depthOf(() => 2), { mask });
+  assert.equal(plain.still, plain.indices.length); // no mask: all of it is still
+  assert.equal(plain.points, 12);
+  assert.equal(plain.stillPoints, 12);
+  assert.equal(masked.indices.length, plain.indices.length); // the same triangles ...
+  assert.deepEqual(triangles(masked).map((t) => t.join()).sort(), triangles(plain).map((t) => t.join()).sort()); // ... in another order
+  const still = triangles({ indices: masked.indices.slice(0, masked.still) });
+  const moved = triangles({ indices: masked.indices.slice(masked.still) });
+  assert.ok(still.length > 0 && moved.length > 0);
+  for (const triangle of still) assert.ok(!triangle.includes(5), `${triangle} touches the mover`);
+  for (const triangle of moved) assert.ok(triangle.includes(5), `${triangle} does not`);
+  assert.equal(masked.points, 12); // every sample is on some triangle of the whole sheet
+  assert.equal(masked.stillPoints, 10); // all but the mover itself and the corner (column 0, row 2), whose only triangles touch the mover
+  // A silhouette is still dropped, in either part: a step of depth beside the mover.
+  const stepped = sheetOf(frame(), depthOf((column) => (column >= 2 ? 6 : 2)), { mask });
+  assert.ok(stepped.indices.length < masked.indices.length);
+  assert.equal(sheetOf(frame(), depthOf(() => 2), { mask: new Uint8Array(12).fill(1) }).still, 0); // all moved: none still
+  assert.throws(() => sheetOf(frame(), depthOf(() => 2), { mask: new Uint8Array(11) }), RangeError);
+});
+
+test('a track frame is placed by its c2w as it is: the scan\'s world is three.js\'s, only the camera has OpenCV\'s axes', () => {
+  const c2w = [[0, 0, 1, 5], [0, 1, 0, 1.5], [-1, 0, 0, -2], [0, 0, 0, 1]]; // turned a quarter about y, at (5, 1.5, -2)
+  assert.deepEqual(scanPlacement(c2w), [0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 5, 1.5, -2, 1]);
+  assert.deepEqual(sheetOf(frame(c2w), depthOf(() => 2), { place: scanPlacement }).placement, scanPlacement(c2w));
+  assert.deepEqual(sheetOf(frame(c2w), depthOf(() => 2)).placement, threeFromOpenCV(c2w)); // a live frame's is flipped, by default
+  assert.notDeepEqual(scanPlacement(c2w), threeFromOpenCV(c2w));
+  assert.deepEqual(apply(scanPlacement(c2w), [0, 0, 1]), [6, 1.5, -2]); // one along the camera's z: one along where it looks
 });
