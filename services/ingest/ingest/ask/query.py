@@ -189,9 +189,9 @@ UPCOMING_DAYS = 92  # a date without a year up to this far ahead is the coming o
 
 
 def _month_day(m: re.Match, today: date) -> date | None:
-    """The day a "14 December" / "Nov 27, 2026" names, or None when it cannot be a day records
+    """The day a "14 December" / "Dec 14, 2026" names, or None when it cannot be a day records
     were made on: no such date, or one without a year in the next ``UPCOMING_DAYS`` ("when does
-    my train on December 14 leave", asked on the 21st, is about the coming 14th, so the words
+    my train on December 14 leave", asked on November 21, is about the coming 14th, so the words
     stay in the search). A date further ahead without a year is last year's ("December 25" asked
     in January)."""
     month = [x[:3] for x in MONTHS].index((m[2] or m[3]).lower()[:3]) + 1

@@ -60,14 +60,14 @@ def test_time_words(question: str, since: str, until: str, label: str) -> None:
 
 
 def test_a_coming_date_is_what_the_record_says_not_when_it_was_made() -> None:
-    """Asked on 23 October, "December 14" is the coming one: no record was made then, so the date
-    stays in the search ("14 December 21:30" on a booking page is found by its words)."""
+    """Asked on 23 October, "December 14" (52 days ahead, within 3 months) is the coming one: no record
+    was made then, so the date stays in the search ("14 December 21:30" on a booking page is found by its words)."""
     q = parse("when does my train on Dec 14 leave", NOW)
     assert q.since is None and q.until is None and "Dec 14" in q.text
 
 
 def test_the_kind_is_the_one_named_first() -> None:
-    """ "What did I google to convert a file into a pdf" is a search for "video"; "the video I
+    """ "What did I google to convert a file into a pdf" is a search for "file"; "the video I
     searched for" is media; "in the conversation ... video" is what was said."""
     q = parse("what did I google to convert a file into a pdf", NOW)
     assert q.types == ("web.search",) and "file" in q.text and "google" not in q.text
