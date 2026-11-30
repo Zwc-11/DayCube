@@ -6,7 +6,8 @@
 #
 # The installed app turns a video dropped on its window into a world (CI, windows-latest, after smoke-test.ps1
 # has installed the app). The app starts without the "3D from video" GPU pack, as it is at a user's first video:
-#  1. start the app (--self-test: the API, the window and the injected token are checked first) on a new vault;
+#  1. start the app (--self-test: the API, the window and the injected token are checked first) on a new vault, and take
+#     from its report which GPU the window draws with and how long its frames take (reported, never a failure);
 #  2. find out whether a real drop is possible on this runner: drop the video with OLE on a plain WinForms window;
 #  3. look at the pack (GET /api/packs/poses). Not installed, the usual case: the dropped video must WAIT for it, and
 #     the install is asked for as the viewer's Install button asks (POST /api/packs/poses/install), after the job is seen
@@ -112,6 +113,23 @@ function Get-FolderMb([string]$Path) {
 }
 
 function Get-Seconds($Clock) { [math]::Round($Clock.Elapsed.TotalSeconds, 1) }
+
+# What kind of GPU a WebGL renderer string names: the viewer's classifyGpu (apps/viewer/src/lib/splatBudget.ts), with its three
+# patterns tried in its order (software, discrete, integrated). Copied, not imported: this script runs without the repository's
+# node. -match ignores case, as the /i there does. Keep the patterns equal to that file's SOFTWARE, DISCRETE and INTEGRATED.
+function Get-GpuClass([string]$Name) {
+  if (-not $Name) { return 'unknown' }
+  if ($Name -match 'swiftshader|llvmpipe|softpipe|lavapipe|basic render|software') { return 'software' }
+  if ($Name -match 'nvidia|geforce|quadro|\brtx\b|\bgtx\b|radeon\s*(\(tm\)\s*)?(rx|pro)\b|\barc\b(\(tm\))?\s*a\d|apple m\d+ (pro|max|ultra)') { return 'discrete' }
+  if ($Name -match 'intel|\buhd\b|iris|radeon\s*(\(tm\)\s*)?graphics|radeon\s*\d{3}m|\bvega\b|adreno|mali|powervr|apple') { return 'integrated' }
+  return 'unknown'
+}
+
+# Milliseconds to one decimal, with a point whatever the PC's language is; 'n/a' where there is no number.
+function Format-Ms($Value) {
+  if ($null -eq $Value) { return 'n/a' }
+  ([double]$Value).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
+}
 
 # A moment under the video's day whose scene has a mesh with triangles and its frames; null before that.
 function Find-World {
@@ -360,6 +378,27 @@ try {
   $headers = @{ Authorization = "Bearer $token" }
   $result['app'] = [ordered]@{ ready_s = Get-Seconds $clock; self_test_s = $selftest.seconds; port = $port; vault = $vault }
   Write-Host "App up on port $port after $($result['app'].ready_s) s"
+
+  # The window's GPU, as its own probe read it (WebGL's renderer) and the interval between its animation frames, from the
+  # self-test's report. The app asks WebView2 for the high-performance GPU (--force_high_performance_gpu, docs/desktop.md):
+  # on a PC with two, this line says whether it got it. Neither is a failure here: a runner has no GPU, a hidden window draws
+  # no frames (the numbers are then null), and the report of an older app has no such fields at all.
+  $gpuName = [string]$selftest.webgl_renderer
+  $gpuClass = Get-GpuClass $gpuName
+  $result['window_gpu'] = [ordered]@{
+    renderer = $selftest.webgl_renderer; class = $gpuClass
+    frame_ms_median = $selftest.frame_ms_median; frame_ms_p95 = $selftest.frame_ms_p95; frames = $selftest.frames
+  }
+  $gpuText = if ($gpuName) { "$gpuName ($gpuClass)" } else { 'no renderer reported' }
+  $frameText = if ($null -ne $selftest.frame_ms_median) {
+    'frames median {0} ms, p95 {1} ms ({2})' -f (Format-Ms $selftest.frame_ms_median), (Format-Ms $selftest.frame_ms_p95), $selftest.frames
+  } elseif ($null -ne $selftest.frames) {
+    "no frame times ($($selftest.frames) frames counted, two are needed; a hidden or minimised window draws none)"
+  } else {
+    'no frame report'
+  }
+  $gpuLine = "window GPU: $gpuText; $frameText"
+  Write-Host $gpuLine
   Save-Result
 
   # 2. Is a real drop possible here? The control: a plain window that takes files, dropped on with the same code.
@@ -799,6 +838,7 @@ $lines = @(
           $result['pack'].install_s, $result['pack'].pack_install_s, $result['pack'].pack_mb, $result['pack'].models_mb)
     } else { 'pack: already installed' }),
   ("app: ready in {0:N0} s on port {1}" -f $result['app'].ready_s, $result['app'].port),
+  $gpuLine,
   "drop: $($result['os_drop'])",
   $latencyLine,
   ("world: {0:N0} s from the start of the scan, {1:N0} triangles, {2} fused frames, {3} keyframes, closed normally: {4}" -f `

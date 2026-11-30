@@ -168,6 +168,31 @@ fn stop(slot: &Mutex<Option<Service>>) {
     }
 }
 
+/// What wry (0.57.1, `webview2/mod.rs`, `create_environment`) passes to WebView2 when `additional_browser_args` is not set:
+/// no "mini menu" or PDF overlays and no SmartScreen check. Setting the arguments *replaces* these, so they are kept here.
+const WRY_DISABLE_FEATURES: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+
+/// ...and, since wry's `autoplay` attribute is on by default and Tauri leaves it so, this one: a video the viewer plays
+/// (the moment's inset, the imagined fly-through) starts without a click in the page first.
+const WRY_AUTOPLAY: &str = "--autoplay-policy=no-user-gesture-required";
+
+/// Chromium's switch for the GPU process to use the high-performance adapter, the discrete card where the PC has two. It
+/// is the name of a GPU workaround (`force_high_performance_gpu`, gpu/config/gpu_workaround_list.txt); the browser process
+/// copies it to the GPU process (`GpuProcessHost`), whose start-up (`SetupGLDisplayManagerEGL` in gpu_init.cc) then makes the
+/// high-performance adapter the default one on Windows when there is more than one. WebView2's own default is the adapter
+/// Windows names as the system's, the integrated one on the owner's PC (the viewer's corner read "Integrated GPU"). Chromium
+/// also has `--force-high-performance-gpu` (hyphens, `kForceHighPerformanceGPU` in gpu_switches.cc), which `GpuProcessHost`
+/// turns into this one; this spelling is in every Chromium that was checked (120, 139, main, and the 157 of the e2e tests),
+/// the other only from 139.
+const HIGH_PERFORMANCE_GPU: &str = "--force_high_performance_gpu";
+
+/// The browser arguments of every window's WebView2. WebView2 shares a browser process and a user-data folder between the
+/// app's windows, and refuses a window whose arguments differ from the first's, so the startup, tools and viewer windows all
+/// take these.
+pub fn browser_args() -> String {
+    [WRY_DISABLE_FEATURES, WRY_AUTOPLAY, HIGH_PERFORMANCE_GPU].join(" ")
+}
+
 /// The script the viewer window runs before the page's own: the vault token, on our origin only.
 pub fn bootstrap(origin: &str, token: &str, version: &str) -> String {
     let json = |s: &str| serde_json::to_string(s).unwrap();
@@ -198,6 +223,7 @@ fn show_window(app: &AppHandle, label: &str, page: &str, title: &str, size: (f64
         return;
     }
     let built = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
+        .additional_browser_args(&browser_args())
         .title(title)
         .inner_size(size.0, size.1)
         .min_inner_size(480.0, 360.0)
@@ -248,6 +274,7 @@ fn open_main(app: &AppHandle, port: u16, token: &str, visible: bool) -> tauri::R
     let (nav_app, nav_origin) = (app.clone(), origin.clone());
     let (new_app, new_origin) = (app.clone(), origin.clone());
     WebviewWindowBuilder::new(app, MAIN, WebviewUrl::External(url))
+        .additional_browser_args(&browser_args())
         .title("DayCube")
         .inner_size(1440.0, 900.0)
         .min_inner_size(900.0, 600.0)
@@ -396,7 +423,7 @@ fn startup(app: &AppHandle, shell: &Shell) -> Result<(), String> {
             let probe_app = app.clone();
             let probe = move || {
                 if let Some(window) = probe_app.get_webview_window(MAIN) {
-                    let _ = window.eval(selftest::PROBE);
+                    let _ = window.eval(selftest::probe_script());
                 }
             };
             let report = selftest::run(port, receiver_required, Duration::from_secs(240), probe);
@@ -840,6 +867,23 @@ mod tests {
         // JSON-escaped: a token cannot end the string or the statement.
         assert!(script.contains(r#"token:"tok\"en</script>""#));
         assert!(script.contains("configurable:false"));
+    }
+
+    #[test]
+    fn webview_arguments_keep_wrys_defaults_and_ask_for_the_high_performance_gpu() {
+        let args = browser_args();
+        assert_eq!(
+            args,
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+             --autoplay-policy=no-user-gesture-required --force_high_performance_gpu"
+        );
+        let each: Vec<&str> = args.split(' ').collect();
+        // What setting the arguments would otherwise drop, and the switch itself, each once.
+        for wanted in [WRY_DISABLE_FEATURES, WRY_AUTOPLAY, "--force_high_performance_gpu"] {
+            assert_eq!(each.iter().filter(|a| **a == wanted).count(), 1, "{wanted} in {args}");
+        }
+        // Every argument is a switch of its own, with no stray space or quote that WebView2 would read as another.
+        assert!(each.iter().all(|a| a.starts_with("--") && !a.contains('"')), "{args}");
     }
 
     #[test]

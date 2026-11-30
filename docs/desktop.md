@@ -39,6 +39,53 @@ stops everything until the next sign-in.
 The tools window (`DayCube.exe --tools` opens it directly) runs `capture doctor`, installs the GPU
 packs, and opens the vault, logs and extension folders.
 
+## Which GPU draws the window
+
+On a PC with a processor's integrated graphics and a discrete card, the windows' WebView2 can draw on the integrated one (the
+viewer's corner then reads "Integrated GPU · 0.20 M splats a frame"). Every window
+is made with the browser argument `--force_high_performance_gpu` (`browser_args` in `lib.rs`), Chromium's switch that makes
+its GPU process use the high-performance adapter when there are two. Setting `additional_browser_args` replaces what Tauri
+(wry) passes by default, so `browser_args` repeats it (`--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection`
+and `--autoplay-policy=no-user-gesture-required`), and all three windows (startup, tools, viewer) take the same arguments:
+WebView2 refuses a window whose arguments differ from those of the others in the same user-data folder. A unit test holds
+the string.
+
+**What the self-test reports.** `DayCube.exe --self-test` runs a probe inside the viewer window (`PROBE` in `selftest.rs`), which
+posts to `/__desktop/probe` with the vault's token (the API keeps the last report and answers it as `probe` in `/__selftest`,
+which exists only in this mode). The self-test's report (`selftest.json`) then has:
+
+| Field | What it is |
+|---|---|
+| `webgl_renderer` | The GPU WebGL draws with in the window: `UNMASKED_RENDERER_WEBGL` (else `RENDERER`) of a context asked for with `powerPreference: 'high-performance'` on a canvas that is not in the page, as the viewer's renderers ask. `null` where there is no WebGL. The context is given up straight after. |
+| `frame_ms_median`, `frame_ms_p95` | The median and the 95th percentile (nearest rank) of the milliseconds between the window's `requestAnimationFrame` callbacks over 2 s (`PROBE_FRAMES_S`). About 16.7 ms on a 60 Hz display. |
+| `frames` | The callbacks counted (the intervals are one fewer): about 120 in 2 s at 60 Hz. |
+
+None of them decides `pass`: a CI runner has no GPU, so it reports a software renderer. A window that is hidden or minimised
+gets no animation frames from WebView2: the probe then reports 2 s (`PROBE_GRACE_S`) after the frames' time is over, with the
+two intervals `null` and `frames` 0, and the renderer all the same. The run waits for the report a few seconds
+(`PROBE_REPORT_WAIT`) after everything else has passed, and goes on without it if it does not come. `--self-test` shows the window unless `--background` is also given, and the probe neither shows nor focuses it. The frames
+are those of the page as it is, the viewer on its first view, not of a 3D scene.
+
+`apps/desktop/scripts/video-test.ps1` (with `-NoDrag` it never touches the mouse and captures no screen) copies the four
+fields into `video-test.json` as `window_gpu`, with the renderer's class, and prints one line:
+
+```
+window GPU: ANGLE (NVIDIA, NVIDIA GeForce RTX ... Direct3D11 ...) (discrete); frames median 16.7 ms, p95 17.1 ms (119)
+```
+
+The class is the viewer's own (`classifyGpu` in `splatBudget.ts`, whose three patterns the script repeats): `discrete`,
+`integrated`, `software` or `unknown`. On a PC with two GPUs, `integrated` means the switch did not take. It is never a failure of
+the script. It has not been run on a Windows PC yet; what a real window reports is the open question.
+
+**A reported side effect, not measured here.** Two reports from others, neither measured by us. A thread on the Construct forum
+("Issue regarding WV2 and discrete GPU", construct.net) reports subtle jank at about 55–56 frames a second where 60 are expected,
+and gives as its workaround setting `msedgewebview2.exe` to high performance in the NVIDIA settings. WebView2Feedback issue 5072,
+a feature request to force the high-power GPU, states (as its author's statement) that a WebGL request for "high-performance"
+still uses the integrated GPU on Windows, because Chromium does not composite content from different GPUs there. The median and
+the 95th percentile above are where such jank would show: a discrete renderer with a median or a 95th percentile well above
+16.7 ms on a 60 Hz display. If it does, the same per-app choice can be made in Windows itself, without the switch: Windows
+Settings › System › Display › Graphics › add `msedgewebview2.exe` (the WebView2 runtime's program) › Options › High performance.
+
 ## GPU packs
 
 Speech (transcripts, speakers, emotion), 3D memories (SHARP, recon), 3D from video (poses) and Imagined views
@@ -165,15 +212,18 @@ Development against a checkout's own environments: `DAYCUBE_DEV_ROOT=C:\DAYCUBE`
   Windows), restart and back-off, loopback HTTP, ports, the install layout and the variables passed to
   Python, settings and vault choice, the sign-in entry (Windows), the token script and navigation
   guard, packs (the poses pack's model fetch and its log, the `--install-pack` outcome), the self-test's
-  judgement, the tray's status text.
+  judgement, the probe's GPU and frame-interval report read from `/__selftest` (present, absent, malformed) and the run waiting
+  for it, the tray's status text.
 - `services/ingest/tests/test_desktop.py`: one origin, route fallback, cache headers and 304s, loopback
-  `Host` only, token rules under `/api`, the API's lifespan when mounted, the token probe, the request record.
+  `Host` only, token rules under `/api`, the API's lifespan when mounted, the token probe, the request record, the GPU probe's
+  report (`POST /__desktop/probe`: 204, 401 without the token, 400 for a body of another shape, answered back as `probe`).
 - `apps/viewer/e2e/desktop.spec.ts`: an injected token is bound at load and authorizes Ask.
 - `DayCube.exe --self-test --vault <dir> --report <file>`: starts as usual, then checks that the API
   answers, the window loaded the viewer and read its data, the injected token is on the page and
   accepted (a probe the app runs inside the window), and the receiver answers. A watchdog ends a
   stalled run with a report naming the last step. Exit code 0 only when all hold. The report says the API's
-  `port` (0 where the app stopped before it chose one).
+  `port` (0 where the app stopped before it chose one), and, not judged, the GPU the window draws with and its frame
+  intervals ([above](#which-gpu-draws-the-window)).
 - CI (`.github/workflows/desktop.yml`): builds the installer on `windows-latest`, installs it silently,
   seeds a vault with the installed Python, starts a receiver the way the checkout does, runs the
   self-test, checks the app took over that receiver, screenshots the window, and checks that no
