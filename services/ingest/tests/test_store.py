@@ -6,7 +6,7 @@ import sqlite3
 from contextlib import closing
 
 import pytest
-from conftest import DAY, WordEmbedder, clone_day
+from conftest import CAPTURE_DAY, DAY, WordEmbedder, capture_session, clone_day
 from ingest.ask.retrieve import retrieve
 from ingest.index.build import UNIT_COLUMNS
 from ingest.store import LifeStore
@@ -104,6 +104,29 @@ def test_incremental_updates_equal_a_rebuild_from_files(vault: Vault, tmp_path: 
     rebuilt.ensure()
     assert snapshot(store) == snapshot(rebuilt)
     assert store.stats()["days"] == 2
+
+
+def test_position_only_appends_keep_index_rows_and_new_evidence_still_rebuilds(vault: Vault) -> None:
+    capture_session(vault)
+    store = LifeStore(vault)
+    store.ensure([CAPTURE_DAY])
+    with store.connect() as db:
+        before = [tuple(r) for r in db.execute("SELECT * FROM units WHERE day = ?", (CAPTURE_DAY,))]
+        generation = db.execute("SELECT generation FROM days WHERE day = ?", (CAPTURE_DAY,)).fetchone()[0]
+    vault.append_lines(vault.root / "capture" / CAPTURE_DAY / "blocks.jsonl", [{"doc": "new", "blocks": []}])
+    store.ensure([CAPTURE_DAY])
+    with store.connect() as db:
+        assert [tuple(r) for r in db.execute("SELECT * FROM units WHERE day = ?", (CAPTURE_DAY,))] == before
+        assert db.execute("SELECT generation FROM days WHERE day = ?", (CAPTURE_DAY,)).fetchone()[0] == generation
+        assert db.execute("SELECT stamp FROM days WHERE day = ?", (CAPTURE_DAY,)).fetchone()[0] == store._stamp(
+            CAPTURE_DAY
+        )
+    vault.append_lines(vault.root / "capture" / CAPTURE_DAY / "browser.jsonl", [{"id": "new-search", "kind": "search",
+                       "t": f"{CAPTURE_DAY}T12:00:00-04:00", "query": "cobalt", "engine": "test"}])  # fmt: skip
+    assert retrieve(store, "cobalt", day=CAPTURE_DAY)[0]["id"] == "capture:search:new-search"
+    rebuilt = LifeStore(Vault(vault.root), path=vault.root / "rebuilt.sqlite")
+    rebuilt.ensure([CAPTURE_DAY])
+    assert snapshot(store) == snapshot(rebuilt)
 
 
 def test_searches_span_days_and_a_day_scope_stays_inside_it(vault: Vault) -> None:

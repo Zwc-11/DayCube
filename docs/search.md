@@ -39,6 +39,13 @@ unit.
   (mtime, size and inode of `day.json`, `events.jsonl`, `screens/ocr.jsonl`, moments and
   `places.json`) differs from the one stored. A reader never sees half a day, and a failed
   rebuild leaves the previous rows searchable.
+- **Live capture snapshots.** Indexing reads each capture JSONL file only up to its byte size
+  when the update starts. Appends can continue during collection and embedding without restarting
+  the update. The stored stamp describes that prefix; new bytes and files are picked up on the
+  next search, and the day is not marked current while newer inputs exist. Replacements,
+  truncations, edits and compressed-file changes still require a retry. A generation check prevents
+  an older snapshot from replacing another writer's newer index. This relies on live capture logs
+  being append-only; file stamps cannot detect an in-place rewrite that also grows the same file.
 - **Set statements, not triggers.** The keyword index and vectors are updated by one statement
   per day rather than a trigger per row; per-row triggers made a 5,053-unit day take 507 ms.
 - **Cheap freshness.** A query re-checks a day only when its file stamps changed since the

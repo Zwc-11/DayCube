@@ -154,6 +154,50 @@ def test_a_capture_becomes_a_training_set_with_opengl_poses_and_lidar_points(tmp
     assert len(init) == report["init"]["points"] + report["init"]["far_points"] + report["init"]["sky_points"]
 
 
+def test_partial_confidence_preserves_only_measured_near_points(tmp_path: Path) -> None:
+    from ingest.recon import single
+
+    capture = make_capture(tmp_path / "scan", frames=36)
+    conf = capture / "confidence"
+    (conf / "000022.png").unlink()
+    low = subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "256x192",
+         "-i", "pipe:0", "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1"],
+        input=bytes(dataset.DEPTH_W * dataset.DEPTH_H), check=True, capture_output=True,
+    ).stdout  # fmt: skip
+    for path in conf.glob("*.png"):
+        if path.stem != "000023":
+            path.write_bytes(low)
+    scene = single.read_scene(capture, capture / "rgb.mp4")
+    readings = single.lidar_of(capture, scene, [21, 22, 23])
+    assert set(readings) == {21, 23}
+    assert not readings[21][1].any()
+    depth, confidence = readings[23]
+    expected = int(np.count_nonzero((depth > 0.2) & (depth < 5.5) & (confidence >= 1)))
+    report = dataset.build(capture, tmp_path / "train", target=36, long_side=320, sky_points=0, say=lambda _: None)
+    assert report["missing_confidence_frames"] == [22]
+    assert report["init"]["from_points"] == expected > 0
+    assert report["check"]["ok"] is None
+
+
+def test_mesh_skips_missing_confidence_and_checks_only_independent_frames(tmp_path: Path) -> None:
+    pytest.importorskip("open3d")
+    from ingest.splat import mesh
+
+    capture = make_capture(tmp_path / "scan", frames=36)
+    for frame in (16, 18):
+        (capture / "confidence" / f"{frame:06d}.png").unlink()
+    partial = mesh.build(capture, tmp_path / "partial.glb", min_component=10, say=lambda _: None)
+    assert partial["fused_frames"] == 6
+    assert partial["missing_confidence_frames"] == [18]
+    assert partial["check"]["missing_confidence_frames"] == [16]
+    assert partial["check"]["frames"] == 1 and partial["check"]["points"] > 0
+    assert partial["check"]["median_m"] < 0.05
+    full = mesh.build(capture, tmp_path / "full.glb", every=1, min_component=10, say=lambda _: None)
+    assert full["fused_frames"] == 19 and full["check"]["median_m"] is None
+    assert full["check"]["frames"] == 0
+
+
 def test_the_check_refuses_poses_in_the_wrong_convention(tmp_path: Path) -> None:
     capture = make_capture(tmp_path / "scan")
     # The same walk with the camera looking backwards: what reading Stray's poses as OpenGL did.

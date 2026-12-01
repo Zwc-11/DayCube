@@ -326,13 +326,12 @@ def lidar_of(capture: Path, scene: Scene, frames: list[int]) -> dict[int, tuple[
     have = [i for i in frames if paths[i].is_file()]
     if not have:
         return {}
-    depth = dataset.read_maps([paths[i] for i in have], "gray16le", "<u2").astype(np.float32) / 1000.0
-    conf_paths = [capture / "confidence" / f"{int(scene.frame[i]):06d}.png" for i in have]
-    if all(p.is_file() for p in conf_paths):
-        conf = dataset.read_maps(conf_paths, "gray", "u1")
-    else:
-        conf = np.full(depth.shape, 2, np.uint8)
-    return {i: (depth[k], conf[k]) for k, i in enumerate(have)}
+    conf = dataset.confidence_maps(capture, [int(scene.frame[i]) for i in have])
+    paired = [i for i in have if int(scene.frame[i]) in conf]
+    if not paired:
+        return {}
+    depth = dataset.read_maps([paths[i] for i in paired], "gray16le", "<u2").astype(np.float32) / 1000.0
+    return {i: (depth[k], conf[int(scene.frame[i])]) for k, i in enumerate(paired)}
 
 
 def upsample(depth: np.ndarray, size: tuple[int, int]) -> np.ndarray:

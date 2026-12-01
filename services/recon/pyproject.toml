@@ -19,6 +19,15 @@ dependencies = [
   "numpy>=1.26,<3",
 ]
 
+[project.optional-dependencies]
+diffusion = [
+  "diffusers>=0.40,<1",
+  "accelerate>=1,<2",
+  "ftfy>=6,<7",
+  "sentencepiece>=0.2,<1",
+  "protobuf>=5,<7",
+]
+
 [dependency-groups]
 dev = ["pytest>=8,<10"]
 

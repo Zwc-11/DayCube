@@ -32,6 +32,48 @@ def test_sparse_snapshots_inherit_title_and_text_across_midnight(vault: Vault) -
     assert read_capture(vault, DAY).docs == {"document": ("next", "Original")}
 
 
+def test_appends_parse_only_new_block_bytes_and_do_not_change_previous_results(
+    vault: Vault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = path(vault)
+    vault.write_lines(source, [block("First", "Original")])
+    before = read_capture(vault, DAY)
+    offset = source.stat().st_size
+    vault.append_lines(source, [block("Next", "Updated")])
+    original = synthesize._iter_records
+    starts = []
+
+    def counted(source: Path, byte_limit: int | None = None, offset: int = 0):
+        starts.append(offset)
+        yield from original(source, byte_limit, offset)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(synthesize, "_iter_records", counted)
+        actual = read_capture(vault, DAY)
+    assert offset in starts
+    assert actual == read_capture(Vault(vault.root), DAY)
+    assert before.texts[("document", "p")][1] == "First"
+    assert actual.texts[("document", "p")][1] == "Next"
+
+
+def test_an_unterminated_projection_tail_is_revisited_after_completion(vault: Vault) -> None:
+    source = path(vault)
+    vault.write_lines(source, [block("First", "Original")])
+    read_capture(vault, DAY)
+    data = json.dumps(block("中文 final"), ensure_ascii=False).encode()
+    cut = data.index("中".encode()) + 1
+    with source.open("ab") as stream:
+        stream.write(data[:cut])
+    assert read_capture(vault, DAY).texts[("document", "p")][1] == "First"
+    with source.open("ab") as stream:
+        stream.write(data[cut:])
+    # A valid tail without a newline is still readable, but cannot be cached as an append prefix.
+    assert read_capture(vault, DAY).texts[("document", "p")][1] == "中文 final"
+    with source.open("ab") as stream:
+        stream.write(b"\n")
+    assert read_capture(vault, DAY) == read_capture(Vault(vault.root), DAY)
+
+
 def test_unchanged_files_are_not_reparsed_and_results_do_not_share_maps(
     vault: Vault, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -43,9 +85,9 @@ def test_unchanged_files_are_not_reparsed_and_results_do_not_share_maps(
     original = synthesize._iter_records
     calls = []
 
-    def counted(source: Path):
+    def counted(source: Path, byte_limit: int | None = None, offset: int = 0):
         calls.append(source)
-        yield from original(source)
+        yield from original(source, byte_limit, offset)
 
     monkeypatch.setattr(synthesize, "_iter_records", counted)
     result = read_capture(vault, DAY)
@@ -58,8 +100,12 @@ def test_unchanged_files_are_not_reparsed_and_results_do_not_share_maps(
 
 def test_same_size_write_uses_the_vault_write_version(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
     vault.write_lines(path(vault), [block("A")])
-    monkeypatch.setattr("ingest.vault.file_stamp", lambda _: (1, 100, 2))
-    monkeypatch.setattr(synthesize, "file_stamp", lambda _: (1, 100, 2))
+
+    def coarse_stamp(source: Path) -> tuple[int, int, int] | None:
+        return (1, source.stat().st_size, 2) if source.exists() else None
+
+    monkeypatch.setattr("ingest.vault.file_stamp", coarse_stamp)
+    monkeypatch.setattr(synthesize, "file_stamp", coarse_stamp)
     assert read_capture(vault, DAY).texts[("document", "p")][1] == "A"
     vault.write_lines(path(vault), [block("B")])
     assert read_capture(vault, DAY).texts[("document", "p")][1] == "B"
@@ -127,20 +173,52 @@ def test_oversized_projection_is_not_retained(vault: Vault) -> None:
         assert vault.capture_texts.size <= 256 and len(vault.capture_texts) == 0
 
 
-def test_a_file_changed_during_projection_is_not_cached_under_an_old_stamp(
+def test_an_append_during_projection_keeps_only_the_consumed_prefix(
     vault: Vault, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     vault.write_lines(path(vault), [block("Before")])
     original = synthesize._iter_records
     once = [False]
 
-    def appending(source: Path):
-        yield from original(source)
+    def appending(source: Path, byte_limit: int | None = None, offset: int = 0):
+        yield from original(source, byte_limit, offset)
         if source == path(vault) and not once[0]:
             once[0] = True
             vault.append_lines(source, [block("After")])
 
     monkeypatch.setattr(synthesize, "_iter_records", appending)
     assert read_capture(vault, DAY).texts[("document", "p")][1] == "Before"
-    assert vault.capture_texts.get(path(vault)) is None
+    cached = vault.capture_texts.get(path(vault))
+    assert cached is not None and cached[3] < path(vault).stat().st_size
     assert read_capture(vault, DAY).texts[("document", "p")][1] == "After"
+
+
+@pytest.mark.parametrize("change", ["replace", "truncate", "edit"])
+def test_a_rewrite_during_projection_cannot_be_cached(
+    vault: Vault, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    source = path(vault)
+    vault.write_lines(source, [block("Before")])
+    original = synthesize._iter_records
+    once = False
+
+    def changing(path: Path, byte_limit: int | None = None, offset: int = 0):
+        nonlocal once
+        yield from original(path, byte_limit, offset)
+        if path == source and not once:
+            once = True
+            if change == "replace":
+                vault.write_lines(source, [block("Newest")])
+            elif change == "truncate":
+                source.write_text(json.dumps(block("After")) + "\n", encoding="utf-8")
+            else:
+                stat = source.stat()
+                with source.open("r+b") as stream:
+                    stream.write(source.read_bytes().replace(b"Before", b"Newest"))
+                os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(synthesize, "_iter_records", changing)
+        assert read_capture(vault, DAY).texts[("document", "p")][1] == "Before"
+    assert vault.capture_texts.get(source) is None
+    assert read_capture(vault, DAY) == read_capture(Vault(vault.root), DAY)

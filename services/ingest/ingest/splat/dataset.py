@@ -244,6 +244,20 @@ def read_maps(paths: list[Path], pix_fmt: str, dtype: str) -> np.ndarray:
     return maps
 
 
+def confidence_maps(capture: Path, frames: list[int]) -> dict[int, np.ndarray]:
+    """Decode only recorded confidence maps, keyed by the original capture frame ID."""
+    paths = {i: capture / "confidence" / f"{i:06d}.png" for i in frames}
+    present = {i: path for i, path in paths.items() if path.is_file()}
+    if not present:
+        return {}
+    maps = read_maps(list(present.values()), "gray", "u1")
+    result = dict(zip(present, maps, strict=True))
+    for frame, confidence in result.items():
+        if confidence.max() > 2:
+            raise ValueError(f"Invalid ARKit confidence value in frame {frame}")
+    return result
+
+
 def unproject(u: np.ndarray, v: np.ndarray, z: np.ndarray, K: np.ndarray, c2w: np.ndarray, s: float) -> np.ndarray:
     """World points of depth-map pixels (u, v) at depth z; K at the video's resolution, ``s`` the
     depth map's width over the video's."""
@@ -480,7 +494,6 @@ def build(
     odo = read_odometry(capture, width, height)
     n = min(count, len(odo.frame))
     depth_of = {int(p.stem): p for p in (capture / "depth").glob("*.png")} if (capture / "depth").is_dir() else {}
-    conf_dir = capture / "confidence"
     say(f"Scoring {n} frames for sharpness")
     scores = sharpness(video, width, height)[:n]
     n = len(scores)  # a video can decode a frame short of its packet count
@@ -512,11 +525,13 @@ def build(
     far_colours: list[np.ndarray] = []
     samples = []
     init = None
+    missing_confidence = []
     if with_depth:
         say(f"Fusing LiDAR depth from {len(with_depth)} frames")
         depth = read_maps([depth_of[int(odo.frame[picks[k]])] for k in with_depth], "gray16le", "<u2")
-        conf_paths = [conf_dir / f"{int(odo.frame[picks[k]]):06d}.png" for k in with_depth]
-        conf = read_maps(conf_paths, "gray", "u1") if all(p.is_file() for p in conf_paths) else None
+        frame_ids = [int(odo.frame[picks[k]]) for k in with_depth]
+        conf = confidence_maps(capture, frame_ids)
+        missing_confidence = [i for i in frame_ids if i not in conf]
         rng = np.random.default_rng(0)
         # Frames about 0.9 s apart are compared: closer, a wrong pose barely moves anything.
         duration = float(odo.t[picks[-1]] - odo.t[picks[0]]) or 1.0
@@ -525,8 +540,11 @@ def build(
             i = picks[k]
             d = depth[j].astype(np.float32) / 1000.0
             mask = (d > 0.2) & (d < max_depth_m)
-            if conf is not None:
-                mask &= conf[j] >= min_confidence
+            confidence = conf.get(frame_ids[j])
+            if confidence is None:
+                mask.fill(False)
+            else:
+                mask &= confidence >= min_confidence
             pts = back_project(d, odo.K[i], odo.c2w[i], mask, DEPTH_W / width)
             v, u = np.nonzero(mask)
             col = small[k][v, u]
@@ -539,11 +557,11 @@ def build(
                 fv, fu = np.nonzero(beyond)
                 far.append(back_project(d, odo.K[i], odo.c2w[i], beyond, DEPTH_W / width))
                 far_colours.append(small[k][fv, fu])
-            if j + gap < len(with_depth) and len(pts) and j % 3 == 0:
+            if j + gap < len(with_depth) and frame_ids[j + gap] in conf and len(pts) and j % 3 == 0:
                 nxt = picks[with_depth[j + gap]]
                 pick = np.sort(rng.choice(len(pts), min(3000, len(pts)), replace=False))
                 d_next = depth[j + gap].astype(np.float32) / 1000.0
-                good = (d_next > 0.2) & (d_next < max_depth_m) & (conf[j + gap] >= 2 if conf is not None else True)
+                good = (d_next > 0.2) & (d_next < max_depth_m) & (conf[frame_ids[j + gap]] == 2)
                 samples.append({
                     "points": pts[pick], "u": u[pick], "v": v[pick], "z": d[v[pick], u[pick]], "colours": col[pick],
                     "K_from": odo.K[i], "c2w_from": odo.c2w[i],
@@ -551,6 +569,10 @@ def build(
                     "depth_to": d_next, "good_to": good, "image_to": small[with_depth[j + gap]],
                 })  # fmt: skip
         xyz = np.concatenate(points)
+        if not len(xyz):
+            raise ValueError(
+                f"No near LiDAR samples passed the confidence filter ({len(missing_confidence)} maps missing)"
+            )
         rgb = np.concatenate(colours).astype(np.float64)
         merged, merged_rgb, used = voxel_merge(xyz, rgb, voxel_m, max_points)
         init = {"points": int(len(merged)), "from_points": int(len(xyz)), "voxel_m": round(used, 4), "far_points": 0}
@@ -596,5 +618,6 @@ def build(
         "path_m": round(float(np.linalg.norm(np.diff(odo.c2w[:n, :3, 3], axis=0), axis=1).sum()), 1),
         "extent_m": [round(float(v), 1) for v in span.max(0) - span.min(0)],
         "init": init,
+        "missing_confidence_frames": missing_confidence,
         "check": verdict,
     }

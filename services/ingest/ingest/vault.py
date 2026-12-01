@@ -52,7 +52,9 @@ MOMENT_ID = re.compile(r"[A-Za-z0-9_-]+")
 SNAPSHOT_CACHE_BYTES = 64 << 20
 PAYLOAD_CACHE_BYTES = 32 << 20
 METADATA_CACHE_BYTES = 8 << 20  # each secondary cache; includes Python metadata and entry allowance
-CAPTURE_TEXT_CACHE_BYTES = 32 << 20  # decoded text projections, never retained capture geometry
+# Capture reads today's and yesterday's block texts together. The measured pair needs about
+# 42 MiB of conservatively charged projections; 32 MiB evicted one on every read (see performance).
+CAPTURE_TEXT_CACHE_BYTES = 64 << 20  # decoded text projections, never retained capture geometry
 # Finished days can be compacted: large logs become zstd frames beside their name (events.jsonl
 # -> events.jsonl.zst) and every reader decompresses transparently. Level 10 gets within a few
 # percent of the maximum ratio at a fraction of its time.

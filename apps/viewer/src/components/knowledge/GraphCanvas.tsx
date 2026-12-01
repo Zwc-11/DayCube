@@ -413,6 +413,7 @@ export const GraphCanvas = forwardRef<GraphHandle, GraphCanvasProps>(function Gr
 
   useEffect(() => {
     const st = s.current;
+    let disposed = false;
     const frame = (now: number) => {
       st.raf = 0;
       let again = false;
@@ -450,12 +451,20 @@ export const GraphCanvas = forwardRef<GraphHandle, GraphCanvasProps>(function Gr
       else st.last = 0;
     };
     const schedule = () => {
-      if (!st.raf) st.raf = requestAnimationFrame(frame);
+      if (!disposed && document.visibilityState !== 'hidden' && !st.raf) st.raf = requestAnimationFrame(frame);
     };
     scheduleRef.current = schedule;
+    const onVisibility = () => {
+      st.last = 0;
+      if (document.visibilityState === 'hidden') {
+        cancelAnimationFrame(st.raf);
+        st.raf = 0;
+      } else schedule();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
 
     sim.current = startSim((f) => {
-      if (f.id !== st.simId) return;
+      if (disposed || f.id !== st.simId) return;
       st.inflight = false;
       const pos = new Float32Array(f.buffer);
       for (let l = 0; l < st.local.length; l++) {
@@ -514,6 +523,9 @@ export const GraphCanvas = forwardRef<GraphHandle, GraphCanvasProps>(function Gr
       schedule();
     });
     return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      scheduleRef.current = () => undefined;
       observer.disconnect();
       cancelAnimationFrame(st.raf);
       st.raf = 0;

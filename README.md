@@ -91,6 +91,9 @@ client and converts the API's seconds-since-midnight into the renderer's decimal
   camera path on the map. Drop the exports into `vault/inbox/phone`. See [phone](docs/phone.md).
 - LiDAR scans in 3D: a LiDAR preview at once, then Gaussian splats trained on the GPU (Brush) from
   the video and ARKit's poses, viewed following the walk. See [splat](docs/splat.md).
+- Live street preview from an iPhone virtual camera or a video file. The Windows PC estimates depth
+  and road objects and renders a movable viewpoint. Run `live-preview.cmd`.
+  See [setup, measured rates and the LiDAR replay](docs/live-preview.md).
 - Speech in recordings: transcripts with word times (Qwen3-ASR and its aligner), who spoke
   (CAM++), emotion per turn (emotion2vec+), laughter and music (SenseVoice) and filler words, in
   English and Mandarin, on the GPU. See [speech](docs/speech.md).

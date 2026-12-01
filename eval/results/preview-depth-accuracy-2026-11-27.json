@@ -1,0 +1,1770 @@
+{
+  "model": "depth-anything/Depth-Anything-V2-Metric-Outdoor-Large-hf",
+  "capture": "20261025-024851/stray-scan",
+  "simulation": "sim-benchmark.zip",
+  "iphone": {
+    "calibration": {
+      "scale": 0.28047525838885373,
+      "first_scale": 0.2803358195092512,
+      "selected": [
+        {
+          "frame": 30,
+          "x": 192,
+          "y": 144,
+          "range_m": 3.350024815216763
+        },
+        {
+          "frame": 111,
+          "x": 249,
+          "y": 144,
+          "range_m": 3.3000991411904317
+        },
+        {
+          "frame": 192,
+          "x": 307,
+          "y": 144,
+          "range_m": 3.4952358013271816
+        },
+        {
+          "frame": 274,
+          "x": 345,
+          "y": 100,
+          "range_m": 3.8611742286976978
+        },
+        {
+          "frame": 355,
+          "x": 249,
+          "y": 144,
+          "range_m": 5.54125656286986
+        },
+        {
+          "frame": 437,
+          "x": 345,
+          "y": 144,
+          "range_m": 4.03648689727104
+        },
+        {
+          "frame": 600,
+          "x": 307,
+          "y": 144,
+          "range_m": 3.484526274161755
+        },
+        {
+          "frame": 681,
+          "x": 307,
+          "y": 144,
+          "range_m": 3.970630159689652
+        }
+      ]
+    },
+    "hfov_deg": 71.49557423657848,
+    "eligible_calibration_frames": [
+      30,
+      111,
+      192,
+      274,
+      355,
+      437,
+      518,
+      600,
+      681,
+      763,
+      844,
+      926
+    ],
+    "held_out_frames": [
+      1007,
+      1089,
+      1415,
+      1496,
+      1578,
+      1659,
+      1741,
+      1904,
+      1985,
+      2067,
+      2148,
+      2230,
+      2311,
+      2393,
+      2556,
+      2637,
+      2719,
+      2800,
+      2882,
+      2963,
+      3045,
+      3289,
+      3371,
+      3452,
+      3534,
+      3615,
+      3697,
+      3778,
+      3860
+    ],
+    "too_few_truth_pixels": [
+      1170,
+      1252,
+      1333,
+      1822,
+      2474,
+      3126,
+      3208
+    ],
+    "evaluated_pixels": 609331,
+    "mean_valid_prediction_coverage": 1.0,
+    "wire_depth_sha256": "cb884914bd1e7f80fe541f7f73286f0b2fa9c2d74e3be247c076eb0168299f44",
+    "sampled_rgb_truth_intrinsics_sha256": "6227ce58af34f3b741a39519b79e0c8a4726be2f0d981248e1da000f19681bcb",
+    "raw": {
+      "median_frame_median_rel": 2.0170222572399954,
+      "mean_frame_mean_rel": 2.2041489359393927,
+      "median_frame_p90_rel": 2.5266294732272083
+    },
+    "one_reference": {
+      "median_frame_median_rel": 0.16945229193853695,
+      "mean_frame_mean_rel": 0.20448896689630172,
+      "median_frame_p90_rel": 0.3335531384275172
+    },
+    "calibrated": {
+      "median_frame_median_rel": 0.16903917797375256,
+      "mean_frame_mean_rel": 0.20436115716983705,
+      "median_frame_p90_rel": 0.3332216481318605
+    }
+  },
+  "town": {
+    "calibration": {
+      "scale": 0.5076125006362229,
+      "first_scale": 0.5076125006362229,
+      "selected": [
+        {
+          "frame": 0,
+          "x": 38,
+          "y": 108,
+          "range_m": 13.414307124319155
+        },
+        {
+          "frame": 2,
+          "x": 192,
+          "y": 140,
+          "range_m": 6.345151087742627
+        },
+        {
+          "frame": 4,
+          "x": 192,
+          "y": 140,
+          "range_m": 6.335082386075661
+        },
+        {
+          "frame": 6,
+          "x": 192,
+          "y": 140,
+          "range_m": 6.339109962762871
+        },
+        {
+          "frame": 8,
+          "x": 38,
+          "y": 108,
+          "range_m": 11.724945091910538
+        },
+        {
+          "frame": 10,
+          "x": 192,
+          "y": 140,
+          "range_m": 6.0712883556674555
+        },
+        {
+          "frame": 12,
+          "x": 192,
+          "y": 140,
+          "range_m": 6.123644452090588
+        },
+        {
+          "frame": 14,
+          "x": 134,
+          "y": 108,
+          "range_m": 11.88765624533311
+        },
+        {
+          "frame": 16,
+          "x": 192,
+          "y": 140,
+          "range_m": 6.278698712965318
+        }
+      ]
+    },
+    "hfov_deg": 69.4,
+    "eligible_calibration_frames": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      21,
+      23
+    ],
+    "held_out_frames": [
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      61,
+      63,
+      65,
+      67,
+      69,
+      71,
+      73,
+      75,
+      77,
+      80,
+      82,
+      84,
+      86,
+      88,
+      90,
+      92,
+      94,
+      96,
+      99
+    ],
+    "too_few_truth_pixels": [],
+    "evaluated_pixels": 2854435,
+    "mean_valid_prediction_coverage": 1.0,
+    "wire_depth_sha256": "eba4a73e8586d588741d84509253a65a6472bf97ee5371de7d123c195f3afc69",
+    "sampled_rgb_truth_intrinsics_sha256": "73b2b452063e87965de1367c4a73b8e502013cfcc5ce558f8c1c20eb18919546",
+    "raw": {
+      "median_frame_median_rel": 0.8885463578402953,
+      "mean_frame_mean_rel": 0.8996543761159926,
+      "median_frame_p90_rel": 1.1793821815172936
+    },
+    "one_reference": {
+      "median_frame_median_rel": 0.06667146215652525,
+      "mean_frame_mean_rel": 0.09430239457400334,
+      "median_frame_p90_rel": 0.21800436096540945
+    },
+    "calibrated": {
+      "median_frame_median_rel": 0.06667146215652525,
+      "mean_frame_mean_rel": 0.09430239457400334,
+      "median_frame_p90_rel": 0.21800436096540945
+    }
+  },
+  "town_novel_views": {
+    "behind": {
+      "size": [
+        208,
+        120
+      ],
+      "frames": 30,
+      "median_per_view": {
+        "raw": {
+          "coverage": 0.37605113412988955,
+          "within_10pct_of_all_valid": 0.007055373329713614,
+          "common_median_rel": 0.4639945604982503
+        },
+        "calibrated": {
+          "coverage": 0.3416969876669151,
+          "within_10pct_of_all_valid": 0.22640179608310104,
+          "common_median_rel": 0.04269059307766976
+        },
+        "true_source_depth": {
+          "coverage": 0.3285535672344574,
+          "within_10pct_of_all_valid": 0.31325550846957084
+        },
+        "calibrated_3s": {
+          "coverage": 0.7061327742752215,
+          "within_10pct_of_all_valid": 0.5359528891210149
+        }
+      },
+      "views": [
+        {
+          "target_frame": 8,
+          "source_frame": 25,
+          "history_frames": 1,
+          "raw": {
+            "coverage": 0.35471177639852336,
+            "within_10pct_of_all_valid": 0.010668938379781754,
+            "common_median_rel": 0.4072198039107575
+          },
+          "calibrated": {
+            "coverage": 0.32323232323232326,
+            "within_10pct_of_all_valid": 0.2087947750598353,
+            "common_median_rel": 0.039137847232820766
+          },
+          "true_source_depth": {
+            "coverage": 0.3113869619893716,
+            "within_10pct_of_all_valid": 0.29390288426433003
+          },
+          "calibrated_3s": {
+            "coverage": 0.32323232323232326,
+            "within_10pct_of_all_valid": 0.2087947750598353
+          },
+          "common_pixels": 7772
+        },
+        {
+          "target_frame": 9,
+          "source_frame": 27,
+          "history_frames": 2,
+          "raw": {
+            "coverage": 0.36561537214204637,
+            "within_10pct_of_all_valid": 0.011877736338576294,
+            "common_median_rel": 0.4019639998731237
+          },
+          "calibrated": {
+            "coverage": 0.3341576131019945,
+            "within_10pct_of_all_valid": 0.22158261715582941,
+            "common_median_rel": 0.039601671114304904
+          },
+          "true_source_depth": {
+            "coverage": 0.3267796335333225,
+            "within_10pct_of_all_valid": 0.3013620885357548
+          },
+          "calibrated_3s": {
+            "coverage": 0.38754661910167015,
+            "within_10pct_of_all_valid": 0.2514999189233014
+          },
+          "common_pixels": 7992
+        },
+        {
+          "target_frame": 10,
+          "source_frame": 29,
+          "history_frames": 3,
+          "raw": {
+            "coverage": 0.37345491388044577,
+            "within_10pct_of_all_valid": 0.011752786220871328,
+            "common_median_rel": 0.40789210016209687
+          },
+          "calibrated": {
+            "coverage": 0.3452887537993921,
+            "within_10pct_of_all_valid": 0.22099290780141845,
+            "common_median_rel": 0.0382545171599884
+          },
+          "true_source_depth": {
+            "coverage": 0.33876393110435665,
+            "within_10pct_of_all_valid": 0.3075177304964539
+          },
+          "calibrated_3s": {
+            "coverage": 0.4500911854103343,
+            "within_10pct_of_all_valid": 0.2925227963525836
+          },
+          "common_pixels": 8184
+        },
+        {
+          "target_frame": 11,
+          "source_frame": 31,
+          "history_frames": 4,
+          "raw": {
+            "coverage": 0.38340289314802056,
+            "within_10pct_of_all_valid": 0.011791401596499048,
+            "common_median_rel": 0.4165128613837976
+          },
+          "calibrated": {
+            "coverage": 0.3586044815430123,
+            "within_10pct_of_all_valid": 0.2388670529600065,
+            "common_median_rel": 0.040335356739643835
+          },
+          "true_source_depth": {
+            "coverage": 0.35110822966894933,
+            "within_10pct_of_all_valid": 0.3182057619838729
+          },
+          "calibrated_3s": {
+            "coverage": 0.5249402325864095,
+            "within_10pct_of_all_valid": 0.3538230884557721
+          },
+          "common_pixels": 8494
+        },
+        {
+          "target_frame": 12,
+          "source_frame": 35,
+          "history_frames": 6,
+          "raw": {
+            "coverage": 0.3753649043139799,
+            "within_10pct_of_all_valid": 0.009163152773272787,
+            "common_median_rel": 0.4425633943427686
+          },
+          "calibrated": {
+            "coverage": 0.34369931884528054,
+            "within_10pct_of_all_valid": 0.22478105741161206,
+            "common_median_rel": 0.04426785169951658
+          },
+          "true_source_depth": {
+            "coverage": 0.34021245540058387,
+            "within_10pct_of_all_valid": 0.29674829711320144
+          },
+          "calibrated_3s": {
+            "coverage": 0.6330278949075576,
+            "within_10pct_of_all_valid": 0.44104768083036006
+          },
+          "common_pixels": 8252
+        },
+        {
+          "target_frame": 13,
+          "source_frame": 37,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.3868142561732149,
+            "within_10pct_of_all_valid": 0.005271053805295382,
+            "common_median_rel": 0.447932429090491
+          },
+          "calibrated": {
+            "coverage": 0.3573369014312938,
+            "within_10pct_of_all_valid": 0.24275230101771886,
+            "common_median_rel": 0.03822210871496218
+          },
+          "true_source_depth": {
+            "coverage": 0.35251185987106193,
+            "within_10pct_of_all_valid": 0.3101812431577667
+          },
+          "calibrated_3s": {
+            "coverage": 0.741475084134128,
+            "within_10pct_of_all_valid": 0.5354174269148116
+          },
+          "common_pixels": 8578
+        },
+        {
+          "target_frame": 14,
+          "source_frame": 40,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.3775468788050978,
+            "within_10pct_of_all_valid": 0.0057228671158373245,
+            "common_median_rel": 0.4511121520905117
+          },
+          "calibrated": {
+            "coverage": 0.3440214303109019,
+            "within_10pct_of_all_valid": 0.24157805016640962,
+            "common_median_rel": 0.0389515581419716
+          },
+          "true_source_depth": {
+            "coverage": 0.33813621235489894,
+            "within_10pct_of_all_valid": 0.31333712151960386
+          },
+          "calibrated_3s": {
+            "coverage": 0.7185242308628947,
+            "within_10pct_of_all_valid": 0.5364883513272182
+          },
+          "common_pixels": 8259
+        },
+        {
+          "target_frame": 15,
+          "source_frame": 42,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.3764467005076142,
+            "within_10pct_of_all_valid": 0.007634517766497462,
+            "common_median_rel": 0.46595348532235126
+          },
+          "calibrated": {
+            "coverage": 0.34611167512690355,
+            "within_10pct_of_all_valid": 0.2514517766497462,
+            "common_median_rel": 0.04230908283879331
+          },
+          "true_source_depth": {
+            "coverage": 0.3386802030456853,
+            "within_10pct_of_all_valid": 0.32653807106598987
+          },
+          "calibrated_3s": {
+            "coverage": 0.7101725888324874,
+            "within_10pct_of_all_valid": 0.5463147208121827
+          },
+          "common_pixels": 8378
+        },
+        {
+          "target_frame": 16,
+          "source_frame": 44,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.37997317836388017,
+            "within_10pct_of_all_valid": 0.006583492502133539,
+            "common_median_rel": 0.4459976868513833
+          },
+          "calibrated": {
+            "coverage": 0.354330068679644,
+            "within_10pct_of_all_valid": 0.2580160117039867,
+            "common_median_rel": 0.043072103316546206
+          },
+          "true_source_depth": {
+            "coverage": 0.34221969358312676,
+            "within_10pct_of_all_valid": 0.33230381598732067
+          },
+          "calibrated_3s": {
+            "coverage": 0.7175194050473442,
+            "within_10pct_of_all_valid": 0.5688218799528589
+          },
+          "common_pixels": 8553
+        },
+        {
+          "target_frame": 17,
+          "source_frame": 46,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.37750040657017403,
+            "within_10pct_of_all_valid": 0.007318263132216621,
+            "common_median_rel": 0.4409774383550944
+          },
+          "calibrated": {
+            "coverage": 0.35306553911205074,
+            "within_10pct_of_all_valid": 0.25382175963571313,
+            "common_median_rel": 0.037540490714606356
+          },
+          "true_source_depth": {
+            "coverage": 0.34367376809237277,
+            "within_10pct_of_all_valid": 0.3383883558302163
+          },
+          "calibrated_3s": {
+            "coverage": 0.733615221987315,
+            "within_10pct_of_all_valid": 0.5926166856399414
+          },
+          "common_pixels": 8472
+        },
+        {
+          "target_frame": 18,
+          "source_frame": 50,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.36579514495994797,
+            "within_10pct_of_all_valid": 0.005895986662871549,
+            "common_median_rel": 0.4419510887381952
+          },
+          "calibrated": {
+            "coverage": 0.3285894360183792,
+            "within_10pct_of_all_valid": 0.21843614036514455,
+            "common_median_rel": 0.04865006959604523
+          },
+          "true_source_depth": {
+            "coverage": 0.31744805432440126,
+            "within_10pct_of_all_valid": 0.3097629406741756
+          },
+          "calibrated_3s": {
+            "coverage": 0.7529378278371894,
+            "within_10pct_of_all_valid": 0.6223722197373236
+          },
+          "common_pixels": 7936
+        },
+        {
+          "target_frame": 19,
+          "source_frame": 52,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.3756555677521649,
+            "within_10pct_of_all_valid": 0.006708135138431516,
+            "common_median_rel": 0.4435665414147161
+          },
+          "calibrated": {
+            "coverage": 0.3337805423425621,
+            "within_10pct_of_all_valid": 0.2117737935520592,
+            "common_median_rel": 0.05211176301629006
+          },
+          "true_source_depth": {
+            "coverage": 0.3221124527381388,
+            "within_10pct_of_all_valid": 0.3140220352075456
+          },
+          "calibrated_3s": {
+            "coverage": 0.7603366264178558,
+            "within_10pct_of_all_valid": 0.6293450420783022
+          },
+          "common_pixels": 8011
+        },
+        {
+          "target_frame": 20,
+          "source_frame": 54,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.38099882156934456,
+            "within_10pct_of_all_valid": 0.005038806940550205,
+            "common_median_rel": 0.457406998831277
+          },
+          "calibrated": {
+            "coverage": 0.33751879393717743,
+            "within_10pct_of_all_valid": 0.21435247267259946,
+            "common_median_rel": 0.055461795247734536
+          },
+          "true_source_depth": {
+            "coverage": 0.32813198423341056,
+            "within_10pct_of_all_valid": 0.3150879759437604
+          },
+          "calibrated_3s": {
+            "coverage": 0.766670730220651,
+            "within_10pct_of_all_valid": 0.6307854849851681
+          },
+          "common_pixels": 8090
+        },
+        {
+          "target_frame": 21,
+          "source_frame": 56,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.3820448270261491,
+            "within_10pct_of_all_valid": 0.005278544745817768,
+            "common_median_rel": 0.4579419537696836
+          },
+          "calibrated": {
+            "coverage": 0.33969465648854963,
+            "within_10pct_of_all_valid": 0.22316063017703427,
+            "common_median_rel": 0.04896931680233729
+          },
+          "true_source_depth": {
+            "coverage": 0.3289751502355043,
+            "within_10pct_of_all_valid": 0.3156163716095501
+          },
+          "calibrated_3s": {
+            "coverage": 0.7663634887120351,
+            "within_10pct_of_all_valid": 0.6346434952087056
+          },
+          "common_pixels": 8126
+        },
+        {
+          "target_frame": 22,
+          "source_frame": 58,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.38336713995943206,
+            "within_10pct_of_all_valid": 0.006734279918864098,
+            "common_median_rel": 0.4620356356741493
+          },
+          "calibrated": {
+            "coverage": 0.34620689655172415,
+            "within_10pct_of_all_valid": 0.21456389452332658,
+            "common_median_rel": 0.05352392018838503
+          },
+          "true_source_depth": {
+            "coverage": 0.33419878296146044,
+            "within_10pct_of_all_valid": 0.321947261663286
+          },
+          "calibrated_3s": {
+            "coverage": 0.7694929006085193,
+            "within_10pct_of_all_valid": 0.6207707910750507
+          },
+          "common_pixels": 8270
+        },
+        {
+          "target_frame": 23,
+          "source_frame": 61,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.3738548844750709,
+            "within_10pct_of_all_valid": 0.00867450344548034,
+            "common_median_rel": 0.45241548045131696
+          },
+          "calibrated": {
+            "coverage": 0.34548034049452775,
+            "within_10pct_of_all_valid": 0.2334414268342116,
+            "common_median_rel": 0.03999537287403537
+          },
+          "true_source_depth": {
+            "coverage": 0.3233887312525334,
+            "within_10pct_of_all_valid": 0.3131738954195379
+          },
+          "calibrated_3s": {
+            "coverage": 0.7706120794487231,
+            "within_10pct_of_all_valid": 0.6280097284150791
+          },
+          "common_pixels": 8246
+        },
+        {
+          "target_frame": 24,
+          "source_frame": 65,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.3573830261292283,
+            "within_10pct_of_all_valid": 0.013125379785294714,
+            "common_median_rel": 0.4811578358585594
+          },
+          "calibrated": {
+            "coverage": 0.32785092161231516,
+            "within_10pct_of_all_valid": 0.21219363986226453,
+            "common_median_rel": 0.04939597214900515
+          },
+          "true_source_depth": {
+            "coverage": 0.3037067044764027,
+            "within_10pct_of_all_valid": 0.2937816487745594
+          },
+          "calibrated_3s": {
+            "coverage": 0.6883127405306867,
+            "within_10pct_of_all_valid": 0.5005468908243873
+          },
+          "common_pixels": 7862
+        },
+        {
+          "target_frame": 25,
+          "source_frame": 67,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.36076462011987687,
+            "within_10pct_of_all_valid": 0.01239267779037745,
+            "common_median_rel": 0.495872025187697
+          },
+          "calibrated": {
+            "coverage": 0.3303904098493439,
+            "within_10pct_of_all_valid": 0.1993763162157784,
+            "common_median_rel": 0.059825279449447766
+          },
+          "true_source_depth": {
+            "coverage": 0.3076300016199579,
+            "within_10pct_of_all_valid": 0.2954398185647173
+          },
+          "calibrated_3s": {
+            "coverage": 0.691924509962741,
+            "within_10pct_of_all_valid": 0.5038069010205735
+          },
+          "common_pixels": 7930
+        },
+        {
+          "target_frame": 26,
+          "source_frame": 69,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.3668300984642814,
+            "within_10pct_of_all_valid": 0.013007010008509259,
+            "common_median_rel": 0.4934668036701174
+          },
+          "calibrated": {
+            "coverage": 0.33461647554601076,
+            "within_10pct_of_all_valid": 0.19275497386441914,
+            "common_median_rel": 0.06038759170189206
+          },
+          "true_source_depth": {
+            "coverage": 0.3115604359982171,
+            "within_10pct_of_all_valid": 0.3022812917865392
+          },
+          "calibrated_3s": {
+            "coverage": 0.7022164593378987,
+            "within_10pct_of_all_valid": 0.5178086632359495
+          },
+          "common_pixels": 7948
+        },
+        {
+          "target_frame": 27,
+          "source_frame": 71,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.3822873138869731,
+            "within_10pct_of_all_valid": 0.010466956063126294,
+            "common_median_rel": 0.5041017247474031
+          },
+          "calibrated": {
+            "coverage": 0.35271207756906975,
+            "within_10pct_of_all_valid": 0.22134772201712036,
+            "common_median_rel": 0.0585420244317274
+          },
+          "true_source_depth": {
+            "coverage": 0.3304393687370684,
+            "within_10pct_of_all_valid": 0.3201752606596617
+          },
+          "calibrated_3s": {
+            "coverage": 0.7100490892125442,
+            "within_10pct_of_all_valid": 0.5131648342731957
+          },
+          "common_pixels": 8380
+        },
+        {
+          "target_frame": 28,
+          "source_frame": 75,
+          "history_frames": 8,
+          "raw": {
+            "coverage": 0.3693767047999023,
+            "within_10pct_of_all_valid": 0.010747872816838333,
+            "common_median_rel": 0.5006041722883544
+          },
+          "calibrated": {
+            "coverage": 0.3377844725807108,
+            "within_10pct_of_all_valid": 0.2140210886292391,
+            "common_median_rel": 0.05144637988275047
+          },
+          "true_source_depth": {
+            "coverage": 0.3205634490900949,
+            "within_10pct_of_all_valid": 0.3081871106949477
+          },
+          "calibrated_3s": {
+            "coverage": 0.6927085453731222,
+            "within_10pct_of_all_valid": 0.5051500223914017
+          },
+          "common_pixels": 8064
+        },
+        {
+          "target_frame": 29,
+          "source_frame": 77,
+          "history_frames": 8,
+          "raw": {
+            "coverage": 0.38288415693563377,
+            "within_10pct_of_all_valid": 0.00509111479251687,
+            "common_median_rel": 0.4789507607572552
+          },
+          "calibrated": {
+            "coverage": 0.35019596751383897,
+            "within_10pct_of_all_valid": 0.2339488464180371,
+            "common_median_rel": 0.04041378164704207
+          },
+          "true_source_depth": {
+            "coverage": 0.3360539819790699,
+            "within_10pct_of_all_valid": 0.3242555254757768
+          },
+          "calibrated_3s": {
+            "coverage": 0.6901288940967312,
+            "within_10pct_of_all_valid": 0.4944846256414401
+          },
+          "common_pixels": 8454
+        },
+        {
+          "target_frame": 30,
+          "source_frame": 80,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.3769311655746987,
+            "within_10pct_of_all_valid": 0.003720779746016339,
+            "common_median_rel": 0.4706279522014609
+          },
+          "calibrated": {
+            "coverage": 0.3377416484672005,
+            "within_10pct_of_all_valid": 0.2407182722640136,
+            "common_median_rel": 0.03482836448942328
+          },
+          "true_source_depth": {
+            "coverage": 0.3261748766480628,
+            "within_10pct_of_all_valid": 0.320351047480385
+          },
+          "calibrated_3s": {
+            "coverage": 0.6489525196149801,
+            "within_10pct_of_all_valid": 0.469060907546712
+          },
+          "common_pixels": 8218
+        },
+        {
+          "target_frame": 31,
+          "source_frame": 82,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.38441936658172554,
+            "within_10pct_of_all_valid": 0.0023055454435141364,
+            "common_median_rel": 0.4701942513525712
+          },
+          "calibrated": {
+            "coverage": 0.3446588197225256,
+            "within_10pct_of_all_valid": 0.2540549286089876,
+            "common_median_rel": 0.033535329882631526
+          },
+          "true_source_depth": {
+            "coverage": 0.33660963475306394,
+            "within_10pct_of_all_valid": 0.3298143429195486
+          },
+          "calibrated_3s": {
+            "coverage": 0.6572826922299074,
+            "within_10pct_of_all_valid": 0.491485661125268
+          },
+          "common_pixels": 8359
+        },
+        {
+          "target_frame": 32,
+          "source_frame": 84,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.3865209471766849,
+            "within_10pct_of_all_valid": 0.001700060716454159,
+            "common_median_rel": 0.486582699950288
+          },
+          "calibrated": {
+            "coverage": 0.351183970856102,
+            "within_10pct_of_all_valid": 0.2565877352762599,
+            "common_median_rel": 0.036136845217315416
+          },
+          "true_source_depth": {
+            "coverage": 0.34082169601295287,
+            "within_10pct_of_all_valid": 0.33539769277474196
+          },
+          "calibrated_3s": {
+            "coverage": 0.6729811778992106,
+            "within_10pct_of_all_valid": 0.5276259866423801
+          },
+          "common_pixels": 8457
+        },
+        {
+          "target_frame": 33,
+          "source_frame": 86,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.3806901020573465,
+            "within_10pct_of_all_valid": 0.0032399157621901833,
+            "common_median_rel": 0.4962259248341585
+          },
+          "calibrated": {
+            "coverage": 0.3467924833954317,
+            "within_10pct_of_all_valid": 0.2676575409039365,
+            "common_median_rel": 0.03943337727907714
+          },
+          "true_source_depth": {
+            "coverage": 0.3337923213996436,
+            "within_10pct_of_all_valid": 0.32982342459096065
+          },
+          "calibrated_3s": {
+            "coverage": 0.6886845942005508,
+            "within_10pct_of_all_valid": 0.5489632269560991
+          },
+          "common_pixels": 8295
+        },
+        {
+          "target_frame": 34,
+          "source_frame": 90,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.3485591537307989,
+            "within_10pct_of_all_valid": 0.00960564179467434,
+            "common_median_rel": 0.520603136210154
+          },
+          "calibrated": {
+            "coverage": 0.29878814898877315,
+            "within_10pct_of_all_valid": 0.22802253475459003,
+            "common_median_rel": 0.04713780165993975
+          },
+          "true_source_depth": {
+            "coverage": 0.29283021926802577,
+            "within_10pct_of_all_valid": 0.28893932638917036
+          },
+          "calibrated_3s": {
+            "coverage": 0.6980099704130021,
+            "within_10pct_of_all_valid": 0.5447655331739149
+          },
+          "common_pixels": 7219
+        },
+        {
+          "target_frame": 35,
+          "source_frame": 92,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.3507505070993915,
+            "within_10pct_of_all_valid": 0.00616632860040568,
+            "common_median_rel": 0.5129069208211783
+          },
+          "calibrated": {
+            "coverage": 0.29703853955375253,
+            "within_10pct_of_all_valid": 0.22462474645030425,
+            "common_median_rel": 0.052585870174937765
+          },
+          "true_source_depth": {
+            "coverage": 0.29010141987829613,
+            "within_10pct_of_all_valid": 0.28620689655172415
+          },
+          "calibrated_3s": {
+            "coverage": 0.7223935091277891,
+            "within_10pct_of_all_valid": 0.5647058823529412
+          },
+          "common_pixels": 7149
+        },
+        {
+          "target_frame": 36,
+          "source_frame": 94,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.3561476908079126,
+            "within_10pct_of_all_valid": 0.0073520451683658965,
+            "common_median_rel": 0.5112583572023146
+          },
+          "calibrated": {
+            "coverage": 0.29668142491571553,
+            "within_10pct_of_all_valid": 0.23477801697875625,
+            "common_median_rel": 0.05306933636954847
+          },
+          "true_source_depth": {
+            "coverage": 0.2901823794630164,
+            "within_10pct_of_all_valid": 0.28603923798692066
+          },
+          "calibrated_3s": {
+            "coverage": 0.7473902270604005,
+            "within_10pct_of_all_valid": 0.5835330435842235
+          },
+          "common_pixels": 7087
+        },
+        {
+          "target_frame": 37,
+          "source_frame": 96,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.3605303831448792,
+            "within_10pct_of_all_valid": 0.006792483527210608,
+            "common_median_rel": 0.5062307686550409
+          },
+          "calibrated": {
+            "coverage": 0.2976897421296673,
+            "within_10pct_of_all_valid": 0.2569755145204588,
+            "common_median_rel": 0.034982992576481964
+          },
+          "true_source_depth": {
+            "coverage": 0.29354103961604167,
+            "within_10pct_of_all_valid": 0.28959570487269176
+          },
+          "calibrated_3s": {
+            "coverage": 0.7656389815342065,
+            "within_10pct_of_all_valid": 0.6072968355974945
+          },
+          "common_pixels": 7075
+        }
+      ]
+    },
+    "above": {
+      "size": [
+        208,
+        120
+      ],
+      "frames": 30,
+      "median_per_view": {
+        "raw": {
+          "coverage": 0.14869791666666665,
+          "within_10pct_of_all_valid": 0.0,
+          "common_median_rel": 0.17247370772213694
+        },
+        "calibrated": {
+          "coverage": 0.1812900641025641,
+          "within_10pct_of_all_valid": 0.17990785256410258,
+          "common_median_rel": 0.004874357220690129
+        },
+        "true_source_depth": {
+          "coverage": 0.1753205128205128,
+          "within_10pct_of_all_valid": 0.1751602564102564
+        },
+        "calibrated_3s": {
+          "coverage": 0.4615584935897436,
+          "within_10pct_of_all_valid": 0.45148237179487183
+        }
+      },
+      "views": [
+        {
+          "target_frame": 8,
+          "source_frame": 25,
+          "history_frames": 1,
+          "raw": {
+            "coverage": 0.140625,
+            "within_10pct_of_all_valid": 8.012820512820513e-05,
+            "common_median_rel": 0.1739271291284603
+          },
+          "calibrated": {
+            "coverage": 0.16762820512820512,
+            "within_10pct_of_all_valid": 0.16618589743589743,
+            "common_median_rel": 0.003872067470771845
+          },
+          "true_source_depth": {
+            "coverage": 0.16025641025641027,
+            "within_10pct_of_all_valid": 0.16017628205128207
+          },
+          "calibrated_3s": {
+            "coverage": 0.16762820512820512,
+            "within_10pct_of_all_valid": 0.16618589743589743
+          },
+          "common_pixels": 3049
+        },
+        {
+          "target_frame": 9,
+          "source_frame": 27,
+          "history_frames": 2,
+          "raw": {
+            "coverage": 0.14763621794871795,
+            "within_10pct_of_all_valid": 0.0033653846153846156,
+            "common_median_rel": 0.16837429536023274
+          },
+          "calibrated": {
+            "coverage": 0.17235576923076923,
+            "within_10pct_of_all_valid": 0.17099358974358975,
+            "common_median_rel": 0.006968413876484336
+          },
+          "true_source_depth": {
+            "coverage": 0.16538461538461538,
+            "within_10pct_of_all_valid": 0.16514423076923077
+          },
+          "calibrated_3s": {
+            "coverage": 0.21598557692307693,
+            "within_10pct_of_all_valid": 0.21374198717948717
+          },
+          "common_pixels": 3126
+        },
+        {
+          "target_frame": 10,
+          "source_frame": 29,
+          "history_frames": 3,
+          "raw": {
+            "coverage": 0.15376602564102565,
+            "within_10pct_of_all_valid": 0.008012820512820512,
+            "common_median_rel": 0.168573134660149
+          },
+          "calibrated": {
+            "coverage": 0.17399839743589743,
+            "within_10pct_of_all_valid": 0.17303685897435897,
+            "common_median_rel": 0.006250980281728047
+          },
+          "true_source_depth": {
+            "coverage": 0.16935096153846155,
+            "within_10pct_of_all_valid": 0.16907051282051283
+          },
+          "calibrated_3s": {
+            "coverage": 0.26474358974358975,
+            "within_10pct_of_all_valid": 0.2610176282051282
+          },
+          "common_pixels": 3120
+        },
+        {
+          "target_frame": 11,
+          "source_frame": 31,
+          "history_frames": 4,
+          "raw": {
+            "coverage": 0.15745192307692307,
+            "within_10pct_of_all_valid": 0.01109775641025641,
+            "common_median_rel": 0.16843068461895006
+          },
+          "calibrated": {
+            "coverage": 0.17680288461538463,
+            "within_10pct_of_all_valid": 0.17552083333333332,
+            "common_median_rel": 0.005980345156178513
+          },
+          "true_source_depth": {
+            "coverage": 0.17123397435897436,
+            "within_10pct_of_all_valid": 0.17091346153846154
+          },
+          "calibrated_3s": {
+            "coverage": 0.31650641025641024,
+            "within_10pct_of_all_valid": 0.31053685897435895
+          },
+          "common_pixels": 3153
+        },
+        {
+          "target_frame": 12,
+          "source_frame": 35,
+          "history_frames": 6,
+          "raw": {
+            "coverage": 0.13473557692307692,
+            "within_10pct_of_all_valid": 0.006810897435897436,
+            "common_median_rel": 0.16145451174705494
+          },
+          "calibrated": {
+            "coverage": 0.16490384615384615,
+            "within_10pct_of_all_valid": 0.16458333333333333,
+            "common_median_rel": 0.008557315043249747
+          },
+          "true_source_depth": {
+            "coverage": 0.16197916666666667,
+            "within_10pct_of_all_valid": 0.16185897435897437
+          },
+          "calibrated_3s": {
+            "coverage": 0.38076923076923075,
+            "within_10pct_of_all_valid": 0.3721153846153846
+          },
+          "common_pixels": 2955
+        },
+        {
+          "target_frame": 13,
+          "source_frame": 37,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.1486378205128205,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.16503942884805745
+          },
+          "calibrated": {
+            "coverage": 0.183213141025641,
+            "within_10pct_of_all_valid": 0.1830128205128205,
+            "common_median_rel": 0.006574486118997025
+          },
+          "true_source_depth": {
+            "coverage": 0.17900641025641026,
+            "within_10pct_of_all_valid": 0.17856570512820513
+          },
+          "calibrated_3s": {
+            "coverage": 0.44887820512820514,
+            "within_10pct_of_all_valid": 0.4373397435897436
+          },
+          "common_pixels": 3357
+        },
+        {
+          "target_frame": 14,
+          "source_frame": 40,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.14310897435897435,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.1686436458768048
+          },
+          "calibrated": {
+            "coverage": 0.17732371794871796,
+            "within_10pct_of_all_valid": 0.17696314102564104,
+            "common_median_rel": 0.0056946706059289864
+          },
+          "true_source_depth": {
+            "coverage": 0.17311698717948718,
+            "within_10pct_of_all_valid": 0.17259615384615384
+          },
+          "calibrated_3s": {
+            "coverage": 0.4395833333333333,
+            "within_10pct_of_all_valid": 0.4344551282051282
+          },
+          "common_pixels": 3271
+        },
+        {
+          "target_frame": 15,
+          "source_frame": 42,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.14455128205128207,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.17212671072159913
+          },
+          "calibrated": {
+            "coverage": 0.17868589743589744,
+            "within_10pct_of_all_valid": 0.17852564102564103,
+            "common_median_rel": 0.0040668300018407155
+          },
+          "true_source_depth": {
+            "coverage": 0.17455929487179486,
+            "within_10pct_of_all_valid": 0.17411858974358974
+          },
+          "calibrated_3s": {
+            "coverage": 0.4452323717948718,
+            "within_10pct_of_all_valid": 0.4372596153846154
+          },
+          "common_pixels": 3265
+        },
+        {
+          "target_frame": 16,
+          "source_frame": 44,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.14787660256410257,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.1727629132878059
+          },
+          "calibrated": {
+            "coverage": 0.18537660256410257,
+            "within_10pct_of_all_valid": 0.18537660256410257,
+            "common_median_rel": 0.0038140434362945452
+          },
+          "true_source_depth": {
+            "coverage": 0.17752403846153847,
+            "within_10pct_of_all_valid": 0.17752403846153847
+          },
+          "calibrated_3s": {
+            "coverage": 0.4597355769230769,
+            "within_10pct_of_all_valid": 0.44771634615384615
+          },
+          "common_pixels": 3377
+        },
+        {
+          "target_frame": 17,
+          "source_frame": 46,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.15248397435897437,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.1694068282883996
+          },
+          "calibrated": {
+            "coverage": 0.18954326923076922,
+            "within_10pct_of_all_valid": 0.18954326923076922,
+            "common_median_rel": 0.004431220962716476
+          },
+          "true_source_depth": {
+            "coverage": 0.18225160256410255,
+            "within_10pct_of_all_valid": 0.18225160256410255
+          },
+          "calibrated_3s": {
+            "coverage": 0.4723557692307692,
+            "within_10pct_of_all_valid": 0.4608573717948718
+          },
+          "common_pixels": 3444
+        },
+        {
+          "target_frame": 18,
+          "source_frame": 50,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.13870192307692308,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.1699846726310854
+          },
+          "calibrated": {
+            "coverage": 0.175400641025641,
+            "within_10pct_of_all_valid": 0.175400641025641,
+            "common_median_rel": 0.0038229650763570433
+          },
+          "true_source_depth": {
+            "coverage": 0.17067307692307693,
+            "within_10pct_of_all_valid": 0.17067307692307693
+          },
+          "calibrated_3s": {
+            "coverage": 0.4592548076923077,
+            "within_10pct_of_all_valid": 0.44787660256410255
+          },
+          "common_pixels": 3180
+        },
+        {
+          "target_frame": 19,
+          "source_frame": 52,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.14875801282051282,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.17355203027147592
+          },
+          "calibrated": {
+            "coverage": 0.1831330128205128,
+            "within_10pct_of_all_valid": 0.1831330128205128,
+            "common_median_rel": 0.0041815462220300414
+          },
+          "true_source_depth": {
+            "coverage": 0.17848557692307693,
+            "within_10pct_of_all_valid": 0.17848557692307693
+          },
+          "calibrated_3s": {
+            "coverage": 0.4633814102564103,
+            "within_10pct_of_all_valid": 0.4528044871794872
+          },
+          "common_pixels": 3355
+        },
+        {
+          "target_frame": 20,
+          "source_frame": 54,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.1546474358974359,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.175532229217214
+          },
+          "calibrated": {
+            "coverage": 0.18806089743589743,
+            "within_10pct_of_all_valid": 0.18806089743589743,
+            "common_median_rel": 0.004549899831655102
+          },
+          "true_source_depth": {
+            "coverage": 0.18261217948717948,
+            "within_10pct_of_all_valid": 0.18261217948717948
+          },
+          "calibrated_3s": {
+            "coverage": 0.46830929487179485,
+            "within_10pct_of_all_valid": 0.46618589743589745
+          },
+          "common_pixels": 3450
+        },
+        {
+          "target_frame": 21,
+          "source_frame": 56,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.15993589743589742,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.17415353025618452
+          },
+          "calibrated": {
+            "coverage": 0.19146634615384617,
+            "within_10pct_of_all_valid": 0.19146634615384617,
+            "common_median_rel": 0.004818154919325801
+          },
+          "true_source_depth": {
+            "coverage": 0.1842948717948718,
+            "within_10pct_of_all_valid": 0.1842548076923077
+          },
+          "calibrated_3s": {
+            "coverage": 0.46911057692307695,
+            "within_10pct_of_all_valid": 0.46911057692307695
+          },
+          "common_pixels": 3513
+        },
+        {
+          "target_frame": 22,
+          "source_frame": 58,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.16534455128205128,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.17729470461924157
+          },
+          "calibrated": {
+            "coverage": 0.19431089743589744,
+            "within_10pct_of_all_valid": 0.19431089743589744,
+            "common_median_rel": 0.005048165009728378
+          },
+          "true_source_depth": {
+            "coverage": 0.1860176282051282,
+            "within_10pct_of_all_valid": 0.1859775641025641
+          },
+          "calibrated_3s": {
+            "coverage": 0.4774839743589744,
+            "within_10pct_of_all_valid": 0.4774839743589744
+          },
+          "common_pixels": 3562
+        },
+        {
+          "target_frame": 23,
+          "source_frame": 61,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.15364583333333334,
+            "within_10pct_of_all_valid": 0.0037259615384615387,
+            "common_median_rel": 0.16841534684403814
+          },
+          "calibrated": {
+            "coverage": 0.1814102564102564,
+            "within_10pct_of_all_valid": 0.1814102564102564,
+            "common_median_rel": 0.006065940917159951
+          },
+          "true_source_depth": {
+            "coverage": 0.1719551282051282,
+            "within_10pct_of_all_valid": 0.1719551282051282
+          },
+          "calibrated_3s": {
+            "coverage": 0.4795673076923077,
+            "within_10pct_of_all_valid": 0.4795673076923077
+          },
+          "common_pixels": 3225
+        },
+        {
+          "target_frame": 24,
+          "source_frame": 65,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.1344150641025641,
+            "within_10pct_of_all_valid": 0.009895833333333333,
+            "common_median_rel": 0.17307422203174583
+          },
+          "calibrated": {
+            "coverage": 0.15761217948717948,
+            "within_10pct_of_all_valid": 0.15761217948717948,
+            "common_median_rel": 0.004027928086180799
+          },
+          "true_source_depth": {
+            "coverage": 0.1483573717948718,
+            "within_10pct_of_all_valid": 0.1482772435897436
+          },
+          "calibrated_3s": {
+            "coverage": 0.41951121794871793,
+            "within_10pct_of_all_valid": 0.4193509615384615
+          },
+          "common_pixels": 2741
+        },
+        {
+          "target_frame": 25,
+          "source_frame": 67,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.1360977564102564,
+            "within_10pct_of_all_valid": 0.01578525641025641,
+            "common_median_rel": 0.1716231576578212
+          },
+          "calibrated": {
+            "coverage": 0.1622996794871795,
+            "within_10pct_of_all_valid": 0.16133814102564104,
+            "common_median_rel": 0.004843615029630932
+          },
+          "true_source_depth": {
+            "coverage": 0.15492788461538462,
+            "within_10pct_of_all_valid": 0.1546875
+          },
+          "calibrated_3s": {
+            "coverage": 0.4316907051282051,
+            "within_10pct_of_all_valid": 0.4281650641025641
+          },
+          "common_pixels": 2786
+        },
+        {
+          "target_frame": 26,
+          "source_frame": 69,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.13942307692307693,
+            "within_10pct_of_all_valid": 0.013100961538461539,
+            "common_median_rel": 0.1715266592505098
+          },
+          "calibrated": {
+            "coverage": 0.1704326923076923,
+            "within_10pct_of_all_valid": 0.16883012820512822,
+            "common_median_rel": 0.005434444429334606
+          },
+          "true_source_depth": {
+            "coverage": 0.1606971153846154,
+            "within_10pct_of_all_valid": 0.16041666666666668
+          },
+          "calibrated_3s": {
+            "coverage": 0.4512019230769231,
+            "within_10pct_of_all_valid": 0.4375801282051282
+          },
+          "common_pixels": 2869
+        },
+        {
+          "target_frame": 27,
+          "source_frame": 71,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.15232371794871793,
+            "within_10pct_of_all_valid": 0.005849358974358974,
+            "common_median_rel": 0.17613115085701714
+          },
+          "calibrated": {
+            "coverage": 0.1831330128205128,
+            "within_10pct_of_all_valid": 0.18092948717948718,
+            "common_median_rel": 0.005134970273965811
+          },
+          "true_source_depth": {
+            "coverage": 0.1752804487179487,
+            "within_10pct_of_all_valid": 0.1749599358974359
+          },
+          "calibrated_3s": {
+            "coverage": 0.46686698717948716,
+            "within_10pct_of_all_valid": 0.4519230769230769
+          },
+          "common_pixels": 3207
+        },
+        {
+          "target_frame": 28,
+          "source_frame": 75,
+          "history_frames": 8,
+          "raw": {
+            "coverage": 0.14427083333333332,
+            "within_10pct_of_all_valid": 0.00905448717948718,
+            "common_median_rel": 0.17327416063307988
+          },
+          "calibrated": {
+            "coverage": 0.16526442307692307,
+            "within_10pct_of_all_valid": 0.1639823717948718,
+            "common_median_rel": 0.004811420288377444
+          },
+          "true_source_depth": {
+            "coverage": 0.15997596153846153,
+            "within_10pct_of_all_valid": 0.15989583333333332
+          },
+          "calibrated_3s": {
+            "coverage": 0.45693108974358976,
+            "within_10pct_of_all_valid": 0.4510416666666667
+          },
+          "common_pixels": 2981
+        },
+        {
+          "target_frame": 29,
+          "source_frame": 77,
+          "history_frames": 8,
+          "raw": {
+            "coverage": 0.15360576923076924,
+            "within_10pct_of_all_valid": 0.0018830128205128205,
+            "common_median_rel": 0.17062483605538314
+          },
+          "calibrated": {
+            "coverage": 0.18677884615384616,
+            "within_10pct_of_all_valid": 0.18645833333333334,
+            "common_median_rel": 0.004905099411749325
+          },
+          "true_source_depth": {
+            "coverage": 0.1827724358974359,
+            "within_10pct_of_all_valid": 0.18265224358974358
+          },
+          "calibrated_3s": {
+            "coverage": 0.47459935897435895,
+            "within_10pct_of_all_valid": 0.46931089743589743
+          },
+          "common_pixels": 3464
+        },
+        {
+          "target_frame": 30,
+          "source_frame": 80,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.14751602564102564,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.17041677592833282
+          },
+          "calibrated": {
+            "coverage": 0.18044871794871795,
+            "within_10pct_of_all_valid": 0.18044871794871795,
+            "common_median_rel": 0.004076689087578744
+          },
+          "true_source_depth": {
+            "coverage": 0.17712339743589745,
+            "within_10pct_of_all_valid": 0.17712339743589745
+          },
+          "calibrated_3s": {
+            "coverage": 0.4465144230769231,
+            "within_10pct_of_all_valid": 0.4405448717948718
+          },
+          "common_pixels": 3333
+        },
+        {
+          "target_frame": 31,
+          "source_frame": 82,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.1544070512820513,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.17218450215646797
+          },
+          "calibrated": {
+            "coverage": 0.18838141025641025,
+            "within_10pct_of_all_valid": 0.18838141025641025,
+            "common_median_rel": 0.0037204057161568937
+          },
+          "true_source_depth": {
+            "coverage": 0.1830128205128205,
+            "within_10pct_of_all_valid": 0.1830128205128205
+          },
+          "calibrated_3s": {
+            "coverage": 0.4666666666666667,
+            "within_10pct_of_all_valid": 0.46005608974358975
+          },
+          "common_pixels": 3504
+        },
+        {
+          "target_frame": 32,
+          "source_frame": 84,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.15829326923076922,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.177760598899243
+          },
+          "calibrated": {
+            "coverage": 0.191786858974359,
+            "within_10pct_of_all_valid": 0.191786858974359,
+            "common_median_rel": 0.004429645113832148
+          },
+          "true_source_depth": {
+            "coverage": 0.18709935897435898,
+            "within_10pct_of_all_valid": 0.18709935897435898
+          },
+          "calibrated_3s": {
+            "coverage": 0.491786858974359,
+            "within_10pct_of_all_valid": 0.48669871794871794
+          },
+          "common_pixels": 3571
+        },
+        {
+          "target_frame": 33,
+          "source_frame": 86,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.1608573717948718,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.18282338685557997
+          },
+          "calibrated": {
+            "coverage": 0.1969551282051282,
+            "within_10pct_of_all_valid": 0.1969551282051282,
+            "common_median_rel": 0.0067162235732989295
+          },
+          "true_source_depth": {
+            "coverage": 0.1907051282051282,
+            "within_10pct_of_all_valid": 0.1907051282051282
+          },
+          "calibrated_3s": {
+            "coverage": 0.5207932692307692,
+            "within_10pct_of_all_valid": 0.5170673076923077
+          },
+          "common_pixels": 3645
+        },
+        {
+          "target_frame": 34,
+          "source_frame": 90,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.13577724358974358,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.18043654437878742
+          },
+          "calibrated": {
+            "coverage": 0.17403846153846153,
+            "within_10pct_of_all_valid": 0.17295673076923077,
+            "common_median_rel": 0.004759974481692075
+          },
+          "true_source_depth": {
+            "coverage": 0.16646634615384615,
+            "within_10pct_of_all_valid": 0.16646634615384615
+          },
+          "calibrated_3s": {
+            "coverage": 0.504286858974359,
+            "within_10pct_of_all_valid": 0.5029647435897436
+          },
+          "common_pixels": 3164
+        },
+        {
+          "target_frame": 35,
+          "source_frame": 92,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.14266826923076922,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.18254618942322898
+          },
+          "calibrated": {
+            "coverage": 0.1811698717948718,
+            "within_10pct_of_all_valid": 0.17592147435897437,
+            "common_median_rel": 0.006044881290335313
+          },
+          "true_source_depth": {
+            "coverage": 0.1753605769230769,
+            "within_10pct_of_all_valid": 0.1753605769230769
+          },
+          "calibrated_3s": {
+            "coverage": 0.49435096153846153,
+            "within_10pct_of_all_valid": 0.4891025641025641
+          },
+          "common_pixels": 3303
+        },
+        {
+          "target_frame": 36,
+          "source_frame": 94,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.15136217948717948,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.18381575499574532
+          },
+          "calibrated": {
+            "coverage": 0.19054487179487178,
+            "within_10pct_of_all_valid": 0.17936698717948718,
+            "common_median_rel": 0.006875078531896506
+          },
+          "true_source_depth": {
+            "coverage": 0.18381410256410258,
+            "within_10pct_of_all_valid": 0.18377403846153847
+          },
+          "calibrated_3s": {
+            "coverage": 0.5073317307692308,
+            "within_10pct_of_all_valid": 0.49615384615384617
+          },
+          "common_pixels": 3486
+        },
+        {
+          "target_frame": 37,
+          "source_frame": 96,
+          "history_frames": 7,
+          "raw": {
+            "coverage": 0.1595753205128205,
+            "within_10pct_of_all_valid": 0.0,
+            "common_median_rel": 0.17888417919301403
+          },
+          "calibrated": {
+            "coverage": 0.19771634615384615,
+            "within_10pct_of_all_valid": 0.1953525641025641,
+            "common_median_rel": 0.005215325859990072
+          },
+          "true_source_depth": {
+            "coverage": 0.1908253205128205,
+            "within_10pct_of_all_valid": 0.1906650641025641
+          },
+          "calibrated_3s": {
+            "coverage": 0.5137019230769231,
+            "within_10pct_of_all_valid": 0.5078926282051283
+          },
+          "common_pixels": 3615
+        }
+      ]
+    }
+  }
+}

@@ -323,11 +323,12 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ note, date, days, 
 
   /* ------------------------------ the side panel ---------------------------- */
 
-  const closePanel = () => {
+  const closePanel = useCallback(() => {
     setClosed(true);
     setLocal(false);
     if (note || date) onOpenNote(null);
-  };
+  }, [note, date, onOpenNote]);
+  const openDay3d = useCallback((day: string) => onOpenDate(day, '3d'), [onOpenDate]);
 
   const resizing = useRef<{ x: number; w: number } | null>(null);
   const onResizeDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -599,8 +600,8 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ note, date, days, 
               recordedDays={recordedDays}
               placesDays={placesDays}
               kindOf={kindOf}
-              onOpen={(p) => open(p)}
-              onOpenDay3d={(d) => onOpenDate(d, '3d')}
+              onOpen={open}
+              onOpenDay3d={openDay3d}
               onClose={closePanel}
             />
           </>

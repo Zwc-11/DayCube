@@ -82,8 +82,20 @@ def main() -> None:
     commands.add_parser("voices", help="Rebuild the voices across recordings and name them; how far apart they are")
     compact = commands.add_parser("compact", help="Compress large logs of finished days; reads stay transparent")
     compact.add_argument("--before", help="Compact every day before this date (default: today)")
+    mcp = commands.add_parser(
+        "mcp", help="Serve your memory to AI agents (Claude, Cursor, ...) over MCP on stdio; read-only"
+    )
+    mcp.add_argument("--print-config", action="store_true", help="Print the settings to paste into an MCP client")
     args = parser.parse_args()
     settings = Settings()
+    if args.command == "mcp":
+        from .mcp_server import client_config, serve
+
+        if args.print_config:
+            print(json.dumps(client_config(), indent=2))
+        else:
+            serve(settings)  # stdout carries the protocol from here: nothing else may print
+        return
     vault = Vault(settings.vault_root)
     vault.initialize()
     if args.command == "init":

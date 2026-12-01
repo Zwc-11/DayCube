@@ -28,6 +28,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
+from sys import getsizeof
 from urllib.parse import urlsplit
 
 from ..time import instant
@@ -59,12 +60,29 @@ APP_NAMES = {
 LOCK_APPS = frozenset({"lockapp.exe", "logonui.exe"})
 
 
-def _iter_records(path: Path) -> Iterator[Record]:
+def _record_lines(path: Path, byte_limit: int | None, offset: int = 0) -> Iterator[str | bytes]:
+    source = stored(path)
+    if byte_limit is None or source != path:
+        # Compacted logs are immutable; their full frame still gets integrity checked.
+        yield from text_lines(path)
+        return
+    with source.open("rb") as stream:
+        stream.seek(offset)
+        remaining = byte_limit - offset
+        while remaining > 0:
+            line = stream.readline(remaining)
+            if not line:
+                break
+            remaining -= len(line)
+            yield line
+
+
+def _iter_records(path: Path, byte_limit: int | None = None, offset: int = 0) -> Iterator[Record]:
     """JSON lines, skipping any that do not parse (a torn append, a hand edit): one bad line must
     not hide a day of capture."""
-    if not stored(path).exists():
+    if byte_limit == 0 or not stored(path).exists():
         return
-    for line in text_lines(path):
+    for line in _record_lines(path, byte_limit, offset):
         if line.strip():
             try:
                 value = json.loads(line)
@@ -74,30 +92,96 @@ def _iter_records(path: Path) -> Iterator[Record]:
                 yield value
 
 
-def _records(path: Path) -> list[Record]:
-    return list(_iter_records(path))
+def _records(path: Path, byte_limit: int | None = None) -> list[Record]:
+    return list(_iter_records(path, byte_limit))
 
 
-def _block_texts(vault: Vault, path: Path) -> tuple[dict, dict]:
-    """Retain only document metadata and block text, keyed by the physical file and write version."""
+def _block_texts(vault: Vault, path: Path, byte_limit: int | None = None) -> tuple[dict, dict]:
+    # Writers and readers may share a Vault. Cached maps are immutable after admission.
+    with vault.lock:
+        return _project_blocks(vault, path, byte_limit)
+
+
+def _entry_bytes(key: str | tuple, value: tuple[str, str]) -> int:
+    """Conservative projection accounting, including shared strings at every reference."""
+    return (
+        getsizeof(key)
+        + getsizeof(value)
+        + sum(getsizeof(v) for v in value)
+        + (sum(getsizeof(v) for v in key) if isinstance(key, tuple) else 0)
+    )
+
+
+def _project_blocks(vault: Vault, path: Path, byte_limit: int | None) -> tuple[dict, dict]:
+    """Reuse an append-only JSONL prefix; replacements, edits and older snapshots parse afresh.
+
+    Only texts/metadata are retained, within capture_texts' byte budget. Geometry is discarded.
+    Unterminated tails are read normally but never admitted as incremental prefixes.
+    """
     source = stored(path)
+    if byte_limit == 0 or not source.exists():
+        return {}, {}
     key = (source, vault.stamp(path), file_stamp(source))
+    limit = byte_limit if byte_limit is not None else (key[2][1] if key[2] is not None else 0)
     cached = vault.capture_texts.get(path)
-    if cached is not None and cached[0] == key:
+    if cached is not None and cached[0] == key and cached[3] == limit:
         return cached[1], cached[2]
-    docs: dict = {}
-    texts: dict = {}
-    for record in _iter_records(path):
+    offset = 0
+    if (
+        source == path
+        and cached is not None
+        and key[2] is not None
+        and cached[0][0] == source
+        and cached[0][2] is not None
+        and key[2][2] == cached[0][2][2]
+        and limit > cached[3]
+        and (key == cached[0] or key[2][1] > cached[0][2][1])
+    ):
+        offset = cached[3]
+        docs, texts = cached[1].copy(), cached[2].copy()
+        charged = cached[4] - getsizeof(cached[1]) - getsizeof(cached[2])
+    else:
+        docs, texts = {}, {}
+        charged = 2048  # cache key, tuple, path and dictionary bookkeeping
+    for record in _iter_records(path, limit, offset):
         doc = record.get("doc")
         if not doc:
             continue
-        docs[doc] = (record.get("url", ""), record.get("title", "") or docs.get(doc, ("", ""))[1])
+        previous = docs.get(doc)
+        value = (record.get("url", ""), record.get("title", "") or (previous[1] if previous else ""))
+        if offset:
+            charged += _entry_bytes(doc, value) - (_entry_bytes(doc, previous) if previous else 0)
+        docs[doc] = value
         for block in record.get("blocks", []):
             if block.get("text"):
-                texts[(doc, block["id"])] = (block.get("tag", ""), block["text"])
-    # A concurrent append/replacement cannot become a cache entry for the earlier stamp.
-    if key == (stored(path), vault.stamp(path), file_stamp(stored(path))):
-        vault.capture_texts.put_metadata(path, (key, docs, texts))
+                at, value = (doc, block["id"]), (block.get("tag", ""), block["text"])
+                previous = texts.get(at)
+                if offset:
+                    charged += _entry_bytes(at, value) - (_entry_bytes(at, previous) if previous else 0)
+                texts[at] = value
+    after = (stored(path), vault.stamp(path), file_stamp(stored(path)))
+    appended = (
+        source == path
+        and after[0] == source
+        and key[2] is not None
+        and after[2] is not None
+        and after[2][2] == key[2][2]
+        and after[2][1] > key[2][1]
+    )
+    # Bind the cache to both the observed file version and the prefix actually consumed. A
+    # capture append after collection leaves that prefix valid; edits/replacements do not.
+    if key[2] is not None and limit <= key[2][1] and (key == after or appended):
+        terminated = source != path or limit == 0
+        if not terminated:
+            with source.open("rb") as stream:
+                stream.seek(limit - 1)
+                terminated = stream.read(1) == b"\n"
+        if terminated:
+            if not offset:
+                charged += sum(_entry_bytes(k, v) for k, v in docs.items())
+                charged += sum(_entry_bytes(k, v) for k, v in texts.items())
+            charged += getsizeof(docs) + getsizeof(texts)
+            vault.capture_texts.put(path, (after, docs, texts, limit, charged), charged)
     return docs, texts
 
 
@@ -211,16 +295,33 @@ class CaptureDay:
     docs: dict[str, tuple[str, str]] = field(default_factory=dict)  # doc -> (url, title)
 
 
-def read_capture(vault: Vault, day: str) -> CaptureDay:
+def read_capture(vault: Vault, day: str, *, stamp: dict[str, list[int]] | None = None) -> CaptureDay:
+    """Read capture, optionally bounded to the physical file sizes in ``capture_stamp``.
+
+    Live JSONL files only append. A fixed byte boundary keeps a search finite while capture
+    continues; files absent from the stamp and incomplete trailing records wait for the next read.
+    The index writer checks replacements/truncations before publishing this snapshot.
+    """
     folder = vault.root / "capture" / day
     out = CaptureDay(day)
+
+    def byte_limit(path: Path) -> int | None:
+        if stamp is None:
+            return None
+        name = "capture/" + stored(path).relative_to(vault.root / "capture").as_posix()
+        found = stamp.get(name)
+        return found[1] if found is not None else 0
+
+    def records(path: Path) -> list[Record]:
+        return _records(path, byte_limit(path))
+
     previous = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
     for path in (vault.root / "capture" / previous / "blocks.jsonl", folder / "blocks.jsonl"):
-        docs, texts = _block_texts(vault, path)
+        docs, texts = _block_texts(vault, path, byte_limit(path))
         for doc, (url, title) in docs.items():
             out.docs[doc] = (url, title or out.docs.get(doc, ("", ""))[1])
         out.texts.update(texts)
-    browser = sorted(_records(folder / "browser.jsonl"), key=lambda r: instant(r["t"]))
+    browser = sorted(records(folder / "browser.jsonl"), key=lambda r: instant(r["t"]))
     out.visits = _visits(browser)
     for record in browser:
         kind = record.get("kind")
@@ -233,16 +334,16 @@ def read_capture(vault: Vault, day: str) -> CaptureDay:
         elif kind == "page":
             out.pages.append(record)
     out.media = _media(browser)
-    out.reads = [r for r in _records(folder / "reading.jsonl") if r.get("kind") == "read"]
+    out.reads = [r for r in records(folder / "reading.jsonl") if r.get("kind") == "read"]
     ends = {}
-    for record in _records(folder / "attention.jsonl"):
+    for record in records(folder / "attention.jsonl"):
         # One per dwell: its end when it ended today, else its start.
         if record.get("kind") == "dwell" and (record.get("phase") == "end" or record.get("dwell") not in ends):
             ends[record.get("dwell")] = record
     out.dwells = sorted(ends.values(), key=lambda r: instant(r["t"]))
-    fixations = _records(folder / "gaze.jsonl")
+    fixations = records(folder / "gaze.jsonl")
     out.looks = _looks(fixations, out)
-    windows = sorted(_records(folder / "windows.jsonl"), key=lambda r: instant(r["t"]))
+    windows = sorted(records(folder / "windows.jsonl"), key=lambda r: instant(r["t"]))
     if windows:
         # The last thing heard that day closes the app in front at the end.
         last = [windows[-1]["t"]] + ([browser[-1]["t"]] if browser else [])

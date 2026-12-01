@@ -30,7 +30,7 @@ from .contracts import ContractError
 from .generated.event import Event
 from .index.embed import Embedder, default_embedder
 from .notes.graph import NoteGraph
-from .notes.read import DayNotes, attach_notes, read_note
+from .notes.read import DayNotes, attach_notes
 from .store import EmbeddingModelChanged, LifeStore
 from .time import instant
 from .vault import Record, Vault, read_json
@@ -38,7 +38,9 @@ from .vault import Record, Vault, read_json
 log = logging.getLogger("daycube.api")
 
 MEMORY_FILES = {"photo.jpg": "image/jpeg", "memory.splat": "application/octet-stream"}
-MEDIA_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".svg", ".mp4", ".wav", ".m4a", ".mp3", ".glb", ".ply", ".spz", ".splat"})
+MEDIA_SUFFIXES = frozenset(
+    {".jpg", ".jpeg", ".png", ".svg", ".mp4", ".wav", ".m4a", ".mp3", ".glb", ".ply", ".spz", ".splat"}
+)
 # Types the platform may not know (Windows has no .m4a in its registry by default).
 MEDIA_TYPES = {
     ".m4a": "audio/mp4",
@@ -297,9 +299,9 @@ def create_app(settings: Settings | None = None, *, embedder: Embedder | None = 
         return Response(body, media_type="application/json", headers=headers)
 
     @app.get("/note")
-    def note(path: str = Query(..., max_length=1000)) -> Record:
-        """One note in vault/notes: its Markdown, its links (each with the note it opens) and backlinks."""
-        return read_note(store, path)
+    def note(path: str = Query(..., max_length=1000), date: str | None = None) -> Record:
+        """One note and its links. ``date`` refreshes its recorded day without building a day view."""
+        return day_notes.read(path, date)
 
     @app.get("/data")
     def data_center() -> Record:
@@ -571,7 +573,9 @@ def create_app(settings: Settings | None = None, *, embedder: Embedder | None = 
 
         vault.day_path(date, must_exist=False)
         now = local_now()
-        out = write_review(vault, store, date, settings.timezone, now=now, model=review_model, labeler=labeler, force=True)
+        out = write_review(
+            vault, store, date, settings.timezone, now=now, model=review_model, labeler=labeler, force=True
+        )
         if out["review"] is not None:
             refresh_daily(date)
         return view(vault, date, settings.timezone, now=now, writers=writers) | {

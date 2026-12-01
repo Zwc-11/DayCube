@@ -817,6 +817,495 @@
       }
     }
   },
+  "preview_detections": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "PreviewDetections",
+    "description": "Road objects inferred in this RGB frame only, ordered by detector confidence.",
+    "type": "array",
+    "maxItems": 16,
+    "items": {
+      "$ref": "#/$defs/StreetDetection"
+    },
+    "$defs": {
+      "StreetDetection": {
+        "title": "StreetDetection",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "label",
+          "confidence",
+          "box",
+          "depth_m"
+        ],
+        "properties": {
+          "label": {
+            "enum": [
+              "person",
+              "bicycle",
+              "car",
+              "motorcycle",
+              "bus",
+              "truck",
+              "traffic light"
+            ]
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "box": {
+            "description": "Left, top, right, bottom as fractions of source width and height.",
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "items": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "depth_m": {
+            "description": "Median inferred depth in the central part of the box, in metres. Null if unavailable.",
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0.1,
+            "maximum": 80
+          }
+        }
+      }
+    }
+  },
+  "preview_diffusion": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "PreviewDiffusionMeta",
+    "description": "Provenance and geometry metadata for live Wan2.1-VACE diffusion completion passes over the 4D world model.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "kind",
+      "model",
+      "steps",
+      "imagined_share",
+      "inference_ms",
+      "rollout_s",
+      "provenance"
+    ],
+    "properties": {
+      "kind": {
+        "description": "Whether this diffusion pass completed the world-space BEV road layer or a rendered novel view.",
+        "enum": [
+          "bev",
+          "view"
+        ]
+      },
+      "model": {
+        "description": "Local diffusion model identifier used to synthesize unseen pixels.",
+        "type": "string",
+        "minLength": 1
+      },
+      "steps": {
+        "description": "Number of denoising steps executed for this pass.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 50
+      },
+      "imagined_share": {
+        "description": "Fraction of covered output pixels synthesized by diffusion in [0, 1]; observed pixels remain unmodified.",
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      },
+      "imagined_cells": {
+        "description": "Count of unseen BEV texels populated by diffusion (for kind=bev).",
+        "type": "integer",
+        "minimum": 0
+      },
+      "inference_ms": {
+        "description": "Measured diffusion wall-clock time in milliseconds.",
+        "type": "number",
+        "minimum": 0
+      },
+      "origin_x": {
+        "description": "World X coordinate (metres) of BEV column 0 at the moment diffusion ran (for kind=bev).",
+        "type": "number"
+      },
+      "origin_z": {
+        "description": "World Z coordinate (metres) of BEV row 0 at the moment diffusion ran (for kind=bev).",
+        "type": "number"
+      },
+      "size": {
+        "description": "Square BEV texture side in texels (for kind=bev).",
+        "type": "integer",
+        "minimum": 32,
+        "maximum": 1024
+      },
+      "cell_m": {
+        "description": "Metres per BEV texel (for kind=bev).",
+        "type": "number",
+        "exclusiveMinimum": 0
+      },
+      "width": {
+        "description": "Output image width in pixels (for kind=view).",
+        "type": "integer",
+        "minimum": 64
+      },
+      "height": {
+        "description": "Output image height in pixels (for kind=view).",
+        "type": "integer",
+        "minimum": 64
+      },
+      "rollout_s": {
+        "description": "Forward rollout horizon in seconds at capture time (0 for present, >0 for imagined future).",
+        "type": "number",
+        "minimum": 0
+      },
+      "provenance": {
+        "description": "Explicit provenance disclosure distinguishing observed pixels from diffusion-synthesized fill.",
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  },
+  "preview_world": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "PreviewWorldFrame",
+    "description": "Incremental live 4D street world-model update: ego pose/yaw-rate, rolling BEV ground patch, tracked actors with future trajectory rollouts, and eviction telemetry.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "seq",
+      "media_time_s",
+      "reset",
+      "ego",
+      "bev",
+      "actors",
+      "stats"
+    ],
+    "properties": {
+      "seq": {
+        "description": "Monotonic accepted frame counter within the current session.",
+        "type": "integer",
+        "minimum": 0
+      },
+      "media_time_s": {
+        "description": "Source video or camera timestamp in seconds.",
+        "type": "number",
+        "minimum": 0
+      },
+      "reset": {
+        "description": "True when the viewer must clear prior static surfels, BEV map, and tracks.",
+        "type": "boolean"
+      },
+      "ego": {
+        "$ref": "#/$defs/WorldEgo"
+      },
+      "bev": {
+        "$ref": "#/$defs/WorldBev"
+      },
+      "actors": {
+        "description": "Live tracked 3D road users and static landmarks in world coordinates, with predicted future trajectories.",
+        "type": "array",
+        "maxItems": 24,
+        "items": {
+          "$ref": "#/$defs/WorldActor"
+        }
+      },
+      "stats": {
+        "$ref": "#/$defs/WorldStats"
+      }
+    },
+    "$defs": {
+      "Vec3": {
+        "type": "array",
+        "minItems": 3,
+        "maxItems": 3,
+        "items": {
+          "type": "number"
+        }
+      },
+      "WorldEgo": {
+        "title": "WorldEgo",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "position",
+          "rotation",
+          "velocity",
+          "speed_mps",
+          "yaw_rate_rps",
+          "motion_state",
+          "inliers",
+          "depth_scale",
+          "ground_y"
+        ],
+        "properties": {
+          "position": {
+            "description": "Camera world position [x, y, z] in metres (Three.js right-handed Y-up, initial forward -Z).",
+            "$ref": "#/$defs/Vec3"
+          },
+          "rotation": {
+            "description": "Row-major 3x3 camera-to-world rotation matrix in Three.js world axes.",
+            "type": "array",
+            "minItems": 9,
+            "maxItems": 9,
+            "items": {
+              "type": "number",
+              "minimum": -1.01,
+              "maximum": 1.01
+            }
+          },
+          "velocity": {
+            "description": "Estimated camera velocity [vx, vy, vz] in world m/s.",
+            "$ref": "#/$defs/Vec3"
+          },
+          "speed_mps": {
+            "description": "Estimated camera speed in m/s.",
+            "type": "number",
+            "minimum": 0
+          },
+          "yaw_rate_rps": {
+            "description": "Smoothed camera yaw rate around world +Y in radians/second for curved ego-path prediction.",
+            "type": "number"
+          },
+          "motion_state": {
+            "enum": [
+              "init",
+              "stationary",
+              "moving",
+              "cut"
+            ]
+          },
+          "inliers": {
+            "description": "Geometric static-background PnP inlier count for this pose update.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "depth_scale": {
+            "description": "Running temporal depth scale factor applied to keep monocular depth consistent across frames.",
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "ground_y": {
+            "description": "Estimated road-surface Y coordinate in world metres near the ego vehicle.",
+            "type": "number"
+          }
+        }
+      },
+      "WorldBev": {
+        "title": "WorldBev",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "size",
+          "cell_m",
+          "origin_x",
+          "origin_z",
+          "shift_x",
+          "shift_z"
+        ],
+        "properties": {
+          "size": {
+            "description": "Square BEV road-texture grid side in cells.",
+            "type": "integer",
+            "minimum": 32,
+            "maximum": 1024
+          },
+          "cell_m": {
+            "description": "Ground-plane metres per BEV texel.",
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "origin_x": {
+            "description": "World X coordinate (metres) of cell column 0.",
+            "type": "number"
+          },
+          "origin_z": {
+            "description": "World Z coordinate (metres) of cell row 0.",
+            "type": "number"
+          },
+          "shift_x": {
+            "description": "Integer cell shift along +X since the previous frame (for incremental GPU texture scroll).",
+            "type": "integer"
+          },
+          "shift_z": {
+            "description": "Integer cell shift along +Z since the previous frame (for incremental GPU texture scroll).",
+            "type": "integer"
+          }
+        }
+      },
+      "WorldActor": {
+        "title": "WorldActor",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "label",
+          "dynamic",
+          "confidence",
+          "box",
+          "position",
+          "velocity",
+          "yaw",
+          "size",
+          "color",
+          "brake",
+          "risk",
+          "future",
+          "age",
+          "missed"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "label": {
+            "enum": [
+              "person",
+              "bicycle",
+              "car",
+              "motorcycle",
+              "bus",
+              "truck",
+              "traffic light"
+            ]
+          },
+          "dynamic": {
+            "description": "True for movable road users excluded from static memory; false for static landmarks.",
+            "type": "boolean"
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "box": {
+            "description": "Latest normalized 2D bounding box [x0, y0, x1, y1] in the source frame.",
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "items": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "position": {
+            "description": "Filtered 3D world position [x, y, z] in metres.",
+            "$ref": "#/$defs/Vec3"
+          },
+          "velocity": {
+            "description": "Filtered 3D world velocity [vx, vy, vz] in m/s.",
+            "$ref": "#/$defs/Vec3"
+          },
+          "yaw": {
+            "description": "Heading angle in radians around world +Y (0 faces -Z).",
+            "type": "number"
+          },
+          "size": {
+            "description": "Estimated [width, height, length] in metres.",
+            "$ref": "#/$defs/Vec3"
+          },
+          "color": {
+            "description": "Sampled dominant foreground sRGB color [r, g, b] in 0..255.",
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            }
+          },
+          "brake": {
+            "description": "Heuristic brake/signal glow intensity in [0, 1].",
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "risk": {
+            "description": "Predicted near-horizon ego-path conflict score in [0, 1] over the 2.5 s rollout.",
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "future": {
+            "description": "Predicted world [x, z] waypoints at 0.5 s intervals up to 2.5 s ahead (empty for stationary/static actors).",
+            "type": "array",
+            "maxItems": 6,
+            "items": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "type": "number"
+              }
+            }
+          },
+          "age": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "missed": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "WorldStats": {
+        "title": "WorldStats",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "active_surfels",
+          "upserted_surfels",
+          "carved_surfels",
+          "window_evicted_surfels",
+          "total_carved",
+          "bev_cells",
+          "dynamic_pixels_gated",
+          "inference_ms"
+        ],
+        "properties": {
+          "active_surfels": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "upserted_surfels": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "carved_surfels": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "window_evicted_surfels": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total_carved": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bev_cells": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "dynamic_pixels_gated": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "inference_ms": {
+            "type": "number",
+            "minimum": 0
+          }
+        }
+      }
+    }
+  },
   "review": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "Review",

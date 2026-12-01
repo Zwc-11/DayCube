@@ -1,5 +1,5 @@
 import React from 'react';
-import { NotebookText, PanelLeft, PanelRight, Search, Settings } from 'lucide-react';
+import { NotebookText, PanelLeft, PanelRight, Radio, Search, Settings } from 'lucide-react';
 
 export type ViewMode = 'layer' | 'stack' | 'shelf';
 
@@ -87,6 +87,16 @@ export const TopBar = React.memo(function TopBar({
       </div>
 
       <div className="topbar__right">
+        <a
+          className="btn btn--secondary btn--sm"
+          href="http://127.0.0.1:7786/"
+          target="_blank"
+          rel="noreferrer"
+          aria-label="Live 4D world preview"
+          data-tip="Open the live 4D world model + diffusion preview (run live-preview.cmd)"
+        >
+          <Radio size={14} aria-hidden /> Live World
+        </a>
         {onOpenNotes && (
           <button
             type="button"

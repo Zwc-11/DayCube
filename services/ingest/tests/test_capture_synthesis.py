@@ -6,10 +6,52 @@ import pytest
 from conftest import CAPTURE_DAY, DAY, capture_session
 from ingest.ask.retrieve import retrieve
 from ingest.ask.service import ask
-from ingest.capture import capture_days, capture_units, read_capture
+from ingest.capture import capture_days, capture_stamp, capture_units, read_capture
 from ingest.capture.synthesize import has_capture_day
 from ingest.store import LifeStore
 from ingest.vault import Vault
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_capture_snapshot_bounds_all_logs_and_keeps_compacted_reads(vault: Vault, compacted: bool) -> None:
+    import zstandard
+
+    capture_session(vault)
+    expected = read_capture(vault, CAPTURE_DAY)
+    folder = vault.root / "capture" / CAPTURE_DAY
+    if compacted:
+        for path in folder.glob("*.jsonl"):
+            path.with_suffix(".jsonl.zst").write_bytes(zstandard.ZstdCompressor().compress(path.read_bytes()))
+            path.unlink()
+    stamp = capture_stamp(vault, CAPTURE_DAY)
+    assert read_capture(vault, CAPTURE_DAY, stamp=stamp) == expected
+    if compacted:
+        return
+    # A bounded read must ignore both appended bytes and a newly created log, even with a warm
+    # block-text cache populated by the unrestricted reader.
+    vault.append_lines(folder / "blocks.jsonl", [{"doc": "late-doc", "blocks": [{"id": "late", "text": "late"}]}])
+    vault.append_lines(folder / "browser.jsonl", [{"id": "late", "kind": "search", "query": "late",
+                                                "t": f"{CAPTURE_DAY}T11:00:00-04:00"}])  # fmt: skip
+    vault.append_lines(folder / "windows.jsonl", [{"id": "late-window", "kind": "window", "app": "code.exe",
+                                                "t": f"{CAPTURE_DAY}T11:00:00-04:00"}])  # fmt: skip
+    read_capture(vault, CAPTURE_DAY)  # cache now includes the appended block texts
+    assert read_capture(vault, CAPTURE_DAY, stamp=stamp) == expected
+    assert "late-doc" in read_capture(vault, CAPTURE_DAY).docs
+
+
+def test_capture_snapshot_ignores_a_torn_multibyte_record_until_the_next_read(vault: Vault) -> None:
+    capture_session(vault)
+    path = vault.root / "capture" / CAPTURE_DAY / "browser.jsonl"
+    record = json.dumps({"id": "late", "kind": "search", "query": "哈希表",
+                         "t": f"{CAPTURE_DAY}T11:00:00-04:00"}, ensure_ascii=False).encode() + b"\n"  # fmt: skip
+    split = record.index("哈".encode()) + 1
+    with path.open("ab") as stream:
+        stream.write(record[:split])
+    stamp = capture_stamp(vault, CAPTURE_DAY)
+    with path.open("ab") as stream:
+        stream.write(record[split:])
+    assert all(s["id"] != "late" for s in read_capture(vault, CAPTURE_DAY, stamp=stamp).searches)
+    assert read_capture(vault, CAPTURE_DAY).searches[-1]["query"] == "哈希表"
 
 
 def test_visits_follow_the_page_in_front_and_skip_idle_time(vault: Vault) -> None:

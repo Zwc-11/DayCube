@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PreviewDiffusionMeta",
+  "description": "Provenance and geometry metadata for live Wan2.1-VACE diffusion completion passes over the 4D world model.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "model",
+    "steps",
+    "imagined_share",
+    "inference_ms",
+    "rollout_s",
+    "provenance"
+  ],
+  "properties": {
+    "kind": {
+      "description": "Whether this diffusion pass completed the world-space BEV road layer or a rendered novel view.",
+      "enum": ["bev", "view"]
+    },
+    "model": {
+      "description": "Local diffusion model identifier used to synthesize unseen pixels.",
+      "type": "string",
+      "minLength": 1
+    },
+    "steps": {
+      "description": "Number of denoising steps executed for this pass.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 50
+    },
+    "imagined_share": {
+      "description": "Fraction of covered output pixels synthesized by diffusion in [0, 1]; observed pixels remain unmodified.",
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "imagined_cells": {
+      "description": "Count of unseen BEV texels populated by diffusion (for kind=bev).",
+      "type": "integer",
+      "minimum": 0
+    },
+    "inference_ms": {
+      "description": "Measured diffusion wall-clock time in milliseconds.",
+      "type": "number",
+      "minimum": 0
+    },
+    "origin_x": {
+      "description": "World X coordinate (metres) of BEV column 0 at the moment diffusion ran (for kind=bev).",
+      "type": "number"
+    },
+    "origin_z": {
+      "description": "World Z coordinate (metres) of BEV row 0 at the moment diffusion ran (for kind=bev).",
+      "type": "number"
+    },
+    "size": {
+      "description": "Square BEV texture side in texels (for kind=bev).",
+      "type": "integer",
+      "minimum": 32,
+      "maximum": 1024
+    },
+    "cell_m": {
+      "description": "Metres per BEV texel (for kind=bev).",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "width": {
+      "description": "Output image width in pixels (for kind=view).",
+      "type": "integer",
+      "minimum": 64
+    },
+    "height": {
+      "description": "Output image height in pixels (for kind=view).",
+      "type": "integer",
+      "minimum": 64
+    },
+    "rollout_s": {
+      "description": "Forward rollout horizon in seconds at capture time (0 for present, >0 for imagined future).",
+      "type": "number",
+      "minimum": 0
+    },
+    "provenance": {
+      "description": "Explicit provenance disclosure distinguishing observed pixels from diffusion-synthesized fill.",
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

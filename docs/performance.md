@@ -1,5 +1,9 @@
 # Performance measurements
 
+The [November 16 desktop window pass](window-performance-2026-11-16.md) profiles the current
+vault and records capture refresh, note typing and graph measurements, including unchanged
+outputs, a cold-index regression, validation and remaining native-window limits.
+
 The [2026-10-26 codebase pass](codebase-efficiency-2026-10-26.md) adds capture projection,
 graph redraw and job-history measurements, with unchanged-output checks and a refreshed file ledger.
 The report records both gains and unchanged/regressing measurements on the named workloads.

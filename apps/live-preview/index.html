@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Street view · DAYCUBE FSD World</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <main class="fsd-shell">
+      <!-- Full-bleed edge-to-edge 3D world canvas (100vw x 100vh) -->
+      <div id="stage">
+        <div id="empty">
+          <div class="empty-card">
+            <div class="empty-brand"><i></i> DAYCUBE 4D WORLD</div>
+            <p>Click <strong>Play example</strong>, open a driving video, or connect an iPhone camera. Drag anywhere to orbit 360°.</p>
+          </div>
+        </div>
+        <div id="diffusion-overlay" hidden aria-label="Diffused novel view">
+          <img id="diffusion-img" alt="Wan2.1-VACE diffusion completion of the live 3D world view" />
+          <div class="diffusion-bar">
+            <span id="diffusion-badge" class="diffusion-badge"></span>
+            <label class="diffusion-blend"
+              >Blend <input id="diffusion-opacity" type="range" min="0" max="1" step="0.05" value="0.92"
+            /></label>
+            <button id="diffusion-close" type="button">Back to 3D</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Top-left Tesla FSD V15 driving cluster overlay -->
+      <section class="hud-cluster" aria-label="Driving HUD">
+        <div class="hud-gears">
+          <span id="hud-gear-p" data-active="true">P</span>
+          <span id="hud-gear-r">R</span>
+          <span id="hud-gear-n">N</span>
+          <span id="hud-gear-d">D</span>
+          <span class="hud-brand-pill"><i></i> DAYCUBE</span>
+        </div>
+
+        <div class="hud-speed-row">
+          <div class="hud-speed-block">
+            <span id="hud-speed" class="hud-speed">0</span>
+            <span class="hud-unit">KM/H</span>
+          </div>
+          <div class="hud-nav">
+            <svg id="hud-turn-icon" class="hud-turn-icon" viewBox="0 0 28 28" aria-hidden="true">
+              <path d="M14 24V6M14 6L8 12M14 6L20 12" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span id="hud-motion-note" class="hud-motion-note">Ready</span>
+          </div>
+        </div>
+
+        <div class="hud-fsd-state">
+          <span class="hud-fsd-title">Self-Driving</span>
+          <span class="legend">Finetuned DAV2-LoRA depth</span>
+        </div>
+
+        <div class="hud-signs">
+          <div class="speed-sign" aria-label="Reference speed limit">
+            <small>SPEED<br />LIMIT</small>
+            <strong>50</strong>
+          </div>
+          <div class="hud-lamp-icons" aria-hidden="true">
+            <svg class="lamp-low" viewBox="0 0 28 20">
+              <path d="M12 4C18 4 22 6.8 22 10C22 13.2 18 16 12 16C10.5 16 10 13.4 10 10C10 6.6 10.5 4 12 4Z" fill="none" stroke="currentColor" stroke-width="1.9" />
+              <path d="M8 6L2 7.5M8 10L2 11.5M8 14L2 15.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+            </svg>
+            <svg class="lamp-auto" viewBox="0 0 28 20">
+              <path d="M12 4C18 4 22 6.8 22 10C22 13.2 18 16 12 16C10.5 16 10 13.4 10 10C10 6.6 10.5 4 12 4Z" fill="none" stroke="currentColor" stroke-width="1.9" />
+              <path d="M8 6H2M8 10H2M8 14H2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+              <text x="14.5" y="13.2" font-size="8.5" font-weight="700" fill="currentColor">A</text>
+            </svg>
+          </div>
+        </div>
+
+        <div class="hud-pills">
+          <span id="diffusion-status" class="telemetry telemetry--diff" hidden></span>
+          <span id="world-telemetry" class="telemetry" hidden></span>
+        </div>
+      </section>
+
+      <!-- Top-right floating Tesla repeater camera PiP -->
+      <aside class="hud-pip" aria-label="Camera input">
+        <div class="pip-header">
+          <span class="pip-dot"></span>
+          <strong id="source">No source selected</strong>
+          <span id="time"></span>
+        </div>
+        <div class="input-frame"><video muted playsinline></video></div>
+        <div class="sources">
+          <button id="example" hidden>Play example</button>
+          <label class="button" for="file">Open video</label><input type="file" id="file" accept="video/*" />
+          <button id="devices">Choose camera</button>
+        </div>
+        <section id="picker" hidden aria-label="Camera selection">
+          <label for="camera">Camera</label>
+          <select id="camera"></select>
+          <button id="connect">Start camera</button>
+          <button id="cancel">Cancel</button>
+        </section>
+      </aside>
+
+      <!-- Bottom floating frosted-glass Tesla FSD dock -->
+      <section class="hud-dock" aria-label="World controls">
+        <div class="dock-card dock-card--left">
+          <div class="dock-row">
+            <div class="playback">
+              <button id="pause" disabled>Pause</button>
+              <button id="stop" disabled>Stop</button>
+              <button id="reset-world" disabled>Reset map</button>
+            </div>
+            <div class="views" aria-label="Viewpoint">
+              <button data-view="driver" aria-pressed="false">Driver</button>
+              <button data-view="chase" aria-pressed="true">Chase</button>
+              <button data-view="overhead" aria-pressed="false">Overhead</button>
+            </div>
+          </div>
+          <div class="dock-row dock-row--sub">
+            <label class="dock-select"
+              >Scene
+              <select id="style">
+                <option value="world" selected>Live world</option>
+                <option value="world-observed">Live world (observed)</option>
+                <option value="surface">Camera surface</option>
+                <option value="traffic">Traffic model</option>
+              </select></label
+            >
+            <details id="calibration" class="calibration-pop">
+              <summary>Distance calibration</summary>
+              <div class="calibration-body">
+                <label
+                  >Horizontal FOV (°)
+                  <input id="hfov" type="number" min="15" max="150" step="0.1" value="75" disabled
+                /></label>
+                <button id="freeze-reference" disabled>Capture reference frame</button>
+                <div id="reference-panel" hidden>
+                  <p>Select a flat surface on this frozen frame and enter its distance.</p>
+                  <canvas
+                    id="reference-image"
+                    aria-label="Select a measured surface on the frozen image"
+                  ></canvas>
+                  <label
+                    >Distance (m)
+                    <input id="range" type="number" min="0.01" max="100" step="0.01"
+                  /></label>
+                  <button id="add-reference">Use measurement</button>
+                </div>
+                <p id="scale-status" role="status">Model scale · 75° assumed</p>
+                <button id="reset-reference" disabled>Reset calibration</button>
+              </div>
+            </details>
+          </div>
+        </div>
+
+        <div class="dock-card dock-card--right">
+          <div class="dock-row controls">
+            <button id="diffuse-view" type="button" disabled>Diffuse view</button>
+            <label class="dock-toggle"><input id="diffusion-bev" type="checkbox" checked /> Diffusion BEV</label>
+            <label class="dock-toggle"><input id="paths" type="checkbox" checked /> Predicted paths</label>
+            <label class="dock-toggle"><input id="traffic" type="checkbox" /> Traffic labels</label>
+          </div>
+          <div class="dock-row dock-row--sliders">
+            <label for="rollout"
+              >Rollout <input id="rollout" type="range" min="0" max="3" value="0" step="0.1" /><span id="rollout-val" class="num">+0.0s</span></label
+            >
+            <label for="orbit"
+              >Orbit <input id="orbit" type="range" min="-180" max="180" value="0" step="1"
+            /></label>
+          </div>
+          <footer class="dock-footer">
+            <span role="status" id="status">Ready</span>
+            <span id="fidelity">Observed road + Wan2.1-VACE+LoRA diffusion. 3D cars and rollouts are tracked estimates.</span>
+          </footer>
+        </div>
+      </section>
+    </main>
+    <script type="module" src="/preview.js"></script>
+  </body>
+</html>

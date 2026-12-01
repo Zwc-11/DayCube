@@ -59,15 +59,21 @@ def build(
     usable = [
         i for i in range(n) if int(odo.frame[i]) in depth_of and np.isfinite(odo.c2w[i, 0, 0]) and odo.t[i] >= 0.5
     ]
-    fused = np.array(usable[::every])
-    held = np.array([i for k, i in enumerate(usable) if k % every == every // 2][::4])
+    if every < 1:
+        raise ValueError("every must be at least one")
+    fused = np.array(usable[::every], dtype=int)
+    held = np.array([i for k, i in enumerate(usable) if every > 1 and k % every == every // 2][::4], dtype=int)
+    if not len(fused):
+        raise ValueError("No usable depth frames to fuse")
     say(f"Fusing {len(fused)} depth maps into a mesh ({voxel_m * 100:.0f} cm voxels)")
     colours, decoded = dataset.frames_at(video, fused)
     fused, colours = fused[decoded], colours[decoded]
+    if not len(fused):
+        raise ValueError("No selected RGB frames decoded for mesh fusion")
     depths = dataset.read_maps([depth_of[int(odo.frame[i])] for i in fused], "gray16le", "<u2")
-    conf_dir = capture / "confidence"
-    conf_paths = [conf_dir / f"{int(odo.frame[i]):06d}.png" for i in fused]
-    confs = dataset.read_maps(conf_paths, "gray", "u1") if all(p.is_file() for p in conf_paths) else None
+    frame_ids = [int(odo.frame[i]) for i in fused]
+    confs = dataset.confidence_maps(capture, frame_ids)
+    missing_confidence = [i for i in frame_ids if i not in confs]
     s = dataset.DEPTH_W / width
 
     # Open3D's tensor TSDF (VoxelBlockGrid): its legacy ScalableTSDFVolume fused nothing at all
@@ -82,15 +88,18 @@ def build(
         block_count=60_000,
         device=cpu,
     )
+    integrated = 0
     for k, i in enumerate(fused):
+        if frame_ids[k] not in confs:
+            continue
         fx, fy, cx, cy = odo.K[i]
         K = o3d.core.Tensor(
             [[fx * s, 0, (cx + 0.5) * s - 0.5], [0, fy * s, (cy + 0.5) * s - 0.5], [0, 0, 1]], o3d.core.float64
         )
         extrinsic = o3d.core.Tensor(np.linalg.inv(odo.c2w[i] @ GL_TO_CV), o3d.core.float64)
         depth_np = depths[k].copy()
-        if confs is not None:
-            depth_np[confs[k] < min_confidence] = 0
+        confidence = confs[frame_ids[k]]
+        depth_np[(confidence < min_confidence) | (depth_np <= 200)] = 0
         if np.count_nonzero((depth_np > 200) & (depth_np < max_depth_m * 1000)) < 200:
             continue  # nothing near enough to fuse (the sky, the LiDAR's range passed)
         depth = o3d.t.geometry.Image(np.ascontiguousarray(depth_np)).to(cpu)
@@ -99,6 +108,11 @@ def build(
             depth, K, extrinsic, 1000.0, max_depth_m, trunc_voxel_multiplier=4.0
         )
         grid.integrate(blocks, depth, colour, K, extrinsic, 1000.0, max_depth_m, trunc_voxel_multiplier=4.0)
+        integrated += 1
+    if not integrated:
+        raise ValueError(
+            f"No depth frames passed mesh fusion filters ({len(missing_confidence)} confidence maps missing)"
+        )
     mesh = grid.extract_triangle_mesh().to_legacy()
     raw = len(mesh.triangles)
     # Small islands are noise (a leaf, a hand, a passer-by fused once).
@@ -112,7 +126,7 @@ def build(
     target.parent.mkdir(parents=True, exist_ok=True)
     if not o3d.io.write_triangle_mesh(str(target), mesh, write_ascii=False, compressed=False):
         raise RuntimeError(f"could not write {target}")
-    check = _check(mesh, capture, odo, held, depth_of, max_depth_m, min_confidence, s)
+    check = _check(mesh, capture, odo, held, depth_of, max_depth_m, s)
     vertices = np.asarray(mesh.vertices)
     lo, hi = (
         (np.percentile(vertices, 2, axis=0), np.percentile(vertices, 98, axis=0)) if len(vertices) else (None, None)
@@ -123,7 +137,8 @@ def build(
         "triangles": len(mesh.triangles),
         "vertices": len(vertices),
         "raw_triangles": raw,
-        "fused_frames": len(fused),
+        "fused_frames": integrated,
+        "missing_confidence_frames": missing_confidence,
         "voxel_m": voxel_m,
         "bytes": target.stat().st_size,
         "bounds": None
@@ -141,32 +156,33 @@ def _check(
     held: np.ndarray,
     depth_of: dict,
     max_depth_m: float,
-    min_confidence: int,
     s: float,
 ) -> dict:
     """Distance from LiDAR points of depth maps that were not fused to the mesh."""
     import open3d as o3d
 
-    if not len(held) or not len(mesh.triangles):
-        return {"points": 0, "median_m": None, "p90_m": None}
+    frame_ids = [int(odo.frame[i]) for i in held]
+    confs = dataset.confidence_maps(capture, frame_ids)
+    missing = [i for i in frame_ids if i not in confs]
+    empty = {"points": 0, "frames": 0, "median_m": None, "p90_m": None, "missing_confidence_frames": missing}
+    held = [i for i in held if int(odo.frame[i]) in confs]
+    if not held or not len(mesh.triangles):
+        return empty
     depths = dataset.read_maps([depth_of[int(odo.frame[i])] for i in held], "gray16le", "<u2")
-    conf_paths = [capture / "confidence" / f"{int(odo.frame[i]):06d}.png" for i in held]
-    confs = dataset.read_maps(conf_paths, "gray", "u1") if all(p.is_file() for p in conf_paths) else None
     rng = np.random.default_rng(0)
     points = []
     for k, i in enumerate(held):
         d = depths[k].astype(np.float32) / 1000.0
         mask = (d > 0.2) & (d < max_depth_m)
-        if confs is not None:
-            mask &= confs[k] >= max(min_confidence, 2)
+        mask &= confs[int(odo.frame[i])] == 2
         pts = dataset.back_project(d, odo.K[i], odo.c2w[i], mask, s)
         if len(pts):
             points.append(pts[rng.choice(len(pts), min(400, len(pts)), replace=False)])
     if not points:
-        return {"points": 0, "median_m": None, "p90_m": None}
+        return empty
     xyz = np.concatenate(points).astype(np.float32)
     scene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh))
     distance = scene.compute_distance(o3d.core.Tensor(xyz)).numpy()
-    return {"points": int(len(xyz)), "frames": int(len(held)), "median_m": round(float(np.median(distance)), 4),
+    return {"points": int(len(xyz)), "frames": len(points), "missing_confidence_frames": missing, "median_m": round(float(np.median(distance)), 4),
             "p90_m": round(float(np.quantile(distance, 0.9)), 4)}  # fmt: skip

@@ -655,8 +655,8 @@ export class BackendBridge {
     );
   }
 
-  note(path: string) {
-    return this.read<Note>(`/api/note?path=${path}`, () => this.client.note(path), (n) => `${n.links.length} links, ${n.backlinks.length} backlinks`);
+  note(path: string, date?: string | null, signal?: AbortSignal) {
+    return this.read<Note>(`/api/note?path=${path}`, () => this.client.note(path, signal, date), (n) => `${n.links.length} links, ${n.backlinks.length} backlinks`);
   }
 
   /** Search as you type. Not logged: one request per keystroke would flood the request log. */

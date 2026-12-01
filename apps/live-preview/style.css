@@ -1,0 +1,739 @@
+:root {
+  color-scheme: dark;
+  font:
+    14px "SF Pro Display",
+    "Segoe UI",
+    system-ui,
+    -apple-system,
+    sans-serif;
+  color: #f0f3f8;
+  background: #06060a;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #06060a;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.fsd-shell {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* Full-bleed edge-to-edge 3D world canvas */
+#stage {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  background: radial-gradient(circle at 50% 42%, #13111c 0%, #07070c 68%, #040407 100%);
+  cursor: grab;
+  touch-action: none;
+  z-index: 0;
+}
+
+#stage.dragging {
+  cursor: grabbing;
+}
+
+#stage canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+#empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.empty-card {
+  max-width: 440px;
+  text-align: center;
+  padding: 22px 28px;
+  border-radius: 16px;
+  background: rgba(12, 14, 20, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+}
+
+.empty-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  letter-spacing: 0.18em;
+  font-size: 12px;
+  font-weight: 700;
+  color: #e6f0ff;
+  margin-bottom: 10px;
+}
+
+.empty-brand i,
+.hud-brand-pill i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  background: #2f9eff;
+  box-shadow: 0 0 12px rgba(47, 158, 255, 0.85);
+  border-radius: 2px;
+}
+
+.empty-card p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #b7c2d4;
+}
+
+/* Optional subtle object tags (hidden by default for clean V15 visuals) */
+.object-tag {
+  position: absolute;
+  pointer-events: none;
+  z-index: 3;
+  transform: translate(-50%, -100%);
+  white-space: nowrap;
+  border-bottom: 2px solid #2fa2ff;
+  border-radius: 4px;
+  padding: 2px 6px;
+  background: rgba(10, 14, 22, 0.82);
+  color: #e6f3ff;
+  font-size: 10px;
+  font-weight: 600;
+  backdrop-filter: blur(6px);
+}
+
+/* Novel-view Wan2.1-VACE diffusion overlay */
+#diffusion-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding-bottom: 126px;
+}
+
+#diffusion-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.92;
+  transition: opacity 0.15s ease;
+}
+
+.diffusion-bar {
+  position: relative;
+  z-index: 1;
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin: 0 auto;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: rgba(12, 14, 20, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(18px);
+  flex-wrap: wrap;
+}
+
+.diffusion-badge {
+  font-size: 12px;
+  font-weight: 600;
+  color: #ffd875;
+}
+
+.diffusion-blend {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #dce6f5;
+}
+
+.diffusion-blend input {
+  width: 90px;
+}
+
+/* Top-left Tesla FSD V15 driving cluster */
+.hud-cluster {
+  position: fixed;
+  top: 16px;
+  left: 18px;
+  z-index: 10;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-shadow: 0 2px 14px rgba(0, 0, 0, 0.85);
+  max-width: min(360px, 46vw);
+}
+
+.hud-gears {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: rgba(255, 255, 255, 0.34);
+}
+
+.hud-gears span[data-active="true"] {
+  color: #f4f7fc;
+}
+
+#hud-gear-d[data-active="true"] {
+  color: #2fa2ff;
+  text-shadow: 0 0 12px rgba(47, 162, 255, 0.7);
+}
+
+.hud-brand-pill {
+  margin-left: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  color: rgba(232, 240, 252, 0.72);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(14, 16, 22, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+}
+
+.hud-speed-row {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  margin-top: 2px;
+}
+
+.hud-speed-block {
+  display: flex;
+  flex-direction: column;
+  line-height: 0.92;
+}
+
+.hud-speed {
+  font-size: clamp(48px, 5.2vw, 66px);
+  font-weight: 300;
+  letter-spacing: -0.04em;
+  color: #ffffff;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-unit {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  color: rgba(226, 234, 245, 0.72);
+  margin-top: 4px;
+}
+
+.hud-nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #f3f7ff;
+}
+
+.hud-turn-icon {
+  width: 26px;
+  height: 26px;
+  transition: transform 0.25s ease;
+}
+
+.hud-motion-note {
+  font-size: 13px;
+  font-weight: 500;
+  color: rgba(238, 244, 252, 0.9);
+}
+
+.hud-fsd-state {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
+}
+
+.hud-fsd-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: #36a3ff;
+  letter-spacing: 0.01em;
+}
+
+.legend {
+  font-size: 11px;
+  color: rgba(214, 224, 238, 0.76);
+}
+
+.legend:before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  background: #36a3ff;
+  border-radius: 50%;
+  margin: 0 6px 1px 0;
+  box-shadow: 0 0 8px rgba(54, 163, 255, 0.8);
+}
+
+.hud-signs {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.speed-sign {
+  width: 44px;
+  padding: 4px 2px 3px;
+  border-radius: 6px;
+  background: rgba(242, 245, 250, 0.94);
+  border: 2px solid #15171d;
+  color: #111318;
+  text-align: center;
+  line-height: 1;
+  text-shadow: none;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+}
+
+.speed-sign small {
+  display: block;
+  font-size: 7px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  line-height: 1.05;
+}
+
+.speed-sign strong {
+  display: block;
+  font-size: 18px;
+  font-weight: 800;
+  margin-top: 2px;
+}
+
+.hud-lamp-icons {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lamp-low {
+  width: 24px;
+  height: 17px;
+  color: #34e673;
+  filter: drop-shadow(0 0 6px rgba(52, 230, 115, 0.5));
+}
+
+.lamp-auto {
+  width: 24px;
+  height: 17px;
+  color: #339cff;
+  filter: drop-shadow(0 0 6px rgba(51, 156, 255, 0.55));
+}
+
+.hud-pills {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.telemetry {
+  font-size: 11px;
+  color: #dce6f5;
+  background: rgba(14, 17, 24, 0.68);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+  padding: 3px 10px;
+  backdrop-filter: blur(12px);
+  font-variant-numeric: tabular-nums;
+  text-shadow: none;
+}
+
+.telemetry--diff {
+  color: #ffe299;
+  border-color: rgba(255, 210, 102, 0.35);
+  background: rgba(28, 22, 12, 0.72);
+}
+
+.telemetry--diff[data-state="ready"] {
+  color: #9de2ff;
+  border-color: rgba(54, 163, 255, 0.38);
+  background: rgba(11, 22, 34, 0.72);
+}
+
+/* Top-right floating Tesla repeater camera PiP */
+.hud-pip {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 10;
+  width: clamp(232px, 24vw, 336px);
+  padding: 8px;
+  border-radius: 14px;
+  background: rgba(14, 16, 22, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.pip-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: #cbd5e6;
+}
+
+.pip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #2fa2ff;
+  box-shadow: 0 0 8px rgba(47, 162, 255, 0.8);
+  flex-shrink: 0;
+}
+
+.pip-header strong {
+  font-size: 11px;
+  font-weight: 600;
+  color: #eef3fb;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+#time {
+  font-variant-numeric: tabular-nums;
+  color: #9fb0c7;
+  font-size: 11px;
+}
+
+.input-frame {
+  background: #07080d;
+  border-radius: 9px;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  object-fit: cover;
+}
+
+.sources {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sources button,
+.sources .button {
+  flex: 1;
+  text-align: center;
+  padding: 5px 8px;
+  font-size: 11.5px;
+}
+
+#picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 11.5px;
+}
+
+#picker select {
+  flex: 1;
+  min-width: 110px;
+}
+
+/* Bottom floating frosted-glass Tesla FSD cards */
+.hud-dock {
+  position: fixed;
+  left: 16px;
+  right: 16px;
+  bottom: 14px;
+  z-index: 10;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  pointer-events: none;
+}
+
+.dock-card {
+  pointer-events: auto;
+  background: rgba(15, 17, 23, 0.74);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 14px;
+  padding: 10px 13px;
+  backdrop-filter: blur(20px);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dock-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.dock-row--sub {
+  justify-content: space-between;
+}
+
+.dock-row--sliders {
+  gap: 16px;
+}
+
+.dock-row--sliders label,
+.dock-toggle,
+.dock-select {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #cbd5e6;
+  white-space: nowrap;
+}
+
+.playback,
+.views {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.views {
+  background: rgba(255, 255, 255, 0.05);
+  padding: 2px;
+  border-radius: 8px;
+}
+
+.views button {
+  border-color: transparent;
+  background: transparent;
+  padding: 4px 10px;
+}
+
+button,
+.button,
+select {
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  background: rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #eef3fb;
+  border-radius: 7px;
+  padding: 5px 10px;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+select option {
+  background: #141720;
+  color: #eef3fb;
+}
+
+button,
+.button {
+  cursor: pointer;
+}
+
+button:hover:not(:disabled),
+.button:hover {
+  background: rgba(255, 255, 255, 0.17);
+}
+
+button:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+button[aria-pressed="true"],
+#example {
+  background: #1d8cf8;
+  border-color: #3da4ff;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+button[aria-pressed="true"]:hover,
+#example:hover {
+  background: #3199ff;
+}
+
+#diffuse-view {
+  background: rgba(29, 140, 248, 0.24);
+  border-color: rgba(61, 164, 255, 0.65);
+  color: #d6ecff;
+  font-weight: 600;
+}
+
+#diffuse-view:hover:not(:disabled) {
+  background: rgba(29, 140, 248, 0.38);
+}
+
+#file {
+  width: 1px;
+  height: 1px;
+  position: absolute;
+  opacity: 0;
+}
+
+.button:has(+ #file:focus-visible) {
+  outline: 2px solid #fff;
+}
+
+input[type="range"] {
+  width: 92px;
+  accent-color: #2fa2ff;
+}
+
+input[type="checkbox"] {
+  accent-color: #2fa2ff;
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+  min-width: 36px;
+  color: #9fd4ff;
+}
+
+/* Calibration upward popover */
+.calibration-pop {
+  position: relative;
+  font-size: 12px;
+  color: #b8c4d8;
+}
+
+.calibration-pop summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+}
+
+.calibration-body {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 0;
+  width: 270px;
+  padding: 12px;
+  border-radius: 12px;
+  background: rgba(14, 17, 24, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  backdrop-filter: blur(20px);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.7);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.calibration-body label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.calibration-body input {
+  width: 72px;
+}
+
+#reference-image {
+  display: block;
+  width: 100%;
+  border-radius: 6px;
+  cursor: crosshair;
+}
+
+#scale-status {
+  margin: 0;
+  font-size: 11px;
+  color: #9cb0cc;
+}
+
+.dock-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 11px;
+  color: rgba(182, 196, 218, 0.75);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 6px;
+}
+
+#status {
+  color: #d6e4f8;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+#fidelity {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 380px;
+}
+
+@media (max-width: 960px) {
+  .hud-dock {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .hud-pip {
+    width: 200px;
+  }
+  #fidelity {
+    display: none;
+  }
+}

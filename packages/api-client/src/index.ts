@@ -185,8 +185,10 @@ export class DaycubeClient {
     if (!response.ok) throw await ApiError.from(response);
     return { etag: response.headers.get('ETag'), graph: noteGraphSchema.parse(await response.json()) };
   }
-  async note(path: string, signal?: AbortSignal): Promise<Note> {
-    return noteSchema.parse(await this.request(`/note?path=${encodeURIComponent(path)}`, { signal }));
+  async note(path: string, signal?: AbortSignal, date?: string | null): Promise<Note> {
+    const query = new URLSearchParams({ path });
+    if (date) query.set('date', date);
+    return noteSchema.parse(await this.request(`/note?${query}`, { signal }));
   }
   /** Search as you type: no token needed; `date: null` searches every day. */
   async search(q: string, date: string | null, signal?: AbortSignal): Promise<SearchResult> {

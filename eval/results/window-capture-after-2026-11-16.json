@@ -1,0 +1,96 @@
+{
+  "kind": "synthetic-capture-index",
+  "environment": {
+    "platform": "Windows-10-10.0.26200-SP0",
+    "python": "3.11.9",
+    "cpu": "AMD64 Family 26 Model 68 Stepping 0, AuthenticAMD"
+  },
+  "revision": "e535c29c3e1588635b97b137d8e33bce9b59dd7f",
+  "dirty": true,
+  "source_hashes": {
+    "services/ingest/ingest/capture/synthesize.py": "73889ba73807c0cea4ea553ddfefe681ca97337eae998e6c9c48e6e60dd0a1a6",
+    "services/ingest/ingest/vault.py": "b0470aac828ceef7f0ccb215630f93b6032c3faa4e74e8f6f75f06b793e31155",
+    "services/ingest/ingest/store/db.py": "522432d7b8279fa8aa7609a4d62c55cd8442cd6af3769c4335f5cacba376b504",
+    "services/ingest/ingest/graph/extract.py": "694e95adfe91282dd10772eafe56c0a6270b16d8050b3623411644633d369a6c",
+    "services/ingest/ingest/cache.py": "a6d45ba6f665b32f26b3dfdf69c0a9fbe801dec5fb4975b15a09b33753cf832c",
+    "eval/benchmark_capture_index.py": "cf528d27ba18db0edc6bf9cd00abebde160d404513e68f4d7617b3dcf4c0df2d",
+    "eval/benchmark_notes.py": "5359aa9de867c64fc08f294f95f323e1b4c2103dba8739c3e0982280e77a3aab"
+  },
+  "workload": {
+    "sizes": {
+      "2026-10-23": {
+        "blocks_bytes": 33000000,
+        "browser": 9000,
+        "gaze": 14000,
+        "reads": 300,
+        "dwells": 20
+      },
+      "2026-10-24": {
+        "blocks_bytes": 5000000,
+        "browser": 1400,
+        "gaze": 3300,
+        "reads": 300,
+        "dwells": 20
+      }
+    },
+    "log_bytes": {
+      "capture/2026-10-23/attention.jsonl": 9340,
+      "capture/2026-10-23/blocks.jsonl": 33008753,
+      "capture/2026-10-23/browser.jsonl": 1712957,
+      "capture/2026-10-23/gaze.jsonl": 2886560,
+      "capture/2026-10-23/reading.jsonl": 189912,
+      "capture/2026-10-24/attention.jsonl": 9340,
+      "capture/2026-10-24/blocks.jsonl": 5020006,
+      "capture/2026-10-24/browser.jsonl": 266395,
+      "capture/2026-10-24/gaze.jsonl": 680400,
+      "capture/2026-10-24/reading.jsonl": 189894
+    },
+    "seed": 20261024,
+    "repeats": 5,
+    "warmups": 1,
+    "question": "word17 word99 site3"
+  },
+  "operations": {
+    "index_capture_day_cold": {
+      "wall_ms": [
+        349.3564000000333,
+        354.854400000022,
+        373.863799999981,
+        359.4975000000886,
+        413.55209999983344
+      ],
+      "median_ms": 359.4975000000886,
+      "p95_ms": 413.55209999983344,
+      "median_cpu_ms": 343.75,
+      "traced_peak_bytes": 28371647,
+      "sha256": "8f4927b16bb61dcfbecea3c141ce5911c07b80fb399bd5fa00ed26e5c137f3b6",
+      "profile": "         1370915 function calls (1325709 primitive calls) in 0.588 seconds\n\n   Ordered by: cumulative time\n   List reduced from 266 to 12 due to restriction <12>\n\n   ncalls  tottime  percall  cumtime  percall filename:lineno(function)\n        1    0.007    0.007    0.590    0.590 benchmark_capture_index.py:205(index_cold)\n        1    0.002    0.002    0.582    0.582 db.py:373(update)\n        1    0.001    0.001    0.433    0.433 synthesize.py:288(read_capture)\n        2    0.000    0.000    0.384    0.192 synthesize.py:99(_block_texts)\n        2    0.051    0.025    0.384    0.192 synthesize.py:115(_project_blocks)\n    12491    0.009    0.000    0.269    0.000 synthesize.py:80(_iter_records)\n    12487    0.010    0.000    0.228    0.000 __init__.py:299(loads)\n    12487    0.011    0.000    0.200    0.000 decoder.py:332(decode)\n    12487    0.182    0.000    0.182    0.000 decoder.py:343(raw_decode)\n  45203/5    0.018    0.000    0.075    0.015 {built-in method builtins.sum}\n    22322    0.007    0.000    0.072    0.000 synthesize.py:172(<genexpr>)\n    22878    0.017    0.000    0.066    0.000 synthesize.py:105(_entry_bytes)\n\n\n",
+      "baseline_median_ms": 348.17290000000867,
+      "speedup": 0.9684988073628408
+    },
+    "search_while_capturing": {
+      "wall_ms": [
+        67.1172999996088,
+        65.05719999995563,
+        62.403099999755796,
+        60.572599999886734,
+        61.61049999991519
+      ],
+      "median_ms": 62.403099999755796,
+      "p95_ms": 67.1172999996088,
+      "median_cpu_ms": 62.5,
+      "traced_peak_bytes": 11248473,
+      "sha256": "e452e05b220e400d3da48c065851782d0f355afd9a90f577d828b48bbfded414",
+      "profile": "         407778 function calls (407754 primitive calls) in 0.143 seconds\n\n   Ordered by: cumulative time\n   List reduced from 303 to 12 due to restriction <12>\n\n   ncalls  tottime  percall  cumtime  percall filename:lineno(function)\n        1    0.000    0.000    0.144    0.144 benchmark_capture_index.py:213(search_while_capturing)\n        1    0.000    0.000    0.144    0.144 retrieve.py:48(retrieve)\n        1    0.001    0.001    0.141    0.141 db.py:329(ensure)\n        1    0.002    0.002    0.135    0.135 db.py:373(update)\n        1    0.000    0.000    0.046    0.046 synthesize.py:288(read_capture)\n        1    0.000    0.000    0.045    0.045 extract.py:134(extract)\n        1    0.002    0.002    0.044    0.044 extract.py:200(_capture)\n        5    0.000    0.000    0.030    0.006 synthesize.py:305(records)\n        5    0.001    0.000    0.030    0.006 synthesize.py:95(_records)\n     5071    0.003    0.000    0.029    0.000 synthesize.py:80(_iter_records)\n     1079    0.002    0.000    0.025    0.000 extract.py:169(_on)\n     5068    0.004    0.000    0.022    0.000 __init__.py:299(loads)\n\n\n",
+      "baseline_median_ms": 145.418200000222,
+      "speedup": 2.330304103494715
+    }
+  },
+  "verified_units_sha256": "50467edc167f82cf65fd883f47ea56cd4ab148b03d400cbc15126715fe116940",
+  "verified_unit_count": 1312,
+  "retained": {
+    "capture_log_cache_charged_bytes": 0
+  },
+  "limits": "Synthetic logs sized like one real day; contents are not representative of real pages. Warm filesystem, in-process calls (no HTTP), keyword search only (no embedding model). measure() runs 1 warmup + repeats + 1 tracemalloc + 1 cProfile call, so the search workload appends to the logs on every call and later samples see slightly longer logs. Traced peak is not RSS; the cache charge is an accounting bound, not process memory.",
+  "compared_with": "test-results\\window-capture-before.json"
+}

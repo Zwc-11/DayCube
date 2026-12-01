@@ -49,19 +49,31 @@ class DayNotes:
         """Every recorded day with its daily note, for the vault's graph: a day never written
         is written now. A day already written is refreshed when it is opened (``ensure``), and the
         capture receiver keeps today's current, so the graph does not rewrite every day."""
-        self.store.ensure(quick=True)
+        # The graph reads note links, not today's searchable units. Existing daily notes are
+        # refreshed when opened or by capture; loading the graph must not reindex a live day.
+        self.store.sync_notes()
         with self.store.connect() as db:
-            missing = db.execute(
-                "SELECT day, stamp FROM days WHERE 'day ' || day NOT IN "
-                "(SELECT identity FROM notes WHERE identity IS NOT NULL) ORDER BY day"
-            ).fetchall()
+            identities = {row[0] for row in db.execute("SELECT identity FROM notes WHERE identity IS NOT NULL")}
+        missing = [day for day in self.store.days() if f"day {day}" not in identities]
         if missing:
             with self._lock:
                 writer = Notes(self.store)  # one writer: the folder's note paths are read once
-                for day, stamp in missing:
+                for day in missing:
                     writer.write_day(day)
+                    with self.store.connect() as db:
+                        stamp = db.execute("SELECT stamp FROM days WHERE day = ?", (day,)).fetchone()[0]
                     self._written.put_metadata(day, stamp)
-        self.store.sync_notes()
+            self.store.sync_notes()
+
+    def read(self, relative: str, day: str | None = None) -> Record:
+        """One note, optionally refreshed from its recorded day without building a day view."""
+        note = read_note(self.store, relative)
+        if day is None:
+            return note
+        if note["identity"] != f"day {day}":
+            raise ValueError("The note does not belong to the requested day")
+        self.ensure(day)
+        return read_note(self.store, relative)
 
     def view(self, day: str) -> Record:
         """The day's knowledge base: its daily note, the notes it links to, the notes that link to
