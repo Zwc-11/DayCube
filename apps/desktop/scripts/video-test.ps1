@@ -18,7 +18,8 @@
 #  5. the job: asserted to wait (GET /api/jobs/<id> says queued, waiting for poses, and the pack says not installed),
 #     then the install is asked for, and the job is followed through the install (the app's own code: the bundled uv,
 #     the locked environment, the depth models) and its scan to the end;
-#  6. the world: the scan's moment in the vault with its mesh and frames, the inbox empty, the world listed;
+#  6. the world: the scan's moment in the vault with its mesh and frames, the inbox empty, the world listed (GET /api/worlds
+#     is asked again every second for up to a minute; a world it never lists fails, with worlds-evidence.json saying why);
 #  7. the screen, with the window on the world;
 #  8. close the app: nothing from the install or from the packs is left running.
 # Writes everything to $Out (video-test.json has every number). Exits non-zero on any failure.
@@ -42,6 +43,14 @@ $day = '2026-10-21'   # the video's container creation time (fixtures/video-walk
 $installLimitMinutes = 45
 $scanLimitMinutes = 20
 $holdSeconds = ($installLimitMinutes + $scanLimitMinutes + 5) * 60
+# The worlds check (step 6) asks GET /api/worlds again every WORLDS_POLL_S seconds, for up to WORLDS_WAIT_S seconds, before it
+# fails: the API lists a scan only where it can read the moment's scene.json and meta.json, and the track job that starts right
+# after a scan on a GPU rewrites scene.json. 60 s is an estimate of that job's length with a margin, not a measurement: the walk is
+# 20 s long and a track is made at LIVE_FPS 10 (videoscan/track.py), so 200 frames in about 60 windows; a depth call took 0.043 s
+# on an RTX 5070 (request 74), so about 9 s of depth, 1 to 5 s of the people model (docs/live.md, the same card, estimated) and the
+# writes of 600 small files: about 10 to 20 s in all, and the wait is three times the upper figure.
+$worldsPollS = 1
+$worldsWaitS = 60
 $result = [ordered]@{ video = $Video; bytes = (Get-Item -LiteralPath $Video).Length }
 $app = $null          # DayCube's process, once started
 $vault = $null
@@ -141,6 +150,214 @@ function Find-World {
     }
   }
   return $null
+}
+
+# One ask of GET /api/worlds (step 6): the text of the answer as the API sent it, the error where the ask failed, and the worlds
+# the text lists. The text is what is kept as evidence: what ConvertFrom-Json makes of an empty list is not the same in 5.1 and 7.
+function Get-WorldsAnswer {
+  $text = $null
+  $failure = $null
+  $list = @()
+  try {
+    $reply = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -Uri "http://127.0.0.1:$port/api/worlds" -Headers $headers
+    $text = [string]$reply.Content
+    $parsed = $text | ConvertFrom-Json
+    if ($parsed -and $parsed.worlds) { $list = @($parsed.worlds) } else { $list = @($parsed) }
+    $list = @($list | Where-Object { $null -ne $_ })
+  } catch {
+    $failure = "$($_.Exception.GetType().Name): $($_.Exception.Message)"
+  }
+  [pscustomobject]@{ Text = $text; Error = $failure; List = $list }
+}
+
+# What the worlds check keeps where GET /api/worlds never lists the scan. world/store.py leaves a scan out without a word where
+# reading its scene.json or meta.json raises (a Windows sharing violation is an OSError there) or where its scene shows no world,
+# so the evidence tells those apart: every distinct answer, the moment's files, the two files as this script reads them, the
+# jobs, the API's log. Each part is read on its own: one that cannot be read says so and the rest are kept.
+function Read-Evidence([scriptblock]$Read) {
+  try { & $Read } catch { "could not be read: $($_.Exception.GetType().Name): $($_.Exception.Message)" }
+}
+
+# At most this many files of a folder are listed, the newest first (the track's folder holds hundreds); count and bytes are all of them.
+$maxFilesListed = 200
+
+# One file as evidence: its name under $Base, its size and its last write time (a string: 5.1's ConvertTo-Json writes a date as /Date(n)/).
+function Get-FileFact($File, [string]$Base) {
+  $name = $File.FullName
+  if ($name.StartsWith($Base, [StringComparison]::OrdinalIgnoreCase)) { $name = $name.Substring($Base.Length).TrimStart('\') }
+  [ordered]@{
+    name    = $name
+    bytes   = [long]$File.Length
+    written = $File.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture)
+  }
+}
+
+# scene.json and meta.json of the moment, and the files of capture\, mesh\ and track\ (each 'missing' where it is not there).
+function Get-MomentFiles([string]$Folder) {
+  $files = [ordered]@{}
+  foreach ($name in @('scene.json', 'meta.json')) {
+    $path = Join-Path $Folder $name
+    if (Test-Path -LiteralPath $path -PathType Leaf) { $files[$name] = Get-FileFact (Get-Item -LiteralPath $path -Force) $Folder }
+    else { $files[$name] = 'missing' }
+  }
+  foreach ($name in @('capture', 'mesh', 'track')) {
+    $path = Join-Path $Folder $name
+    if (-not (Test-Path -LiteralPath $path -PathType Container)) { $files[$name] = 'missing'; continue }
+    $all = @(Get-ChildItem -LiteralPath $path -Recurse -File -Force -ErrorAction SilentlyContinue | Sort-Object -Property LastWriteTime -Descending)
+    $total = ($all | Measure-Object -Property Length -Sum).Sum
+    $files[$name] = [ordered]@{
+      count = $all.Count
+      bytes = [long]$total
+      shown = [math]::Min($all.Count, $maxFilesListed)
+      files = @($all | Select-Object -First $maxFilesListed | ForEach-Object { Get-FileFact $_ $Folder })
+    }
+  }
+  $files
+}
+
+# A JSON file as this script reads it, as Find-World does (Get-Content -Raw, ConvertFrom-Json): its top-level keys, or the
+# exception's type and message (and its inner exception's) where it cannot be read or parsed.
+function Read-JsonKeys([string]$Path) {
+  try {
+    $parsed = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json
+    if ($null -eq $parsed) { return [ordered]@{ read = 'ok'; type = 'null'; top_level_keys = @() } }
+    $names = @($parsed.PSObject.Properties | ForEach-Object { [string]$_.Name })
+    [ordered]@{ read = 'ok'; type = $parsed.GetType().Name; top_level_keys = $names }
+  } catch {
+    $failure = [ordered]@{ read = 'failed'; exception = $_.Exception.GetType().FullName; message = $_.Exception.Message }
+    if ($_.Exception.InnerException) {
+      $failure['inner'] = "$($_.Exception.InnerException.GetType().FullName): $($_.Exception.InnerException.Message)"
+    }
+    $failure
+  }
+}
+
+# One job as the API says it: GET $Path, with the job's kind, status, stage, pct and message.
+function Get-JobFact([string]$Path) {
+  $ask = "GET $Path"
+  try {
+    $job = Get-Json $Path
+    if ($null -eq $job) { return [ordered]@{ ask = $ask; job = 'none: the API answered null' } }
+    [ordered]@{ ask = $ask; id = $job.id; kind = $job.kind; status = $job.status; stage = $job.stage; pct = $job.pct; message = $job.message }
+  } catch {
+    [ordered]@{ ask = $ask; error = "$($_.Exception.GetType().Name): $($_.Exception.Message)" }
+  }
+}
+
+# The API has no list of its jobs (GET /api/jobs wants a kind and a moment: services/ingest/ingest/api/jobs.py): the scan's own
+# job by its id, and the newest track and painting jobs of its moment.
+function Get-JobFacts([string]$JobId, [string]$MomentId) {
+  $escaped = [uri]::EscapeDataString($MomentId)
+  [ordered]@{
+    scan    = Get-JobFact "/api/jobs/$JobId"
+    track   = Get-JobFact "/api/jobs?kind=track&moment=$escaped"
+    imagine = Get-JobFact "/api/jobs?kind=imagine&moment=$escaped"
+  }
+}
+
+# The last $Last lines of the API's log that are not the depth model's own lines ("[INFO ] ..."). Get-Content's strings carry
+# note properties in 5.1 that ConvertTo-Json follows without end: each line is made a plain string.
+function Get-ApiLogLines([string]$Path, [int]$Last) {
+  if (-not (Test-Path -LiteralPath $Path)) { return [ordered]@{ path = $Path; exists = $false; lines = @() } }
+  $kept = @(Get-Content -LiteralPath $Path -Encoding UTF8 | Where-Object { $_ -notmatch '\[INFO\s*\]' } |
+      Select-Object -Last $Last | ForEach-Object { [string]$_ })
+  [ordered]@{ path = $Path; exists = $true; lines = $kept }
+}
+
+function Limit-Text($Text, [int]$Max) {
+  $one = ([string]$Text) -replace '\s+', ' '
+  if ($one.Length -gt $Max) { $one.Substring(0, $Max) + '...' } else { $one }
+}
+
+# Print and save what says why the worlds list lacks the scan, before Fail ends the run. $Asks are the asks of step 6, in order.
+# Nothing here may end the run itself: Fail follows, with the reason.
+function Save-WorldsEvidence($World, $Asks, [string]$JobId, $WaitedS) {
+  try {
+    $folder = $World.Folder
+    $logPath = Join-Path $vault 'logs\desktop-api.log'
+    # The first answer, and every one that differs from the ask before it; the last one is kept on its own.
+    $answers = @()
+    $previous = $null
+    foreach ($ask in $Asks) {
+      $key = "$($ask.error)|$($ask.text)"
+      if ($key -ne $previous) { $answers += $ask }
+      $previous = $key
+    }
+    $lastAsk = $Asks[$Asks.Count - 1]
+    $evidence = [ordered]@{
+      moment           = $World.Moment
+      day              = $day
+      asks             = $Asks.Count
+      waited_s         = $WaitedS
+      first_ask_listed = [bool]$Asks[0].listed
+      answers          = $answers
+      last_answer      = $lastAsk
+      moment_folder    = $folder
+      files            = Read-Evidence { Get-MomentFiles $folder }
+      scene_json       = Read-Evidence { Read-JsonKeys (Join-Path $folder 'scene.json') }
+      meta_json        = Read-Evidence { Read-JsonKeys (Join-Path $folder 'meta.json') }
+      jobs             = Read-Evidence { Get-JobFacts $JobId $World.Moment }
+      api_log          = Read-Evidence { Get-ApiLogLines $logPath 60 }
+    }
+    $saved = Join-Path $Out 'worlds-evidence.json'
+    Write-Text $saved ($evidence | ConvertTo-Json -Depth 8)
+
+    Write-Host "--- worlds evidence: $($Asks.Count) asks over $WaitedS s, the first listed the scan: $($evidence['first_ask_listed']); saved to $saved"
+    foreach ($a in $answers) {
+      $said = if ($a.error) { "FAILED $($a.error)" } else { Limit-Text $a.text 400 }
+      Write-Host "ask $($a.ask) at $($a.s) s, $($a.worlds) world(s): $said"
+    }
+    if ($answers[$answers.Count - 1].ask -ne $lastAsk.ask) {
+      $said = if ($lastAsk.error) { "FAILED $($lastAsk.error)" } else { Limit-Text $lastAsk.text 400 }
+      Write-Host "last ask $($lastAsk.ask) at $($lastAsk.s) s, $($lastAsk.worlds) world(s): $said"
+    }
+    foreach ($name in @('scene_json', 'meta_json')) {
+      $read = $evidence[$name]
+      if ($read -is [string]) { $line = $read }
+      elseif ($read['read'] -eq 'ok') { $line = "read ok ($($read['type'])), top-level keys: $(@($read['top_level_keys']) -join ', ')" }
+      else { $line = "READ FAILED, $($read['exception']): $($read['message'])" }
+      Write-Host "$($name -replace '_', '.'): $line"
+    }
+    $files = $evidence['files']
+    if ($files -is [string]) {
+      Write-Host "moment files: $files"
+    } else {
+      foreach ($name in @('scene.json', 'meta.json')) {
+        $entry = $files[$name]
+        if ($entry -is [string]) { Write-Host "  ${name}: $entry" }
+        else { Write-Host "  ${name}: $($entry['bytes']) bytes, written $($entry['written'])" }
+      }
+      foreach ($name in @('capture', 'mesh', 'track')) {
+        $entry = $files[$name]
+        if ($entry -is [string]) { Write-Host "  ${name}\: $entry"; continue }
+        $newest = ''
+        if ($entry['shown'] -gt 0) { $newest = "; newest $($entry['files'][0]['name']), written $($entry['files'][0]['written'])" }
+        Write-Host "  ${name}\: $($entry['count']) files, $($entry['bytes']) bytes$newest"
+      }
+    }
+    $jobs = $evidence['jobs']
+    if ($jobs -is [string]) {
+      Write-Host "jobs: $jobs"
+    } else {
+      foreach ($label in @('scan', 'track', 'imagine')) {
+        $one = $jobs[$label]
+        if ($one['error']) { Write-Host "  ${label} job, $($one['ask']) failed: $($one['error'])" }
+        elseif ($one['job']) { Write-Host "  ${label} job, $($one['ask']): $($one['job'])" }
+        else { Write-Host "  ${label} job $($one['id']): kind $($one['kind']), status $($one['status']), stage $($one['stage']), pct $($one['pct']), message '$($one['message'])'" }
+      }
+    }
+    $log = $evidence['api_log']
+    if ($log -is [string]) {
+      Write-Host "api log: $log"
+    } elseif (-not $log['exists']) {
+      Write-Host "api log: $($log['path']) does not exist"
+    } else {
+      Write-Host "--- the last 60 lines of $($log['path']) that are not the depth model's [INFO ] lines ($(@($log['lines']).Count) found)"
+      foreach ($line in @($log['lines'])) { Write-Host $line }
+    }
+  } catch {
+    Write-Host "the worlds evidence could not be kept: $($_.Exception.GetType().Name): $($_.Exception.Message)"
+  }
 }
 
 # Processes whose program is in the install folder or in the packs folder (the poses worker runs from there).
@@ -342,7 +559,7 @@ try {
   New-Item -ItemType Directory -Force -Path $vault | Out-Null
   $report = Join-Path $Out 'selftest.json'
   # A second run into the same $Out must not take the first run's files for its own (log.txt is the caller's Tee: kept).
-  foreach ($old in @('selftest.json', 'video-test.json', 'window-requests.json', 'worlds.json', 'world.png', 'poses.log', 'poses.state',
+  foreach ($old in @('selftest.json', 'video-test.json', 'window-requests.json', 'worlds.json', 'worlds-evidence.json', 'world.png', 'poses.log', 'poses.state',
       'install-pack.txt', 'install-pack.err', 'taskkill-close.txt', 'taskkill-close.err', 'taskkill-force.txt', 'taskkill-force.err')) {
     Remove-Item -Force -LiteralPath (Join-Path $Out $old) -ErrorAction SilentlyContinue
   }
@@ -694,16 +911,48 @@ try {
     Fail "inbox\videos still holds the upload after the scan: $left"
   }
 
-  $worlds = Get-Json '/api/worlds'
-  $worldList = if ($worlds -and $worlds.worlds) { @($worlds.worlds) } else { @($worlds) }
+  # The worlds list. The API lists a scan where it can read the moment's scene.json and meta.json, and the track job that follows a
+  # scan on a GPU rewrites scene.json: so the list is asked again every $worldsPollS s for up to $worldsWaitS s. Every ask is kept
+  # (its text and when), and the result says how many it took and whether the first one listed the scan.
+  $worldsClock = [Diagnostics.Stopwatch]::StartNew()
+  $asks = @()
+  $worldList = @()
+  $listed = $null
+  while ($true) {
+    $answer = Get-WorldsAnswer
+    $worldList = @($answer.List)
+    $listed = $worldList | Where-Object { $_.kind -eq 'scan' -and $_.date -eq $day -and $_.id -eq $world.Moment } | Select-Object -First 1
+    $asks += [pscustomobject]@{
+      ask = $asks.Count + 1; s = Get-Seconds $worldsClock; listed = [bool]$listed
+      worlds = $worldList.Count; error = $answer.Error; text = $answer.Text
+    }
+    if ($listed -or $worldsClock.Elapsed.TotalSeconds -ge $worldsWaitS -or $app.HasExited) { break }
+    Start-Sleep -Seconds $worldsPollS
+  }
+  $worldsWaitedS = Get-Seconds $worldsClock
   Write-Text (Join-Path $Out 'worlds.json') (ConvertTo-Json -InputObject $worldList -Depth 5)
-  $listed = $worldList | Where-Object { $_.kind -eq 'scan' -and $_.date -eq $day -and $_.id -eq $world.Moment } | Select-Object -First 1
+  $worldsListed = [ordered]@{
+    found = [bool]$listed; asks = $asks.Count; waited_s = $worldsWaitedS; first_ask_listed = [bool]$asks[0].listed
+    poll_s = $worldsPollS; wait_limit_s = $worldsWaitS
+  }
+  $result['world'] = [ordered]@{ moment = $world.Moment; listed = $worldsListed }
+  Save-Result
   if (-not $listed) {
-    $found = @($worldList | ForEach-Object { "$($_.kind) $($_.date) $($_.id)" }) -join '; '
-    Fail "GET /api/worlds lists no scan for the moment $($world.Moment) on $day (it lists: $found)"
+    $found = if ($worldList.Count -gt 0) { @($worldList | ForEach-Object { "$($_.kind) $($_.date) $($_.id)" }) -join '; ' } else { 'nothing' }
+    $why = "GET /api/worlds lists no scan for the moment $($world.Moment) on $day after $($asks.Count) asks over $worldsWaitedS s (it lists: $found)"
+    if ($asks[$asks.Count - 1].error) { $why += "; the last ask failed: $($asks[$asks.Count - 1].error)" }
+    if ($app.HasExited) { $why += "; DayCube exited (code $($app.ExitCode))" }
+    Save-WorldsEvidence $world $asks $jobId $worldsWaitedS
+    Fail "$why; $(Join-Path $Out 'worlds-evidence.json') says why"
+  }
+  if ($asks.Count -gt 1) {
+    Write-Host "::warning::GET /api/worlds did not list the scan on its first ask: it did on ask $($asks.Count), $worldsWaitedS s later"
+  } else {
+    Write-Host "GET /api/worlds listed the scan on its first ask"
   }
   $result['world'] = [ordered]@{
     moment        = $world.Moment
+    listed        = $worldsListed
     title         = $listed.title
     seconds       = $worldSeconds
     triangles     = $mesh.triangles

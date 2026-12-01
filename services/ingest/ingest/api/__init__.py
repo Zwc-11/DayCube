@@ -32,7 +32,6 @@ from ..config import Settings
 from ..contracts import ContractError
 from ..index.embed import Embedder, default_embedder
 from ..integrations.overpass import OverpassAdapter
-from ..items.models import poses_python
 from ..notes.graph import NoteGraph
 from ..notes.read import DayNotes
 from ..store import EmbeddingModelChanged, LifeStore
@@ -106,7 +105,10 @@ def create_app(settings: Settings | None = None, *, embedder: Embedder | None = 
     app.state.depths = DepthHolder(
         app.state,
         allowed=warm and settings.depth_warm,
-        exists=lambda: poses_python() is not None,  # looked up at each call: a pack installed later is found
+        # The pack is there to use: its interpreter exists and no install or update of it is running (``Status.installed``).
+        # Looked up at each call: a pack installed later is found, and models are not started from an environment that an
+        # update is replacing (Windows cannot replace a loaded DLL); the wait (``packs.wait_for``) starts them when it is done.
+        exists=lambda: packs.status_of(packs.POSES).installed,
         make=lambda: Depth(),
     )
     app.state.waits = {"poses": packs.wait_for(packs.POSES, app.state.depths)}  # what a dropped video waits for

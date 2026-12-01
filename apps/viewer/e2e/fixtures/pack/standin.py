@@ -6,6 +6,11 @@ installed and no model runs. Run with the API's own Python, which has numpy:
     standin.py app --install-pack NAME  what the API starts (through the file ``prepare`` wrote): does what the app does
                                         to the packs folder for an install, over a few seconds, and ends with the
                                         interpreter in place
+    standin.py update NAME begin|end    what the app does to the packs folder for an update of a pack that is installed (the
+                                        app brings it up to its own lock): ``begin`` leaves the state ``installing`` with
+                                        ``updating`` and the lock it began from, with the interpreter in place; ``end``
+                                        makes it ``installed`` again with the new lock. Two calls so that a test holds the
+                                        update for as long as it looks at it
     standin.py poses ...                what that interpreter is: it answers as ``ingest/items/poses.py --serve`` does,
                                         with a camera that walks straight ahead and a plain depth, not the models'
 
@@ -27,6 +32,8 @@ INSTALL_STEPS = (  # what uv and the fetch print, one by one, and how long each 
     ("Installed 208 packages in 2.1s", 0.4),
     ("depth-anything/DA3-BASE: ready (2.0 s)", 0.9),
 )
+OLD_LOCK, NEW_LOCK = "a" * 64, "b" * 64  # the sha256 of a pack's uv.lock before and after an update (the app's ``lock``)
+UPDATE_LINES = ("Resolved 211 packages in 0.3s", "Audited 208 packages in 0.1s")  # what uv says when it has little to do
 LOAD_S = 1.0  # the "models" take this long to load before the server says ready
 FIRST_WINDOW_S = 1.5  # and the first window of keyframes this long (a first call costs more, docs/splat.md): the scan's
 # "Starting the depth models" step lasts as long, which is longer than the viewer's second between two looks at the job
@@ -86,6 +93,26 @@ def install(name: str) -> None:
     write_state(name, {"state": "installed", "at": int(time.time())})
 
 
+def update(name: str, stage: str) -> None:
+    """The app's update of the installed pack ``name`` (``packs.rs``, ``Packs::stage_updates``): the state says ``installing``
+    with ``updating`` and the lock the pack was synced to, for as long as the update runs, and then ``installed`` with the
+    lock of the app. The interpreter is there throughout, as it is for a pack that was installed."""
+    folder = packs_folder()
+    log = folder / f"{name}.log"
+    if stage == "begin":
+        python = Path(os.environ["DAYCUBE_POSES_PYTHON"])
+        python.parent.mkdir(parents=True, exist_ok=True)
+        launcher(python, "poses")
+        log.write_text("\n".join(UPDATE_LINES) + "\n", encoding="utf-8")
+        write_state(name, {"state": "installing", "updating": True, "at": int(time.time()), "lock": OLD_LOCK})
+    elif stage == "end":
+        with log.open("a", encoding="utf-8") as out:
+            out.write("depth-anything/DA3-BASE: ready (0.5 s)\n")
+        write_state(name, {"state": "installed", "at": int(time.time()), "lock": NEW_LOCK})
+    else:
+        raise SystemExit(f"unknown stage {stage}")
+
+
 def serve(args: list[str]) -> None:
     """``poses.py --serve <folder> [model] [--warm <shapes>]``, as the API's ``warm.Depth`` starts it (this is run in place
     of ``poses.py``: its path is the first argument and is not used)."""
@@ -126,6 +153,8 @@ if __name__ == "__main__":
         sys.argv = [sys.argv[0], *rest]
         if rest[:1] == ["--install-pack"] and len(rest) > 1:
             install(rest[1])
+    elif mode == "update":
+        update(rest[0], rest[1])
     elif mode == "poses":
         serve(rest)
     else:

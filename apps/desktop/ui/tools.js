@@ -25,7 +25,7 @@ async function refresh() {
     const p = s[name];
     const state = row.querySelector('.state');
     const button = row.querySelector('button');
-    state.textContent = p.installing ? 'installing…' : p.installed ? 'installed' : p.failed ? 'failed' : '';
+    state.textContent = p.installing ? (p.updating ? 'updating…' : 'installing…') : p.installed ? 'installed' : p.failed ? 'failed' : '';
     state.className = 'state ' + (p.installed ? 'good' : p.failed ? 'bad' : 'muted');
     button.disabled = p.installing || s.checkout;
     button.textContent = p.installed ? 'Reinstall' : 'Install';

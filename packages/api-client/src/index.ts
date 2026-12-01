@@ -388,13 +388,16 @@ export interface Job {
 }
 
 /** `GET /packs/{name}`: a GPU pack of the desktop app, and its install. `installed` is that it can be used (its
- *  environment is there and no install is running or has failed); `failed` is why an install did not finish; `log` is
+ *  environment is there and no install is running or has failed); `updating` is that the install that runs (`installing`)
+ *  is the app bringing an installed pack up to its own lock, which asks nothing of the person; `failed` is why an install
+ *  did not finish; `log` is
  *  the last lines of the install's log; `label` and `size_gb` are what the app's tools page calls it and says it takes;
  *  `can_install` is whether the API can ask the app to install it, and `checkout` what to run where it cannot. */
 export interface PackInfo {
   name: string;
   installed: boolean;
   installing: boolean;
+  updating: boolean;
   failed: string | null;
   log: string[];
   size_gb: number;

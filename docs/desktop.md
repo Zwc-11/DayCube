@@ -128,11 +128,13 @@ environment about 5 GB (PyTorch for CUDA 12.8; `torch\lib` alone is 4.2 GB), the
   checks for the pack every second (`WAIT_POLL_S`); a waiting video does not hold up other jobs. Outside the
   desktop app (a checkout) a video without the pack fails at once with `uv sync --project services/poses`, as it did.
 - **The install's state is a file** the API reads, `packs\<name>.state`: JSON, written to a temporary file and renamed,
-  `{"state":"installing","at":<unix s>}`, then `{"state":"installed","at":…}` or `{"state":"failed","why":"<the
-  tools window's text>","at":…}`. An `installing` file left by an app that quit mid-install is rewritten as `failed`
-  ("the app quit during the install") when the next app starts (not by the `--install-pack`-only process). The
+  `{"state":"installing","at":<unix s>}`, then `{"state":"installed","at":…,"lock":"<sha256>"}` or `{"state":"failed",
+  "why":"<the tools window's text>","at":…}`. An `installing` file left by an app that quit mid-install is rewritten as
+  `failed` ("the app quit during the install") when the next app starts (not by the `--install-pack`-only process). The
   pack counts as installed for the API only when its interpreter exists **and** the state says neither `installing` nor
-  `failed`: uv makes the interpreter when the install starts, long before it is complete.
+  `failed`: uv makes the interpreter when the install starts, long before it is complete. `lock`, `updating` and
+  `update_failed` are the app's own ([below](#an-installed-pack-follows-the-apps-lock)); the API ignores them, and a file
+  without them reads as it always did.
 
 **Imagined views** (`painter`, `services/painter`) is Wan 2.1 VACE 1.3B (diffusers, PyTorch for CUDA 12.8) in an
 environment of its own, which paints what a dropped video never saw, in the background, after its scan
@@ -149,6 +151,79 @@ and the fetch above. It opens no window and starts no service, prints the end of
 outcome on stdout, and exits 0 when the pack is installed and 1 when it is not (also for an unknown name or a
 build without the bundled uv). It works with no other DayCube running. With one running, the running app starts
 the install, as its tools window does, and the new process ends at once.
+
+### An installed pack follows the app's lock
+
+The app counts a pack as installed when its interpreter exists, so a new app that changes a pack's `uv.lock` used to leave
+the pack as it was (the person model, `rfdetr`, was added to the poses lock this way and never reached a PC whose pack
+was already there: every scan ran with no people mask, silently). Now the app brings an installed pack up to its own lock:
+- **The lock is recorded.** When an install or an update succeeds, `<name>.state` gets `"lock"`: the sha256 (lower-case
+  hexadecimal, from the `sha2` crate: MIT or Apache-2.0, already in the build through Tauri) of `src\services\<name>\uv.lock`
+  in the app's resources, the bytes as shipped, which the sync was made from.
+- **Order: decided before the services start, run after the window is up.** Windows cannot replace a DLL (or a `.pyd`) that
+  a process has loaded, and the API's depth models and the receiver's workers run from the packs' interpreters from the moment
+  they start. So at start, before the API and the receiver are started, the app compares each installed pack (a few hashes
+  and a state file, milliseconds) and writes `installing` (with `"updating": true`) for each one that is stale
+  (`Packs::stage_updates`). Then the API and the receiver start, and **nothing that starts runs from a pack that is
+  being updated** (below). The syncs themselves run in the background once the window is up (`Packs::run_staged`), one pack
+  at a time (speech, recon, poses, painter), so the start is not held up by them.
+- **What is compared.** A pack whose recorded lock differs from the shipped one, or has none (every pack installed
+  before the lock was recorded, with a state file or without), is updated. Each installed pack has one line in
+  `logs\desktop.log`: `pack poses: lock 1a2b3c4d5e6f: up to date`, or `pack poses: lock none -> 1a2b3c4d5e6f: updating` (the
+  first 12 digits of the old and the new lock), and one for the end (`pack poses: updated in 41 s`). A pack that is not
+  installed has none. One whose last install failed or is running is left as it is (`left as it is, its state is
+  failed`): that install is the person's to retry. A pack whose shipped lock cannot be read is not compared, and says so.
+- **The update is the install**: `Packs::install`'s path with the kind `Update`: the same `uv sync --locked` into the same
+  folder and then the models' fetch, which skips what is in the cache already. While it is decided and while it runs, the
+  state reads `installing` (with `"updating": true` and the lock it began from); the tools window says "updating…" in the
+  pack's row, and the viewer's chip "Updating the 3D from video pack" (below).
+- **What does not start from a pack while it is being updated.**
+  - *The API's depth models* (`DepthHolder`, `api/__init__.py`): the poses pack counts as there only when its interpreter exists
+    **and** its state is not `installing` or `failed` (`Status.installed`, `api/packs.py`), the same test that a waiting video
+    uses. So an API that starts during the update keeps no models. A video dropped meanwhile is kept and waits for the pack
+    as it does for an install, and its chip does not ask for anything: it says "Updating the 3D from video pack" with the
+    time and the log's last line, and has no Install and no Cancel (`GET /api/packs/poses` has `updating: true`, which is
+    the state file's `"updating": true` while it says `installing`; the job's own words, until the chip has looked, are
+    "3D from video pack is updating"). When the update ends the wait that polls for the pack (`wait_for`) starts the
+    models, once, and the video runs.
+  - *The models are warm when the update ends, not when the next video is dropped.* When an install or an update of the poses
+    pack has ended, the app asks the API for the pack once (`GET /api/packs/poses`; `ask_api_for_pack` in `lib.rs`, from the
+    update thread and from the install's end), and the route starts the depth models the API keeps
+    (`DepthHolder.ensure`) where the pack is there to use. `ensure` is idempotent: it makes the models once and returns
+    the same ones to every later caller, so the viewer's chip, which polls the route every second, a waiting video and the
+    app asking again start nothing more. The next video then finds the models loaded (no "Starting the depth models" step),
+    not loading while it waits. A failed install is looked at too and starts nothing: the API decides whether the pack is
+    there. If the API does not answer (the app says so in `desktop.log`), the models start with the next video.
+  - *The receiver's workers*: the speech worker, the eye tracker (which runs on the speech environment) and the memory maker
+    (recon) are started from `DAYCUBE_SPEECH_PYTHON` and `DAYCUBE_RECON_PYTHON`. The app starts the receiver without the
+    variable of a pack that is being updated (`Packs::withhold_busy`), which the receiver reads as "not installed", and
+    starts it again when that pack's update is over (as it does after an install). This is in the app, not in `capture-win`: the
+    receiver's lookup (`environment_python`) is shared and knows nothing of a pack's state.
+- **A failed update does not take the pack away.** If the sync or the fetch fails (offline, disk), the state goes back to
+  `installed` with the old `lock` kept (or none, for a pack that had none) and `"update_failed": "<why>"`; the reason is also
+  in `desktop.log` (`pack poses: update failed, the pack stays as it was: ...`) and the pack's own log, and the next start tries
+  again. An update that a quit cut short is told the same way (`"update_failed": "the app quit during the update"`), not
+  `failed` as an install is.
+- **What `uv sync` leaves when it fails** (read in its behaviour, not its documentation, which does not promise atomicity;
+  tried with uv 0.11.32 on Linux, in a scratch project): it downloads and unpacks every wheel it needs into the cache first, and
+  only then removes the packages that change and installs the new ones. A failure of the network, before or partway through
+  a download (an unreachable index; a connection cut after half of a file, with the other wheels already in the cache),
+  stops it before anything in the environment is touched: the environment was byte for byte as it was, and the retry worked.
+  A failure *after* it has begun to remove (a file that cannot be deleted; on Windows a library that a running process has
+  open: "Access is denied") leaves the environment half changed: the package's metadata (`dist-info`) was gone while its
+  module stayed, and the next `uv sync` repaired it. Nothing in the app copies the 5 GB environment to swap it in, so
+  that case is left to the retry at the next start. The ordering above is what keeps our own processes from causing it.
+- **What is still open.** The API starts other processes from the packs' interpreters while a job runs (the items' pose job,
+  the 3D memory's recon, a painting) and still has `DAYCUBE_RECON_PYTHON`: nothing stops a person from starting one while an
+  update runs. They run for seconds to minutes on a person's request, and an update that meets one fails at the removal and is
+  retried at the next start (the case above). A person who drops a video during an update waits for it, as for an install.
+- **Test**: `pack-update-test.ps1` (Windows PowerShell 5.1, a step after the video test in `desktop.yml`): with the pack the video
+  test installed it rewrites the state's `lock` to a wrong value, removes the person model's weights (`-RemoveWeights`, CI
+  only), starts the installed app in the self-test mode, sees the state go `installing` (with `updating`, the API's depth
+  models not started and `/api/packs/poses` saying `updating`) and then `installed` with the shipped lock, sees the API's
+  depth models start by themselves after it (`/api/health` leaves `off`, with no video dropped), and checks the log's lines,
+  the weights and their notice, and that the app ends with nothing left running. It never touches the mouse or the screen. Its JSON and summary have the
+  update's seconds.
 
 ## How it fits together
 
@@ -235,7 +310,7 @@ Development against a checkout's own environments: `DAYCUBE_DEV_ROOT=C:\DAYCUBE`
   It then runs `apps/desktop/scripts/video-test.ps1`: with the `poses` pack not installed, it drops
   `fixtures/video-walk/walk.mp4` on the installed app's window with a real OLE drag and drop, checks that the job waits
   for the pack, asks for the install as the viewer's button does (`POST /api/packs/poses/install`), and checks the
-  world once the job has run; the evidence is in the `daycube-windows` artifact under `smoke/video` (details: [the app's README](../apps/desktop/README.md)).
+  world once the job has run (it asks `GET /api/worlds` again every second for up to 60 s, and where the scan is never listed, `worlds-evidence.json` says why); the evidence is in the `daycube-windows` artifact under `smoke/video` (details: [the app's README](../apps/desktop/README.md)).
 
 ## Updates
 

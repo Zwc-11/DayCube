@@ -140,12 +140,16 @@ impl Shell {
     }
 
     fn receiver_spec(&self, vault: &Path) -> Spec {
-        self.python_spec(
+        let mut spec = self.python_spec(
             "capture receiver",
             &["-m", "capture", "run", "--receive", "--gaze"],
             vault,
             "desktop-receiver.log",
-        )
+        );
+        // Nothing runs from a pack while it is updated (Windows cannot replace a DLL a process has loaded): without the
+        // variable the receiver finds no speech or memory worker to start, and is started again when the update is over.
+        self.packs.withhold_busy(&mut spec.env);
+        spec
     }
 
     /// End every service the app started.
@@ -347,6 +351,11 @@ fn startup(app: &AppHandle, shell: &Shell) -> Result<(), String> {
     std::fs::create_dir_all(vault.join("logs"))
         .map_err(|e| format!("cannot use the vault folder {}: {e}", vault.display()))?;
 
+    // 0. Which installed packs follow the app's lock to a new one, decided before the API and the receiver start (a few
+    // hashes and a state file each, no waiting): a pack that is to be updated reads `installing` from here on, so nothing
+    // that starts below runs from its interpreter, which Windows could not then replace. The syncs follow once the window is up.
+    shell.packs.stage_updates(&shell.layout, &|line| shell.note(line));
+
     // 1. The API, which also serves the viewer. Restarting means starting it again.
     shell.set_phase(Phase::Starting { step: "Opening your vault".into() });
     stop(&shell.api);
@@ -417,6 +426,8 @@ fn startup(app: &AppHandle, shell: &Shell) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(STARTUP) {
         let _ = window.close();
     }
+    // 5. The updates decided on at 0: with the window up, in the background, so that none of it delays the start.
+    run_pack_updates(app);
     if shell.args.self_test {
         let (app, receiver_required) = (app.clone(), shell.capture_wanted());
         std::thread::spawn(move || {
@@ -432,6 +443,32 @@ fn startup(app: &AppHandle, shell: &Shell) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+/// Whether this run of the app has begun its pack updates: ``start`` runs again for a retry or a new vault, and the updates
+/// are run once (``Packs::run_staged`` takes them).
+static PACK_UPDATES_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Run the pack updates that ``Packs::stage_updates`` began before the services started: one at a time, off every other
+/// thread, after the window is up. An app update that changes a pack's ``uv.lock`` (a model added, a package raised)
+/// otherwise reaches the app and not the pack, which counts as installed while its interpreter is there. Each pack's lines (up
+/// to date, or the old and the new lock, and how the update ended) are in ``desktop.log``. When the update of a pack that the
+/// receiver runs workers from is over, the receiver is started again to run them; when the poses pack's is, the API is asked
+/// for the pack, which starts the depth models it kept back while the update ran (``ask_api_for_pack``).
+fn run_pack_updates(app: &AppHandle) {
+    if PACK_UPDATES_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let shell = app.state::<Shell>();
+        shell.packs.run_staged(&|line| shell.note(line), &|name| {
+            look_at_pack(&app, name);
+            if packs::RECEIVER_VARS.iter().any(|(pack, _)| *pack == name) {
+                restart_receiver(&app);
+            }
+        });
+    });
 }
 
 /// Stop any receiver on 127.0.0.1:7700 (a checkout's, or ours), then start the app's.
@@ -652,10 +689,40 @@ fn restart_receiver(app: &AppHandle) {
 fn start_install(app: &AppHandle, name: &str) -> Result<(), String> {
     let shell = app.state::<Shell>();
     let after = app.clone();
-    // The receiver looks for the packs when it starts: restart it once one is in.
+    let pack = name.to_string();
+    // The receiver looks for the packs when it starts: restart it once one is in. The API looks at the poses pack, which has
+    // it start the depth models it keeps, so that the next video finds them warm.
     shell.packs.install(&shell.layout, name, move || {
-        std::thread::spawn(move || restart_receiver(&after));
+        std::thread::spawn(move || {
+            look_at_pack(&after, &pack);
+            restart_receiver(&after);
+        });
     })
+}
+
+/// How long the app waits for the API's answer to its look at a pack that has just been installed or updated. The API answers
+/// from a state file and starts the depth models in a process of its own without waiting for them to load: well under a second;
+/// this is the time after which the app gives up on an API that does not answer, whose models then start with the next video.
+const PACK_LOOK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Ask the API how the pack ``name`` is (``GET /api/packs/<name>``) on ``port``, once its install or update has ended. For the
+/// poses pack that is what has the API start the depth models it keeps (``DepthHolder.ensure``: once, and asking again starts
+/// nothing), so that the next video is scanned by models that are loaded, and not by models that load while it waits. Without
+/// it they would start when a video is dropped. Any other pack, no API (port 0: a process that only installs a pack), or an
+/// API that does not answer is left as it is, and the answer is false. The API decides whether the pack is there to use: a
+/// failed install is looked at and starts nothing.
+fn ask_api_for_pack(port: u16, name: &str) -> bool {
+    name == layout::POSES
+        && port != 0
+        && http::get(port, &format!("/api/packs/{name}"), PACK_LOOK_TIMEOUT).is_ok_and(|reply| reply.status == 200)
+}
+
+/// ``ask_api_for_pack`` on the API this app runs.
+fn look_at_pack(app: &AppHandle, name: &str) {
+    let shell = app.state::<Shell>();
+    if !ask_api_for_pack(shell.api_port(), name) && name == layout::POSES {
+        shell.note("the API did not answer the look at the poses pack: its depth models start with the next video");
+    }
 }
 
 #[tauri::command]
@@ -780,11 +847,12 @@ pub fn run() {
                 install_pack_and_exit(app.handle().clone(), name);
                 return Ok(()); // no tray, no window, no service
             }
-            // An install that a quit app left as `installing` is over: the API says so to whoever waits for it.
+            // An install that a quit app left as `installing` is over: the API says so to whoever waits for it (an update is
+            // `installed` again, as it was before).
             {
                 let shell = app.state::<Shell>();
-                for name in shell.packs.reset_interrupted(&shell.layout) {
-                    shell.note(&format!("the {name} pack's install was cut short by the last quit: marked failed"));
+                for line in shell.packs.reset_interrupted(&shell.layout) {
+                    shell.note(&line);
                 }
             }
             tray::build(app.handle())?;
@@ -884,6 +952,54 @@ mod tests {
         }
         // Every argument is a switch of its own, with no stray space or quote that WebView2 would read as another.
         assert!(each.iter().all(|a| a.starts_with("--") && !a.contains('"')), "{args}");
+    }
+
+    /// A loopback server that answers ``reply`` to each request it is given and keeps the first line of each: what the app asked.
+    fn answering(reply: &'static str, requests: usize) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for _ in 0..requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                // The whole head is read before the answer: a socket closed with a request unread resets the connection, and the
+                // answer with it.
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map(Result::unwrap);
+                asked.push(lines.next().unwrap());
+                while lines.next().is_some_and(|line| !line.is_empty()) {}
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+            asked
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn the_api_is_asked_for_the_poses_pack_once_it_is_installed_or_updated_and_for_nothing_else() {
+        let (port, server) = answering("HTTP/1.0 200 OK\r\n\r\n{}", 2);
+        assert!(ask_api_for_pack(port, "poses"));
+        assert!(ask_api_for_pack(port, "poses")); // asking again is the API's to answer: it starts nothing the second time
+        assert_eq!(server.join().unwrap(), vec!["GET /api/packs/poses HTTP/1.0"; 2]);
+        // No other pack makes the API start anything, so none is asked for; and an app with no API (port 0: the process that
+        // only installs a pack) asks nobody.
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for name in ["speech", "recon", "painter", "nothing"] {
+            assert!(!ask_api_for_pack(port, name), "{name}");
+        }
+        assert!(!ask_api_for_pack(0, "poses"));
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "nothing connected");
+    }
+
+    #[test]
+    fn an_api_that_does_not_answer_the_look_at_the_pack_is_not_waited_for_and_is_told_so() {
+        let (port, server) = answering("HTTP/1.0 500 Internal Server Error\r\n\r\n", 1);
+        assert!(!ask_api_for_pack(port, "poses"), "an answer that is not 200 is not a look");
+        assert_eq!(server.join().unwrap(), vec!["GET /api/packs/poses HTTP/1.0"]);
+        let free = http::choose_port(&[0]).unwrap(); // nothing listens there now
+        assert!(!ask_api_for_pack(free, "poses"));
     }
 
     #[test]

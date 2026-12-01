@@ -15,7 +15,7 @@ from ingest.api import packs
 from ingest.config import PROJECT_ROOT
 from pack_app import INSTALLED_AT, INSTALLING_AT, WAIT_S, StandInApp
 
-SHAPE = {"name", "installed", "installing", "failed", "log", "size_gb", "label", "can_install", "checkout"}
+SHAPE = {"name", "installed", "installing", "updating", "failed", "log", "size_gb", "label", "can_install", "checkout"}
 UV_FAILED = "uv failed (exit status: 2); see C:\\packs\\poses.log"
 
 
@@ -35,8 +35,8 @@ def test_a_pack_that_nothing_has_installed_is_none_of_installed_installing_or_fa
 ) -> None:
     found = get(client)
     assert set(found) == SHAPE
-    assert found == {"name": "poses", "installed": False, "installing": False, "failed": None, "log": [], "size_gb": 7,
-                     "label": "3D from video", "can_install": True, "checkout": packs.NO_POSES_CHECKOUT}  # fmt: skip
+    assert found == {"name": "poses", "installed": False, "installing": False, "updating": False, "failed": None, "log": [],
+                     "size_gb": 7, "label": "3D from video", "can_install": True, "checkout": packs.NO_POSES_CHECKOUT}  # fmt: skip
     painter = get(client, "painter")
     assert (painter["name"], painter["label"], painter["size_gb"], painter["installed"]) == (
         "painter",
@@ -55,6 +55,36 @@ def test_the_state_file_says_installing_and_the_interpreter_that_uv_made_first_d
     assert (found["installing"], found["installed"], found["failed"]) == (True, False, None)
     app.state("poses", {"state": "installed", "at": 6})
     assert (get(client)["installing"], get(client)["installed"]) == (False, True)
+
+
+@pytest.mark.parametrize(
+    ("state", "installing", "updating"),
+    [
+        ({"state": "installing", "at": 5, "updating": True, "lock": "a" * 64}, True, True),
+        ({"state": "installing", "at": 5, "lock": "a" * 64}, True, False),  # an install, not an update
+        (
+            {"state": "installing", "at": 5, "updating": "yes"},
+            True,
+            False,
+        ),  # the app writes true, and nothing else counts
+        ({"state": "installing", "at": 5, "updating": False}, True, False),
+        (
+            {"state": "installed", "at": 6, "updating": True},
+            False,
+            False,
+        ),  # a flag left in a file that is not installing
+        ({"state": "failed", "why": "no", "at": 6, "updating": True}, False, False),
+        ({"state": "installed", "at": 6, "lock": "b" * 64, "update_failed": "offline"}, False, False),
+    ],
+)
+def test_an_update_is_the_install_that_the_state_file_says_is_an_update_and_nothing_else(
+    client: TestClient, app: StandInApp, state: dict, installing: bool, updating: bool
+) -> None:
+    app.interpreter("poses")
+    app.state("poses", state)
+    found = get(client)
+    assert (found["installing"], found["updating"]) == (installing, updating)
+    assert found["installed"] is (state["state"] == "installed")  # an update that failed leaves the pack installed
 
 
 def test_a_failed_install_says_why_and_is_not_installed_even_with_its_interpreter(

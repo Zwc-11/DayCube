@@ -31,7 +31,9 @@ export function elapsedWords(ms: number): string {
 }
 
 /** Which of the chip's three faces the pack is at. An installed pack is "installing" too: the video's job leaves its wait
- *  within a second or two, and the chip is replaced then; "needs its pack" would be a lie in the meantime. */
+ *  within a second or two, and the chip is replaced then; "needs its pack" would be a lie in the meantime. A pack that the
+ *  app is updating is installing (`updating` is a kind of `installing`), so it has this face, which asks nothing of the
+ *  person: no Install and no Cancel. */
 export function phaseOf(pack: PackInfo, ask: Ask | null, now: number): PackPhase {
   if (pack.installing || pack.installed) return 'installing';
   if (ask && !ask.seen && now - ask.at < INSTALL_START_GRACE_MS) return 'installing';
@@ -40,6 +42,13 @@ export function phaseOf(pack: PackInfo, ask: Ask | null, now: number): PackPhase
 
 export const needsWords = (pack: PackInfo): string => `${pack.label} needs its pack · about ${pack.size_gb} GB, downloaded once`;
 export const installingWords = (pack: PackInfo, ms: number): string => `Installing the ${pack.label} pack · ${elapsedWords(ms)}`;
+/** The same for the app's update of a pack that is installed: it is there, and is being brought up to the app's own lock. */
+export const updatingWords = (pack: PackInfo, ms: number): string => `Updating the ${pack.label} pack · ${elapsedWords(ms)}`;
+/** What the chip says while the pack is installing: an update's words where the pack is being updated, or was seen to be
+ *  (`sawUpdate`: the moment after the update, when the pack is installed and the video's job has not left its wait yet, is
+ *  still the update's). */
+export const progressWords = (pack: PackInfo, ms: number, sawUpdate: boolean): string =>
+  pack.updating || sawUpdate ? updatingWords(pack, ms) : installingWords(pack, ms);
 export const failedWords = (pack: PackInfo): string => `The ${pack.label} pack did not install: ${pack.failed ?? 'it did not finish'}`;
 
 /** The last line of the install's log, for a line of small text; empty where there is none yet. */

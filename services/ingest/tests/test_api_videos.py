@@ -485,7 +485,9 @@ def test_a_warm_api_loads_the_depth_models_when_it_starts_and_lets_them_go_when_
 
     made: list[Models] = []
     monkeypatch.setattr(api, "Depth", lambda: made.append(Models()) or made[-1])
-    monkeypatch.setattr(api, "poses_python", lambda: Path("python") if environment else None)
+    # No packs folder: the interpreter alone says whether the pack is there.
+    monkeypatch.delenv("DAYCUBE_PACKS", raising=False)
+    monkeypatch.setattr(api.packs, "poses_python", lambda: Path("python") if environment else None)
     settings = Settings(vault_root=vault.root, vector_search=False, depth_warm=depth_warm, _env_file=None)
     with TestClient(create_app(settings, warm=warm)) as running:
         assert [m.events for m in made] == ([["start"]] if kept else [])
@@ -502,6 +504,7 @@ def test_the_depth_models_are_kept_unless_the_setting_says_not(monkeypatch: pyte
 # ---- A video dropped where its pack is not installed yet (api/packs.py): accepted, and scanned once the pack is there ----
 
 WAITING_WORDS = "3D from video needs its pack: about 7 GB, downloaded once"
+UPDATING_WORDS = "3D from video pack is updating"
 POLL_S = 0.02  # how often the tests' API looks whether a pack has come (``jobs.WAIT_POLL_S`` is a second)
 
 
@@ -662,6 +665,192 @@ def test_an_api_that_keeps_no_models_makes_none_when_the_pack_comes(
         with TestClient(create_app(settings, warm=warm)) as running:
             assert running.app.state.depths.ensure() is None and running.app.state.depth is None
     assert made == []
+
+
+# What the app writes to ``poses.state`` around an update of an installed pack (``packs.rs``): the old lock stays until it is done.
+OLD_LOCK, NEW_LOCK = "a" * 64, "b" * 64
+UPDATING = {"state": "installing", "updating": True, "at": INSTALLING_AT, "lock": OLD_LOCK}
+UPDATED = {"state": "installed", "at": INSTALLED_AT, "lock": NEW_LOCK}
+
+
+@pytest.mark.parametrize(
+    ("state", "kept", "why"),
+    [
+        (None, True, "no state file: a pack from before the app wrote one, or a checkout"),
+        ({"state": "installed", "at": INSTALLED_AT, "lock": OLD_LOCK}, True, "installed"),
+        (UPDATING, False, "an update replaces the environment: nothing runs from it meanwhile"),
+        ({"state": "installing", "at": INSTALLING_AT}, False, "a first install is not complete"),
+        (
+            {"state": "failed", "why": "uv sync failed", "at": INSTALLED_AT},
+            False,
+            "an install that failed is not usable",
+        ),
+        (
+            {"state": "installed", "at": INSTALLED_AT, "lock": OLD_LOCK, "update_failed": "uv sync failed"},
+            True,
+            "an update that failed leaves the pack as it was, installed",
+        ),
+    ],
+)
+def test_the_depth_models_start_with_the_api_only_where_the_pack_is_there_to_use(
+    vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: dict | None, kept: bool, why: str
+) -> None:
+    import ingest.api as api
+
+    made: list[Models] = []
+    monkeypatch.setattr(api, "Depth", lambda: made.append(Models()) or made[-1])
+    app = StandInApp(tmp_path / "app", monkeypatch)
+    app.interpreter("poses")  # uv made it when the pack was first installed, and an update leaves it where it is
+    app.state("poses", state)
+    settings = Settings(vault_root=vault.root, vector_search=False, depth_warm=True, _env_file=None)
+    with TestClient(create_app(settings, warm=True)) as running:
+        assert [m.events for m in made] == ([["start"]] if kept else []), why
+        assert running.app.state.depths.ensure() is (made[0] if kept else None), why
+        assert running.get("/health").json()["depth"] == (made[0].status() if kept else OFF), why
+
+
+def test_a_pack_that_updates_when_the_api_starts_has_its_models_started_by_the_wait_when_the_update_is_done(
+    vault: Vault, tmp_path: Path, auth: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ingest.api as api
+
+    made: list[Models] = []
+    monkeypatch.setattr(api, "Depth", lambda: made.append(Models()) or made[-1])
+    monkeypatch.setattr(api, "warm_up", lambda store, stop: None)  # the stand-in scans replace what it would index
+    monkeypatch.setattr("ingest.api.jobs.WAIT_POLL_S", POLL_S)
+    app = StandInApp(tmp_path / "app", monkeypatch)
+    app.interpreter("poses")
+    app.state("poses", UPDATING)  # the app marked the update before it started this API
+    settings = Settings(vault_root=vault.root, vector_search=False, depth_warm=True, _env_file=None)
+    with TestClient(create_app(settings, warm=True)) as client:
+        scan = arm(vault, client, monkeypatch)
+        # Nothing runs from the environment that the update replaces: the API made no models, and says so.
+        assert made == [] and client.app.state.depth is None and client.get("/health").json()["depth"] == OFF
+        status = client.get("/packs/poses").json()
+        assert (status["installed"], status["installing"], status["failed"]) == (False, True, None)
+        # A video dropped meanwhile is kept and waits for the pack, as it does for an install.
+        first = drop(client, auth, name="a.mp4").json()["job_id"]
+        job = client.get(f"/jobs/{first}").json()
+        # The words are those of an update: the pack is there, and the person has nothing to decide.
+        assert (job["status"], job["waiting"], job["message"]) == ("queued", "poses", UPDATING_WORDS)
+        assert status["updating"] is True
+        time.sleep(10 * POLL_S)
+        assert made == [] and scan.calls == [] and client.get(f"/jobs/{first}").json().get("waiting") == "poses"
+        # The update is done: the wait sees it, starts the models (once) and lets the video go.
+        app.state("poses", UPDATED)
+        done = wait_for(client, first)
+        assert (done["status"], "waiting" in done) == ("complete", False)
+        (models,) = made
+        assert models.events == ["start"] and client.app.state.depth is models
+        assert scan.calls[0]["options"]["depth"] is models
+        # The seconds of the update are the state file's, as an install's are.
+        assert done["timeline"]["pack_install_s"] == INSTALLED_AT - INSTALLING_AT
+        # A video dropped after it goes straight in, with the same models: they are not made again.
+        second = drop(client, auth, name="b.mp4").json()["job_id"]
+        assert "waiting" not in client.get(f"/jobs/{second}").json()
+        assert wait_for(client, second)["status"] == "complete"
+        assert len(made) == 1 and [call["options"]["depth"] for call in scan.calls] == [models, models]
+
+
+def test_the_look_at_the_pack_that_the_app_makes_when_an_update_ends_starts_the_depth_models_once_with_no_video_dropped(
+    vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ingest.api as api
+
+    made: list[Models] = []
+    monkeypatch.setattr(api, "Depth", lambda: made.append(Models()) or made[-1])
+    app = StandInApp(tmp_path / "app", monkeypatch)
+    app.interpreter("poses")
+    app.state("poses", UPDATING)
+    settings = Settings(vault_root=vault.root, vector_search=False, depth_warm=True, _env_file=None)
+    with TestClient(create_app(settings, warm=True)) as client:
+        # While the update runs a look at the pack starts nothing: it is not there to use.
+        found = client.get("/packs/poses").json()
+        assert (found["installed"], found["updating"]) == (False, True) and made == []
+        app.state("poses", UPDATED)
+        found = client.get("/packs/poses").json()  # the one look the app makes when the update has ended
+        assert (found["installed"], found["updating"]) == (True, False)
+        (models,) = made
+        assert models.events == ["start"] and client.app.state.depth is models
+        assert client.get("/health").json()["depth"]["state"] == "loading"
+        # Asking again, as the viewer's chip does every second and the app may do again, starts nothing: it is one set.
+        for _ in range(3):
+            assert client.get("/packs/poses").json()["installed"] is True
+        assert len(made) == 1 and models.events == ["start"] and client.app.state.depths.ensure() is models
+    assert models.events == ["start", "close"]
+
+
+def test_the_look_at_the_pack_when_an_install_ends_starts_the_depth_models_once_with_no_video_dropped(
+    desktop: Desktop,
+) -> None:
+    desktop.installing()  # the stand-in app has begun and uv has made the interpreter
+    assert desktop.client.get("/packs/poses").json()["updating"] is False  # an install, not an update
+    assert desktop.made == []
+    desktop.app.go()
+    deadline = time.monotonic() + WAIT_S
+    while not desktop.client.get("/packs/poses").json()[
+        "installed"
+    ]:  # each look is the app's: the first that finds it in
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    (models,) = desktop.made
+    assert models.events == ["start"] and desktop.client.app.state.depth is models
+    desktop.client.get("/packs/poses")
+    assert len(desktop.made) == 1 and models.events == ["start"]
+
+
+@pytest.mark.parametrize(
+    ("name", "warm", "depth_warm", "state"),
+    [
+        # The painter is not the depth models' pack; an API that keeps no models keeps none.
+        ("painter", True, True, {"state": "installed", "at": INSTALLED_AT}),
+        ("poses", False, True, {"state": "installed", "at": INSTALLED_AT}),
+        ("poses", True, False, {"state": "installed", "at": INSTALLED_AT}),
+        ("poses", True, True, {"state": "failed", "why": "uv sync failed", "at": INSTALLED_AT}),
+        ("poses", True, True, UPDATING),
+    ],
+)
+def test_a_look_at_a_pack_starts_the_depth_models_only_where_the_api_keeps_them_and_the_poses_pack_is_there(
+    vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, warm: bool, depth_warm: bool, state: dict
+) -> None:
+    import ingest.api as api
+
+    made: list[Models] = []
+    monkeypatch.setattr(api, "Depth", lambda: made.append(Models()) or made[-1])
+    app = StandInApp(tmp_path / "app", monkeypatch)
+    app.interpreter(name)  # the pack that is looked at is there, and no other
+    app.state(name, state)
+    settings = Settings(vault_root=vault.root, vector_search=False, depth_warm=depth_warm, _env_file=None)
+    with TestClient(create_app(settings, warm=warm)) as client:
+        assert made == []  # not at the API's start either: the poses pack is not there to start them
+        assert client.get(f"/packs/{name}").status_code == 200
+        assert made == [] and client.app.state.depth is None
+
+
+def test_a_pack_whose_update_failed_is_used_as_it_was_and_one_whose_install_failed_is_not(
+    vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ingest.api as api
+
+    made: list[Models] = []
+    monkeypatch.setattr(api, "Depth", lambda: made.append(Models()) or made[-1])
+    app = StandInApp(tmp_path / "app", monkeypatch)
+    app.interpreter("poses")
+    app.state("poses", UPDATING)
+    settings = Settings(vault_root=vault.root, vector_search=False, depth_warm=True, _env_file=None)
+    with TestClient(create_app(settings, warm=True)) as running:
+        holder = running.app.state.depths
+        assert holder.ensure() is None and made == []
+        # The update did not work: the app leaves the state as it was, with the old lock and why.
+        app.state("poses", {"state": "installed", "at": INSTALLED_AT, "lock": OLD_LOCK, "update_failed": "no network"})
+        assert holder.ensure() is made[0] and len(made) == 1
+        assert running.get("/packs/poses").json()["installed"] is True
+    # A first install that failed leaves an interpreter that is not a pack: no models, whatever the interpreter says.
+    other = StandInApp(tmp_path / "other", monkeypatch)
+    other.interpreter("poses")
+    other.state("poses", {"state": "failed", "why": "uv sync failed", "at": INSTALLED_AT})
+    with TestClient(create_app(settings, warm=True)) as running:
+        assert running.app.state.depths.ensure() is None and len(made) == 1
 
 
 def test_outside_the_desktop_app_a_video_without_the_pack_fails_as_it_did(

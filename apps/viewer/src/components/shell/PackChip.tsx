@@ -6,11 +6,11 @@ import {
   OFFER_ASKED,
   PACK_POLL_MS,
   failedWords,
-  installingWords,
   lastLine,
   needsWords,
   offerWords,
   phaseOf,
+  progressWords,
   type Ask,
 } from '../../lib/packWording';
 
@@ -21,6 +21,8 @@ const messageOf = (error: unknown, fallback: string): string => (error instanceo
  * pack, which is large, is installed once, and the person decides to here, where they dropped the video: Install asks
  * the app (the same install as the tools window's button), and the chip follows it, with the time it has taken and
  * the install log's last line. When it is in, the video's job leaves its wait and the chip becomes the scan's own.
+ * Where the app is updating a pack that is installed (`PackInfo.updating`) the chip says so, with the same time and log
+ * line, and has no buttons: nothing is asked of the person, and the video goes on when the update is done.
  * `message` is the job's own words, shown until the pack has been looked at. Cancel ends the job (`onCancel`).
  */
 export const PackChip: React.FC<{ name: string; message: string; onCancel: () => Promise<void> }> = ({ name, message, onCancel }) => {
@@ -30,12 +32,16 @@ export const PackChip: React.FC<{ name: string; message: string; onCancel: () =>
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const began = useRef<number | null>(null);
+  // That the pack was seen updating: the moment after the update, when the pack is installed and the job has not left its
+  // wait yet, still says "updating", not "installing".
+  const updated = useRef(false);
 
   useEffect(() => {
     const stop = new AbortController();
     const look = async () => {
       try {
         const found = await backendBridge.pack(name, stop.signal);
+        if (found.updating) updated.current = true;
         setPack(found);
         setAsk((was) => (was && found.installing && !was.seen ? { ...was, seen: true } : was));
       } catch {
@@ -93,7 +99,7 @@ export const PackChip: React.FC<{ name: string; message: string; onCancel: () =>
         <span className="video-drop__text">{message}</span>
       ) : phase === 'installing' ? (
         <>
-          <span className="video-drop__text">{installingWords(pack, now - (began.current ?? now))}</span>
+          <span className="video-drop__text">{progressWords(pack, now - (began.current ?? now), updated.current)}</span>
           {lastLine(pack) && <span className="video-drop__log">{lastLine(pack)}</span>}
         </>
       ) : phase === 'failed' ? (

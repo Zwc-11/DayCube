@@ -7,9 +7,9 @@ import ts from 'typescript';
 const source = await readFile(new URL('../apps/viewer/src/lib/packWording.ts', import.meta.url), 'utf8');
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
 const words = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
-const { INSTALL_START_GRACE_MS, OFFER_ASKED, PACK_POLL_MS, elapsedWords, failedWords, installingWords, lastLine, needsWords, offerWords, offersPainter, onGpu, phaseOf } = words;
+const { INSTALL_START_GRACE_MS, OFFER_ASKED, PACK_POLL_MS, elapsedWords, failedWords, installingWords, lastLine, needsWords, offerWords, offersPainter, onGpu, phaseOf, progressWords, updatingWords } = words;
 
-const pack = (more) => ({ name: 'poses', installed: false, installing: false, failed: null, log: [], size_gb: 7, label: '3D from video',
+const pack = (more) => ({ name: 'poses', installed: false, installing: false, updating: false, failed: null, log: [], size_gb: 7, label: '3D from video',
   can_install: true, checkout: 'uv sync --project services/poses', ...more });
 
 test('the elapsed time is read as a clock counts it', () => {
@@ -29,6 +29,22 @@ test('the chip says the pack\'s label and size, which the API gives, and nothing
   assert.equal(lastLine(pack({ log: ['a', 'Downloading torch 55%'] })), 'Downloading torch 55%');
   assert.equal(lastLine(pack()), '');
   assert.equal(PACK_POLL_MS, 1000);
+});
+
+test('the app\'s update of an installed pack is not an install: the chip says so, asks nothing, and is never "needs its pack"', () => {
+  const now = 1_000_000;
+  const updating = pack({ installing: true, updating: true });
+  assert.equal(updatingWords(updating, 41_000), 'Updating the 3D from video pack · 41 s');
+  assert.equal(progressWords(updating, 41_000, false), 'Updating the 3D from video pack · 41 s');
+  assert.equal(progressWords(pack({ installing: true }), 41_000, false), 'Installing the 3D from video pack · 41 s'); // an install is one
+  // The update has ended and the video's job has not left its wait yet: still the update's words, not an install's.
+  assert.equal(progressWords(pack({ installed: true }), 41_000, true), 'Updating the 3D from video pack · 41 s');
+  assert.equal(progressWords(pack({ installed: true }), 41_000, false), 'Installing the 3D from video pack · 41 s');
+  // The face is the one an install has, which has no Install and no Cancel; nothing else is possible while it updates.
+  assert.equal(phaseOf(updating, null, now), 'installing');
+  assert.equal(phaseOf(updating, { at: now - 60_000, seen: true }, now), 'installing');
+  assert.equal(phaseOf(updating, { at: now - INSTALL_START_GRACE_MS - 1, seen: false }, now), 'installing');
+  assert.notEqual(phaseOf(updating, null, now), 'needs');
 });
 
 test('the chip is at one of three faces, and a click of Install is believed for a while before the app says so', () => {

@@ -61,6 +61,10 @@ jobs:
       - name: Scan a dropped video in the installed app
         shell: powershell
         run: ./apps/desktop/scripts/video-test.ps1 -Video fixtures/video-walk/walk.mp4 -Out "$env:RUNNER_TEMP/smoke/video"
+      - name: An installed pack updates itself when the app brings a new lock (the pack the video test installed)
+        shell: powershell
+        # -RemoveWeights: the runner is thrown away, so the person model's weights can be deleted first and the update must bring them back.
+        run: ./apps/desktop/scripts/pack-update-test.ps1 -Out "$env:RUNNER_TEMP/smoke/pack-update" -RemoveWeights
       - name: Keep the installer and the smoke test's evidence
         if: always()
         uses: actions/upload-artifact@v4

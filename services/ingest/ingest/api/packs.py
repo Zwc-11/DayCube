@@ -27,7 +27,7 @@ from fastapi.responses import JSONResponse
 from ..imagined.job import painter_python
 from ..items.models import poses_python
 from ..vault import Record
-from .deps import AUTHORIZED, DepthHolder
+from .deps import AUTHORIZED, DepthHolder, TheDepths
 from .jobs import Wait
 
 log = logging.getLogger("daycube.api")
@@ -64,11 +64,14 @@ PACKS = {pack.name: pack for pack in (POSES, PAINTER)}
 class Status:
     """How a pack is, from its interpreter and its two files. ``installed`` is that the pack can be used: its interpreter
     is there and no install is running or has failed, because uv makes the interpreter when it starts and the pack is not
-    complete until it is done (and its models are fetched). ``at`` is when the state file was written, in seconds since the
-    epoch."""
+    complete until it is done (and its models are fetched). ``updating`` is that the install that runs is the app's update of
+    an installed pack to its own ``uv.lock`` (``"updating": true`` in the state file, which the app writes only with
+    ``installing``): the pack is installing, and the person has nothing to decide. ``at`` is when the state file was written,
+    in seconds since the epoch."""
 
     installed: bool
     installing: bool
+    updating: bool
     failed: str | None
     log: list[str]
     at: int | None
@@ -109,6 +112,7 @@ def status_of(pack: Pack) -> Status:
     folder = packs_folder()
     state = read_state(folder, pack.name)
     installing = state.get("state") == "installing"
+    updating = installing and state.get("updating") is True
     failed = None
     if state.get("state") == "failed":
         failed = str(state.get("why") or "the install did not finish")
@@ -116,6 +120,7 @@ def status_of(pack: Pack) -> Status:
     return Status(
         installed=pack.interpreter() is not None and not installing and failed is None,
         installing=installing,
+        updating=updating,
         failed=failed,
         log=[] if folder is None else last_lines(folder / f"{pack.name}.log"),
         at=at if isinstance(at, int) else None,
@@ -134,16 +139,24 @@ def waiting_words(pack: Pack) -> str:
     return f"{pack.label} needs its pack: about {pack.size_gb} GB, downloaded once"
 
 
+def updating_words(pack: Pack) -> str:
+    """What a video job says while it waits for ``pack`` that the app is bringing up to its own lock: the pack is there, and
+    nothing is asked of the person."""
+    return f"{pack.label} pack is updating"
+
+
 def wait_for(pack: Pack, depths: DepthHolder) -> Wait:
     """A video job's wait for ``pack`` (``Jobs.admit_video``). The pack is there when ``Status.installed``; the depth
     models, which need the pack, are made and started then (``DepthHolder``), before the job is admitted, so that they
     load while it waits its turn. The install's seconds are the state file's, from the ``installing`` that this wait last
-    saw to the ``installed`` it found: ``took()``."""
+    saw to the ``installed`` it found: ``took()``. The words the job is given are those of the pack's state when it is
+    asked the first time, on the video's arrival (``Jobs.admit_video`` reads them after it): an update's, not an install's."""
     began: list[int] = []  # the ``at`` of the last install this wait saw run, if any
     ended: list[int] = []  # and the ``at`` of the state it found when the pack was there
 
     def ready() -> bool:
         status = status_of(pack)
+        wait.words = updating_words(pack) if status.updating else waiting_words(pack)
         if status.installing and status.at is not None:
             began[:] = [status.at]
         if not status.installed:
@@ -156,7 +169,8 @@ def wait_for(pack: Pack, depths: DepthHolder) -> Wait:
     def took() -> float | None:
         return float(ended[0] - began[0]) if began and ended and ended[0] >= began[0] else None
 
-    return Wait(pack.name, waiting_words(pack), ready, took)
+    wait = Wait(pack.name, waiting_words(pack), ready, took)
+    return wait
 
 
 def pack_named(name: str) -> Pack:
@@ -166,17 +180,24 @@ def pack_named(name: str) -> Pack:
 
 
 @router.get("/packs/{name}")
-def pack_status(name: str) -> Record:
-    """Whether the pack is there (``installed``), is being installed or did not install (``failed``, its reason), the end
-    of the install's ``log`` (``LOG_LINES`` lines), and what the viewer says of it: its ``label`` and ``size_gb``, whether
-    this API can start the install (``can_install``) and, where it cannot, the command that does (``checkout``). No token:
-    it changes nothing."""
+def pack_status(name: str, depths: TheDepths) -> Record:
+    """Whether the pack is there (``installed``), is being installed (``installing``; ``updating`` where that is the app
+    bringing an installed pack up to its own lock) or did not install (``failed``, its reason), the end of the install's
+    ``log`` (``LOG_LINES`` lines), and what the viewer says of it: its ``label`` and ``size_gb``, whether this API can start
+    the install (``can_install``) and, where it cannot, the command that does (``checkout``). No token: it changes nothing a
+    person has not asked for. Where the poses pack is there, it also starts the depth models this API keeps
+    (``DepthHolder.ensure``), which is what the app asks for when an install or an update of the pack has ended, so that the
+    next video finds them warm and not cold; ``ensure`` does it once and is a look at what exists after that, so asking again
+    starts nothing."""
     found = pack_named(name)
     status = status_of(found)
+    if found is POSES and status.installed:
+        depths.ensure()
     return {
         "name": found.name,
         "installed": status.installed,
         "installing": status.installing,
+        "updating": status.updating,
         "failed": status.failed,
         "log": status.log,
         "size_gb": found.size_gb,
