@@ -174,6 +174,11 @@ class StandIn:
         depth = np.where(sky, 7 * truth, truth) * 300 / self.walk.K[0, 0]
         return {"depth": depth[None], "sky": sky[None].astype(np.float32)}
 
+    def people(self, pictures: np.ndarray) -> dict[str, np.ndarray]:
+        """The person model, which finds nobody in this walk."""
+        return {"masks": np.zeros(pictures.shape[:3], np.uint8), "model": np.array("stand-in"),
+                "version": np.array("0"), "score": np.array(0.3)}  # fmt: skip
+
     def keyframes(self) -> np.ndarray:
         """The walk's frame of each keyframe, in order (a window's first ``run.SHARED`` repeat the one before's last)."""
         return np.concatenate([self.windows[0], *(w[run.SHARED :] for w in self.windows[1:])])
@@ -327,7 +332,9 @@ def test_a_video_becomes_a_capture_in_metres_with_up_and_depth(walked: tuple[Pat
     report = dataset.build(out, out.parent / "train", target=40, long_side=256, say=lambda _: None)
     assert report["check"]["ok"] is True and report["frames"] == len(order), why()
     assert list(meta) == ["by", "made_from", "model", "metric_model", "keyframes", "duration_s", "video", "depth",
-                          "metres_per_unit", "reach_m", "sky", "movers_share", "seconds"]  # fmt: skip
+                          "metres_per_unit", "reach_m", "sky", "movers_share", "people_share", "people",
+                          "seconds"]  # fmt: skip
+    assert meta["people"] is None and meta["people_share"] is None, why()  # no person model was given
     assert meta == json.loads((out / "capture.json").read_text()), why()
     assert (meta["by"], meta["made_from"], meta["model"], meta["metric_model"]) == (
         "depth model", "walk.mp4", run.MODEL, run.METRIC_MODEL), why()  # fmt: skip
@@ -1069,6 +1076,9 @@ class Models:
     def metric(self, pictures: np.ndarray) -> dict[str, np.ndarray]:
         return self.stand_in.metric(pictures)
 
+    def people(self, pictures: np.ndarray) -> dict[str, np.ndarray]:
+        return self.stand_in.people(pictures)
+
     def close(self) -> None:
         self.events.append(f"close {self.model}")
 
@@ -1141,6 +1151,7 @@ def test_a_scan_given_models_uses_them_leaves_them_and_says_whether_they_were_re
         run.scan_video(vault, tmp_path / "walk.mp4", depth=loaded, live=live, say=lambda _: None)  # type: ignore[arg-type]
     assert events == [f"start {run.MODEL}"]  # asked to be started (a no-op for models loaded), never closed
     assert (told["see"], told["metric"], told["live"]) == (loaded.video, loaded.metric, live)
+    assert told["find_people"] == loaded.people  # the same worker answers for the person model
     assert told["loaded"] is ready  # only models that were ready before the scan's start are not a load to wait for
 
 

@@ -383,7 +383,7 @@ A pixel is a mover when views at least `MOVER_GAP_S` (1.0 s: a walker at about 1
 shoulders) away look straight through the place it puts in the world; `settle.consensus` counts the same (`ahead` against `hit`)
 over the nearest views, which are near in time, so a slow walker agrees with them and survives. At least `MOVER_SHARE` (0.5, a
 majority) of the views that see the place, and at least `MOVER_MIN_VIEWS` (2, so that one view with a flying pixel cannot
-do it), look through it; the mask is grown by `MOVER_GROW` (2 px at 256 columns, `join.edges`' band). A person who stays the whole
+do it), look through it by a margin (`MOVER_BEHIND`, `MOVER_BEHIND_M`), for places nearer than `MOVER_REACH_M`; the mask is opened (`MOVER_OPEN`) and grown by `MOVER_GROW` (2 px at 256 columns, `join.edges`' band). A person who stays the whole
 clip is not a mover. The masks are written as `capture/movers/NNNNNN.png` (255 = mover) and `movers_share` in `capture.json` and the scan's
 line. Where the folder is missing (a phone's scanner capture, a capture made before) there are no movers and nothing changes.
 

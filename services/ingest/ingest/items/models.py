@@ -7,6 +7,7 @@
 | Image and text embeddings | SigLIP 2 base (``google/siglip2-base-patch16-224``) | Apache-2.0 |
 | Depth where no LiDAR is | Depth Anything V2 Metric Small, indoor and outdoor | Apache-2.0 |
 | The camera's poses through a video's shot | Depth Anything 3 Small, in ``services/poses`` (``poses.py``) | Apache-2.0 |
+| The people in a video scan's pictures | RF-DETR-Seg Medium, in ``services/poses`` (``poses.py``; weights from Roboflow, in ``rf_home``) | Apache-2.0 |
 
 They run on the CPU (seconds per frame) or a GPU; weights come from the Hugging Face hub on first
 use (``HF_HOME``). Loaded once per process and only when called.

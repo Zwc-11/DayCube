@@ -11,7 +11,9 @@ docs/splat.md):
   capture without the folder has no movers (a LiDAR phone's, and the captures made before it was written);
 - ``capture.json``: how it was made (``by`` and ``reach_m`` are what ``splat.dataset.read_source``
   reads; ``sky``, the share of the picture that is sky, is what the importer files the scan by;
-  ``movers_share``, the share of the keyframes' pixels that are movers).
+  ``movers_share``, the share of the keyframes' pixels that are movers, whatever found them; ``people_share``, the share
+  that the person model found (``people``), and ``people``: ``{model, version, score, grow}`` of that model, or null where
+  the scan was made without it, or it failed. A capture made before the person model has neither key).
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ import numpy as np
 
 from ..moments.media import executable
 from . import movers
+from . import people as people_masks
 from .keyframes import Info
 
 LONG_SIDE = 1920  # the keyframe video is no larger than this, on its long side
@@ -80,13 +83,15 @@ def write_maps(folder: Path, maps: np.ndarray, pix_fmt: str) -> None:
 
 def write(out: Path, video: Path, info: Info, fps: float, idx: np.ndarray, scene: dict, depth: np.ndarray,
           trust: np.ndarray, *, scale: float, sky: float, model: str, metric_model: str, started: float,
-          moving: list[np.ndarray] | None = None) -> dict:  # fmt: skip
+          moving: list[np.ndarray] | None = None, people: people_masks.Found | None = None) -> dict:  # fmt: skip
     """Write the capture of ``video``'s keyframes ``idx`` (scanned at ``fps``) into ``out``. ``scene``
     holds the cameras (``c2w`` (n, 4, 4), OpenCV axes) and intrinsics ``K`` at the model's size;
     ``depth`` is in metres and ``trust`` 0, 1 or 2 per pixel (``settle``); ``scale`` is metres per
     model unit, ``sky`` the share of the picture that is sky (``settle.metres``) and ``started`` when
     the conversion began (``time.monotonic``). ``moving``: each keyframe's mover mask (``movers.movers``), written
-    as ``movers/`` and counted in ``movers_share``; none, and the capture has neither. Returns ``capture.json``."""
+    as ``movers/`` and counted in ``movers_share``; none, and the capture has neither. ``people``: what the person model
+    found (``people.find``), already in ``moving``: counted in ``people_share`` and named in ``people``, which are null
+    where it is None. Returns ``capture.json``."""
     out.mkdir(parents=True, exist_ok=True)
     w, h = keyframe_video(video, out / "rgb.mp4", fps, idx, info, LONG_SIDE)
     mh, mw = depth.shape[1:]
@@ -108,6 +113,8 @@ def write(out: Path, video: Path, info: Info, fps: float, idx: np.ndarray, scene
             "sky": round(sky, 4)}  # fmt: skip
     if moving is not None:
         meta["movers_share"] = round(movers.share(moving), 4)
+        meta["people_share"] = None if people is None else round(movers.share(people.masks), 4)
+        meta["people"] = None if people is None else people.record()
     meta["seconds"] = round(time.monotonic() - started, 1)
     (out / "capture.json").write_text(json.dumps(meta, indent=1))
     return meta

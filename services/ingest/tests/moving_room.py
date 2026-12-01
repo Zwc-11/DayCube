@@ -37,6 +37,18 @@ BITS = 8  # blocks in the row that numbers a frame
 UNITS = (0.8, 1.3, 0.55, 1.6)  # metres in one unit of the model's answer, a different one for each window
 NOISE = 0.005  # relative noise on the depth stand-in's every pixel
 
+# Depth that disagrees between views as Depth Anything 3's does (``Models(..., **DA3)``). Measured on three static
+# captures (town, TUM office, truck; ``docs/live.md``, "The free-space test on a static scene"), over the pairs of views
+# that ``settle.sight`` compares: a pair's spread (1.4826 x the median absolute deviation of ``rel``) has a median of
+# 0.019 to 0.054, and 77 to 80 % of the places that both see agree within the pair's ``tol`` (a Gaussian would give
+# 99.7 %), the rest are off by a window's own scale or by patches of the picture that the model gets wrong, the same
+# patch from every view of its window. ``scale_sd``: a window's scale error, relative (a standard deviation);
+# ``patch_p``: the share of the world's ``patch_m`` metre cells that a window gets wrong; ``patch_sd``: how wrongly,
+# relative; ``noise``: a pixel's, relative. They were fitted by hand to the pair statistics above (``tests/test_movers.py``
+# checks them against the measured ranges); the measured tails are not symmetric (more places further than the other
+# view says than nearer), the stand-in's are, with the nearer tail as heavy as the further one (harder, not easier).
+DA3 = {"scale_sd": 0.06, "noise": 0.012, "patch_p": 0.45, "patch_sd": 0.25, "patch_m": 1.0}
+
 
 def camera(t: float) -> np.ndarray:
     """The camera at second t (OpenCV axes, camera to world): swaying across the hall as it walks the length of
@@ -170,8 +182,25 @@ class Models:
     """The two depth models as they would answer if they knew the world (the module's docstring). ``windows`` holds,
     for each window asked, the frame numbers of its pictures; ``calls`` counts the windows."""
 
-    def __init__(self, room: Room, noise: float = NOISE, seed: int = 7) -> None:
+    def __init__(
+        self, room: Room, noise: float = NOISE, seed: int = 7, *, scale_sd: float = 0.0, patch_p: float = 0.0,
+        patch_sd: float = 0.0, patch_m: float = 1.0,
+    ) -> None:  # fmt: skip
         self.room, self.noise, self.rng, self.windows = room, noise, np.random.default_rng(seed), []
+        self.scale_sd, self.patch_p, self.patch_sd, self.patch_m = scale_sd, patch_p, patch_sd, patch_m
+
+    def patch_error(self, ks: np.ndarray) -> np.ndarray:
+        """A relative error for every pixel of the frames ``ks`` of one window: ``patch_p`` of the world's ``patch_m``
+        metre cells are wrong by a normal error of ``patch_sd``, the same for every pixel (of any frame of the
+        window) whose place is in the cell."""
+        h, w = self.room.depth.shape[1:]
+        points = np.stack([cast(self.room.c2w[k], w, h, k / FPS)[2] for k in ks])
+        cells = np.floor(points / self.patch_m).astype(np.int64).reshape(-1, 3)
+        _, inverse = np.unique(cells, axis=0, return_inverse=True)
+        inverse = inverse.reshape(-1)
+        wrong = self.rng.random(inverse.max() + 1) < self.patch_p
+        error = wrong * self.patch_sd * self.rng.standard_normal(len(wrong))
+        return error[inverse].reshape(len(ks), h, w)
 
     @property
     def calls(self) -> int:
@@ -185,6 +214,10 @@ class Models:
         rel[:, :3, 3] /= unit
         truth = self.room.depth[ks]
         depth = truth / unit * (1 + self.noise * self.rng.standard_normal(truth.shape))
+        if self.scale_sd:
+            depth = depth * (1 + self.scale_sd * self.rng.standard_normal())
+        if self.patch_p:
+            depth = depth * (1 + self.patch_error(ks))
         conf = 1 + 4 / (1 + truth / 3) + 0.2 * self.rng.random(depth.shape)  # surer where near
         return {"w2c": np.linalg.inv(rel)[:, :3], "K": np.tile(self.room.K, (len(ks), 1, 1)), "depth": depth,
                 "conf": conf}  # fmt: skip

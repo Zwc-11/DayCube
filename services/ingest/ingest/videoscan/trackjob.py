@@ -119,6 +119,7 @@ def make(vault: Vault, depth: Depth | None, day: str, moment_id: str, step: Step
             made = track.build(
                 moment / "capture", video, moment / FOLDER, see=models_in_use.video, fps=fps, say=log.info,
                 step=lambda _name, done, total: step(TRACKING, done, total), stopped=stopped,
+                find_people=models_in_use.people,
             )  # fmt: skip
         except track.Stopped:
             raise Preempted from None

@@ -169,7 +169,7 @@ def timed(vault: Vault, store: LifeStore, jobs: Jobs, depth: Depth | None, job_i
         timeline = jobs.close_timeline(job_id)
         line = {"at": datetime.now(UTC).isoformat(), "name": video.name, "video_s": capture.get("duration_s"),
                 "keyframes": capture.get("keyframes"), "movers_share": capture.get("movers_share"),
-                "timeline": timeline, "device": timeline.get("device"),
+                "people_share": capture.get("people_share"), "timeline": timeline, "device": timeline.get("device"),
                 "status": "complete" if "complete_ms" in timeline else "failed"}  # fmt: skip
         try:
             vault.append_lines(vault.root / SCANS, [line])

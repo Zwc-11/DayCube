@@ -1,12 +1,13 @@
 [project]
 name = "daycube-poses"
 version = "0.1.0"
-description = "The camera's poses through a video's shot, by Depth Anything 3: services/ingest/ingest/items/poses.py, run as a child process by ingest.items (docs/items.md)"
+description = "The camera's poses through a video's shot, by Depth Anything 3, and the people in it, by RF-DETR-Seg: services/ingest/ingest/items/poses.py, run as a child process by ingest.items (docs/items.md) and ingest.videoscan"
 requires-python = ">=3.11,<3.13"
 # Its own environment: depth-anything-3 needs numpy 1 and OpenCV 4, the other environments numpy 2
 # and OpenCV 5. The same torch as services/recon and services/speech, so uv links it from its cache.
 dependencies = [
   "depth-anything-3==0.1.1",  # code and the DA3-SMALL weights: Apache-2.0
+  "rfdetr==1.12.1",           # RF-DETR-Seg, the people masks (ingest/videoscan/people.py): code and segmentation weights Apache-2.0
   "addict>=2.4,<3",           # imported by the package, missing from its requirements
   "torch==2.9.1",
   "torchvision==0.24.1+cu128 ; sys_platform == 'win32'",
@@ -15,8 +16,10 @@ dependencies = [
 
 [tool.uv]
 package = false
-# Requirements of the package that poses.py never imports (its viewer, its server, 3D export).
+# Requirements of the packages that poses.py never imports: depth-anything-3's viewer, server and 3D export, and
+# supervision's (rfdetr's) video reader, ``av``, which brings FFmpeg libraries (LGPL) that the people masks never use.
 override-dependencies = [
+  "av ; sys_platform == 'never'",
   "open3d ; sys_platform == 'never'",
   "e3nn ; sys_platform == 'never'",
   "xformers ; sys_platform == 'never'",

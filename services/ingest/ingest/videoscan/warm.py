@@ -1,5 +1,8 @@
 """The two depth models, kept loaded: ``ingest/items/poses.py --serve`` in the poses environment, as a child
-process that answers one request at a time.
+process that answers one request at a time. The same child runs the person model (``people``,
+``ingest.videoscan.people``), loaded by its first request: one process, one torch and one card, not a second child, and a
+person model that cannot be loaded (no weights, no package) answers that one request with an error and does not touch the
+depth models.
 
 A scan used to start a process, load DA3-BASE, then load DA3METRIC-LARGE: 9.9 s and 19.8 s cold on an
 RTX 5070 (docs/splat.md). ``Depth`` loads both once, when the API starts, and every scan after it asks the
@@ -111,6 +114,12 @@ class Depth:
         """Keyframes through ``poses.METRIC_MODEL``: depth in metres (for a 300 px focal length) and sky."""
         return self._ask("metric", pictures)
 
+    def people(self, pictures: np.ndarray) -> dict[str, np.ndarray]:
+        """Pictures (N, H, W, 3) through the person model (``poses.PEOPLE_MODEL``): ``masks`` (N, H, W; 1 where a person is, at
+        the pictures' size) and the ``model``, ``version`` and ``score`` that made them. The first call loads the model. A
+        model that cannot be run (no weights, no package) raises RuntimeError, and the depth models go on."""
+        return self._ask("people", pictures)
+
     def _ask(self, kind: str, pictures: np.ndarray) -> dict[str, np.ndarray]:
         with self._busy:
             self.start()
@@ -128,7 +137,8 @@ class Depth:
             reply = child.stdout.readline().strip()
             if reply != "shot":
                 why = reply.removeprefix("error shot ")
-                raise RuntimeError(f"The depth models failed: {why}" if reply else "The depth models stopped")
+                what = "The person model" if kind == "people" else "The depth models"
+                raise RuntimeError(f"{what} failed: {why}" if reply else "The depth models stopped")
             with np.load(shot.with_suffix(".npz")) as answer:
                 found = dict(answer)
             self.last_call_s = time.perf_counter() - began

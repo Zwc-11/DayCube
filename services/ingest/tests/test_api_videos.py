@@ -100,7 +100,7 @@ class StandIn:
             return {
                 "day": DAY,
                 "moment": MOMENT,
-                "capture": {"duration_s": 12.3, "keyframes": 40, "movers_share": 0.04},
+                "capture": {"duration_s": 12.3, "keyframes": 40, "movers_share": 0.04, "people_share": 0.17},
                 "splat": {},
                 "mesh": None,
             }
@@ -381,7 +381,7 @@ def test_the_live_view_is_served_while_the_scan_runs_and_gone_when_it_ends(
     assert client.get(live_url(job_id, "k009.f16")).status_code == 404
     (line,) = logged(vault)
     assert datetime.fromisoformat(line.pop("at")).tzinfo is not None
-    assert line == {"name": "walk.mp4", "video_s": 12.3, "keyframes": 40, "movers_share": 0.04,
+    assert line == {"name": "walk.mp4", "video_s": 12.3, "keyframes": 40, "movers_share": 0.04, "people_share": 0.17,
                     "timeline": job["timeline"], "device": "Stand-in GPU", "status": "complete"}  # fmt: skip
 
 

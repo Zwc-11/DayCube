@@ -20,19 +20,28 @@ pays for what a first call costs. It prints ``ready <device name> <seconds to lo
 done, then answers each line ``<video|metric> <name>`` as above, with the model that the first word names, and
 prints ``<name>`` back or ``error <name> <one-line message>``: a request that fails does not end the server.
 
+A third request, ``people <name>``, runs the person model (RF-DETR-Seg, ``PEOPLE_MODEL``) on the pictures in ``<folder>/<name>.npy``
+and writes ``<folder>/<name>.npz`` with ``masks`` (N, H, W; 1 where a person is, at the pictures' own size), and ``model``,
+``version`` and ``score``, the name, the package's version and the score it was asked with. It is loaded by the first such
+request, not at the start, and from the weights on disk only: a scan never downloads them (``--fetch`` does), and where they
+are missing or the package is, that request is answered with ``error`` and the depth models go on (``ingest.videoscan.people``).
+
 ``--serve`` asks Hugging Face for nothing when both of its models are in the local cache (``cached``): it sets
 ``HF_HUB_OFFLINE=1`` before the package is imported, since a load that is not offline makes a request to the hub each
 time, with the models on disk, and waits on it. Where a model is missing (the first use) it goes online as it did, and a
 load that fails offline is made again online. ``HF_HUB_OFFLINE`` set by whoever starts it is kept as it is.
 
-``python poses.py --fetch`` loads each of ``MODELS`` once, which downloads it into ``HF_HOME``: what the
-desktop app's ``poses`` pack does once its environment is built, so that the first scan waits for no download.
+``python poses.py --fetch`` loads each of ``MODELS`` once, which downloads it into ``HF_HOME``, and downloads the person
+model's weights (``PEOPLE_BYTES``, into ``rf_home``) with the licence notice of the two (``notice``): what the desktop app's
+``poses`` pack does once its environment is built, so that the first scan waits for no download. A person model that
+cannot be fetched is said in a line and does not fail the fetch: scans go on without it.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.metadata
 import os
 import sys
 import time
@@ -48,7 +57,25 @@ MODEL = "depth-anything/DA3-SMALL"  # items: poses for a video's shots
 # 6.4% (a Kinect's); DA3-LARGE-1.1's by 8.3 cm and 5.8%, DA3-SMALL's by 23.0 cm and 12.2%.
 VIDEO_MODEL = "depth-anything/DA3-BASE"  # the poses, depth and confidence of each window of keyframes
 METRIC_MODEL = "depth-anything/DA3METRIC-LARGE"  # Apache-2.0: depth in metres, for one scale for the whole capture
-MODELS = (MODEL, VIDEO_MODEL, METRIC_MODEL)  # every model the app runs
+MODELS = (MODEL, VIDEO_MODEL, METRIC_MODEL)  # every Depth Anything 3 model the app runs (from Hugging Face)
+# The people masks (``ingest.videoscan.people``): RF-DETR-Seg (Roboflow; ``rfdetr`` 1.12.1), instance segmentation. The
+# package and every segmentation size's weights are Apache-2.0 (the package's metadata; the benchmark table at
+# https://rfdetr.roboflow.com/develop/learn/benchmarks/: "every RF-DETR-Seg size ... Apache 2.0"). The detection-only XL and
+# 2XL sizes are under Roboflow's PML 1.0 and are not used. Its backbone, DINOv2 with registers, is Apache-2.0 too
+# (facebookresearch/dinov2's README: "code and model weights are released under the Apache License 2.0"); the segmentation
+# checkpoints carry the backbone's weights themselves (a patch size of 12, not DINOv2's 14: the package does not fetch DINOv2's).
+# Medium, of the three sizes the licence check allowed (Nano, Small, Medium), by measurement on a 23.5 s concourse walk
+# (57 keyframes, 480 x 640, 2 CPU threads; docs/live.md): 0.43 s a picture where Small takes 0.32 and Nano 0.23 (a processor
+# is not what the product runs on, and a scan makes about a hundred pictures), and it alone finds every frame of the man who
+# walks ahead of the camera, head and neck close to the lens included (28 of 28 at the score below; Small and Nano miss 2).
+PEOPLE_MODEL = "rf-detr-seg-medium"  # its weights' name in the package's registry (``rfdetr.assets.model_weights``)
+# The weights' file as Roboflow's server lists it (136 MiB): what the pack's fetch adds to its 1.8 GB.
+PEOPLE_BYTES = 143_024_058
+# A person is kept when the model's score for it is at least this. At 0.5 (the package's default) Medium still loses the
+# head of the man close to the lens in 1 of 28 frames and a person half out of the picture; between 0.3 and 0.5 the
+# model adds 0.1 to 4.5% of a picture, of people who are far, small or cut by the picture's edge on a look at all 57 keyframes.
+# A person left out is painted into the floor, a patch wrongly left out is a patch of the memory, so the lower one.
+PEOPLE_SCORE = 0.3
 FIELDS = {"w2c": "extrinsics", "K": "intrinsics", "depth": "depth", "conf": "conf", "sky": "sky"}  # answer: prediction
 
 
@@ -138,10 +165,96 @@ def load(DepthAnything3: Any, model: str, made_offline: bool, say: Any = print) 
         return DepthAnything3.from_pretrained(model)
 
 
+def rf_home() -> Path:
+    """Where the person model's weights are kept: ``RF_HOME`` (RF-DETR's own variable), else its alias ``ROBOFLOW_HOME``,
+    else ``rfdetr`` beside Hugging Face's ``hub`` folder (in ``HF_HOME``: the one folder the desktop app keeps its models in,
+    ``Layout::model_cache``), not in the user's home folder where the package would put them."""
+    for name in ("RF_HOME", "ROBOFLOW_HOME"):
+        if os.environ.get(name):
+            return Path(os.environ[name]).expanduser()
+    return hub_cache().parent / "rfdetr"
+
+
+def people_weights() -> Path:
+    """The person model's weights file."""
+    return rf_home() / f"{PEOPLE_MODEL}.pt"
+
+
+class Persons:
+    """The person model as it is asked: ``net`` is an RF-DETR-Seg model, ``thresholds`` what it keeps (``ClassThresholds``:
+    people, from ``PEOPLE_SCORE`` up, and no other class)."""
+
+    def __init__(self, net: Any, thresholds: Any) -> None:
+        self.net, self.thresholds = net, thresholds
+
+    def masks(self, pictures: Any) -> Any:
+        """Where people are in each of ``pictures`` (N, H, W, 3; RGB bytes): uint8 (N, H, W), 1 inside any person. One picture at
+        a time: the model resizes each to its own square and its masks come back at the picture's size."""
+        import numpy as np
+
+        out = np.zeros(pictures.shape[:3], np.uint8)
+        for k, picture in enumerate(pictures):
+            found = self.net.predict(picture, threshold=self.thresholds, include_source_image=False)
+            if found.mask is not None and len(found.mask):
+                out[k] = np.asarray(found.mask).any(axis=0)
+        return out
+
+
+def load_people(device: str) -> Persons:
+    """The person model, on ``device``, from its weights on disk (``people_weights``). Raises FileNotFoundError, worded for a
+    person, where they are not there: the package would download them, and a scan must not wait for that or for a network."""
+    weights = people_weights()
+    if not weights.is_file():
+        raise FileNotFoundError(
+            f"the person model's weights are not on this PC ({weights}): the 3D from video pack fetches them"
+        )
+    from rfdetr import ClassThresholds, RFDETRSegMedium
+
+    net = RFDETRSegMedium(pretrain_weights=str(weights), device=device)
+    return Persons(net, ClassThresholds({"person": PEOPLE_SCORE}, default=float("inf")))
+
+
+def people_answer(model: Persons, file: Path) -> None:
+    """The person model's masks for the pictures in ``file`` (``.npy``), written beside it as ``.npz`` (the module's docstring)."""
+    import numpy as np
+
+    np.savez(
+        file.with_suffix(".npz"), masks=model.masks(np.load(file)), model=np.array(PEOPLE_MODEL),
+        version=np.array(importlib.metadata.version("rfdetr")), score=np.array(PEOPLE_SCORE),
+    )  # fmt: skip
+
+
+NOTICE = """The person model of the 3D from video pack: RF-DETR-Seg {size}, run by DayCube to find the people in a video.
+
+RF-DETR (the code and these weights): Copyright (c) 2025 Roboflow, Inc. Apache License, Version 2.0.
+  https://github.com/roboflow/rf-detr
+It is built on LW-DETR (Copyright (c) 2024 Baidu), Conditional DETR (Copyright (c) 2021 Microsoft), Deformable DETR
+(Copyright (c) 2020 SenseTime) and DETR (Copyright (c) Facebook, Inc. and its affiliates), and carries a copy of Hugging Face
+Transformers' DINOv2-with-registers code (Copyright 2024 Meta Inc. and the HuggingFace Inc. team): all Apache License 2.0.
+Its backbone is DINOv2 (Meta Platforms, Inc. and affiliates): "DINOv2 code and model weights are released under the Apache
+License 2.0" (https://github.com/facebookresearch/dinov2). The weights in this folder hold that backbone, trained further by
+Roboflow on COCO.
+
+The Apache License, Version 2.0, as the rfdetr package carries it:
+
+{licence}
+"""
+
+
+def notice() -> str:
+    """The licence notice kept beside the person model's weights: who made what, under which licence, with the licence's
+    text as the installed ``rfdetr`` package carries it (the licence of all of the above is that one text)."""
+    text = importlib.metadata.distribution("rfdetr").read_text("licenses/LICENSE")
+    return NOTICE.format(
+        size=PEOPLE_MODEL.rsplit("-", 1)[-1].capitalize(),
+        licence=(text or "http://www.apache.org/licenses/LICENSE-2.0").strip(),
+    )
+
+
 def serve(folder: Path, video_model: str = VIDEO_MODEL, warm: Sequence[tuple[str, int, int, int]] = ()) -> None:
     """Both of a scan's models, loaded once, and run once on each of the ``warm`` shapes (``shapes``); then each
-    line ``<video|metric> <name>`` on the input answered with ``<name>``, or ``error <name> <what went wrong, on
-    one line>``."""
+    line ``<video|metric|people> <name>`` on the input answered with ``<name>``, or ``error <name> <what went wrong, on
+    one line>``. The person model is loaded by the first ``people`` line."""
     answers, sys.stdout = sys.stdout, sys.stderr
     models = (("video", video_model), ("metric", METRIC_MODEL))
     # Before the imports below: the hub library reads the variable once, when it is imported.
@@ -161,10 +274,17 @@ def serve(folder: Path, video_model: str = VIDEO_MODEL, warm: Sequence[tuple[str
         predict(nets[kind], np.zeros((count, height, width, 3), np.uint8))
     card = torch.cuda.get_device_name(0) if device == "cuda" else "cpu"
     print(f"ready {card} {loaded - started:.1f} {time.monotonic() - loaded:.1f}", file=answers, flush=True)
+    people: Persons | None = (
+        None  # loaded by the first request for it, and kept; a load that failed is tried again by the next
+    )
     for line in sys.stdin:
         kind, _, name = line.strip().partition(" ")
         try:
-            infer(nets[kind], folder / f"{name}.npy")
+            if kind == "people":
+                people = people or load_people(device)
+                people_answer(people, folder / f"{name}.npy")
+            else:
+                infer(nets[kind], folder / f"{name}.npy")
         except Exception as error:  # a bad request is answered; the models stay loaded for the next
             print(f"error {name} {' '.join(f'{type(error).__name__}: {error}'.split())}", file=answers, flush=True)
         else:
@@ -187,9 +307,39 @@ def fetch() -> None:
         print(f"{name}: ready ({time.monotonic() - started:.1f} s)", flush=True)
 
 
+def fetch_people() -> None:
+    """Download the person model's weights into ``rf_home`` (the package checks them against the MD5 it lists), load them
+    once to show that they are whole, and write ``notice`` beside them; one line on stdout. A failure is one line on stderr and
+    nothing more: a scan without the person model is a scan with the free-space masks alone, and is not worth a pack that
+    does not install. No GPU."""
+    started = time.monotonic()
+    try:
+        os.environ.setdefault("TQDM_DISABLE", "1")  # the package's progress bar would fill the log with its updates
+        from rfdetr.assets.model_weights import download_pretrain_weights, validate_pretrain_weights
+
+        weights = people_weights()
+        weights.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.redirect_stdout(sys.stderr):
+            download_pretrain_weights(str(weights))
+            validate_pretrain_weights(str(weights), strict=True)
+            load_people("cpu")
+        (weights.parent / "NOTICE.txt").write_text(notice(), encoding="utf-8")
+    except Exception as error:
+        print(
+            f"{PEOPLE_MODEL}: not fetched, scans will find what moves without it ({type(error).__name__}: {error})",
+            file=sys.stderr,
+        )
+        return
+    print(
+        f"{PEOPLE_MODEL}: ready ({time.monotonic() - started:.1f} s, {weights.stat().st_size / 1e6:.0f} MB, {weights})",
+        flush=True,
+    )
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--fetch"]:
         fetch()
+        fetch_people()
     elif sys.argv[1:2] == ["--serve"]:
         parser = argparse.ArgumentParser(prog="poses.py --serve")
         parser.add_argument("folder", type=Path)

@@ -22,7 +22,7 @@ from ..phone.importer import import_phone
 from ..splat import mesh
 from ..splat.run import mesh_moment, splat_moment
 from ..vault import Vault
-from . import capture, join, keyframes, movers, original, settle
+from . import capture, join, keyframes, movers, original, people, settle
 from .join import SHARED, WINDOW
 from .keyframes import SIDE
 from .live import Live
@@ -53,7 +53,8 @@ def no_step(name: str, done: int, total: int) -> None:
 
 def convert(video: Path, out: Path, *, see: join.Look, metric: join.Look, model: str = MODEL,
             metric_model: str = METRIC_MODEL, frames: int = MOST, say: Callable[[str], None] = print,
-            step: Step | None = None, live: Live | None = None, loaded: bool = False) -> dict:  # fmt: skip
+            step: Step | None = None, live: Live | None = None, loaded: bool = False,
+            find_people: people.Find | None = None) -> dict:  # fmt: skip
     """Write the capture of ``video`` into ``out``; returns its ``capture.json``. ``see(pictures)``
     answers a window of keyframes (n, h, w, 3) with ``w2c`` (n, 3, 4), ``K``, ``depth`` and ``conf``
     in its own frame and unit; ``metric(pictures)``, one keyframe, with ``depth`` in metres (for a
@@ -63,8 +64,11 @@ def convert(video: Path, out: Path, *, see: join.Look, metric: join.Look, model:
     ``loaded``, the models are in memory already and the first window is ``MEASURING`` 0 of N like the rest,
     not ``STARTING``. ``say`` has the same in lines for a terminal. With ``live``, the video's first picture goes through ``see`` alone
     before the video is scanned for motion, and is published at once; each window's keyframes are published as
-    it is joined (``Live``). Nothing else changes with it. Raises ValueError, before a model runs on the
-    keyframes, for a video whose camera does not move enough for ``FEWEST`` keyframes."""
+    it is joined (``Live``). Nothing else changes with it. ``find_people(pictures)`` is the person model
+    (``people.Find``): what it finds is added to the free-space test's masks, so that ``movers/`` and ``movers_share`` are
+    the union; where it is None, or fails (it is said in one line), the capture has the free-space masks alone and
+    ``people: null``. Raises ValueError, before a model runs on the keyframes, for a video whose camera does not move
+    enough for ``FEWEST`` keyframes."""
     started = time.monotonic()
     step = step or no_step
     step(READING, 0, 0)
@@ -99,9 +103,19 @@ def convert(video: Path, out: Path, *, see: join.Look, metric: join.Look, model:
         f"{100 * (trust == 1).mean():.0f}% alone")  # fmt: skip
     step(MOVING, 0, 0)
     moving = movers.movers({**scene, "depth": depth}, idx / fps)
-    say(f"movers: {100 * movers.share(moving):.1f}% of the keyframes' pixels")
+    say(f"movers: {100 * movers.share(moving):.1f}% of the keyframes' pixels (free space)")
+    found = None
+    if find_people is not None:
+        try:
+            found = people.find(find_people, pictures, depth.shape[1:])
+        except Exception as error:  # a scan never fails because of the person model: the free-space masks stand alone
+            say(f"people: not found, the free-space masks alone ({type(error).__name__}: {error})")
+        else:
+            moving = people.union(moving, found)
+            say(f"movers: {100 * movers.share(moving):.1f}% with the people ({100 * movers.share(found.masks):.1f}%, "
+                f"{found.model} {found.version})")  # fmt: skip
     made = capture.write(out, video, info, fps, idx, scene, depth, trust, scale=scale, sky=sky_share,
-                         model=model, metric_model=metric_model, started=started, moving=moving)  # fmt: skip
+                         model=model, metric_model=metric_model, started=started, moving=moving, people=found)  # fmt: skip
     say(
         f"capture: {len(idx)} frames at {made['video'][0]}x{made['video'][1]}, depth {made['depth'][0]}x{made['depth'][1]}"
     )
@@ -132,7 +146,7 @@ def scan_video(vault: Vault, video: Path, *, frames: int = MOST, model: str = MO
     with tempfile.TemporaryDirectory() as folder:
         try:
             made = convert(video, Path(folder), see=depth.video, metric=depth.metric, model=depth.model, frames=frames,
-                           say=say, step=step, live=live, loaded=loaded)  # fmt: skip
+                           say=say, step=step, live=live, loaded=loaded, find_people=depth.people)  # fmt: skip
         finally:
             if own:
                 depth.close()

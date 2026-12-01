@@ -100,13 +100,17 @@ end. The 3D pack pulls SHARP from GitHub, so it needs git on the PATH. Models do
 OpenCV 4; the rest of DayCube has numpy 2 and OpenCV 5). It scans a video dropped on the viewer into a world
 ([splat](splat.md)) and gives the items their camera poses ([items](items.md)). It is about 7 GB: the
 environment about 5 GB (PyTorch for CUDA 12.8; `torch\lib` alone is 4.2 GB), the two models a scan runs
-(DA3-BASE and DA3METRIC-LARGE) 1.8 GB, measured on an RTX 5070.
+(DA3-BASE and DA3METRIC-LARGE) 1.8 GB, measured on an RTX 5070, and the person model (RF-DETR-Seg Medium) 136 MiB
+(`PEOPLE_BYTES` in `poses.py`, the size Roboflow's server lists).
 - **The models are fetched at install time.** After the sync, the app runs the pack's interpreter on
   `src\services\ingest\ingest\items\poses.py --fetch`, which loads each of the app's depth models once
   (`MODELS` in that file: DA3-SMALL for the items, DA3-BASE and DA3METRIC-LARGE for scans) and so downloads
   them into the cache above: no GPU, no inference, and the first scan waits for no download. Its lines
   (`<model>: ready (<seconds> s)`) are added to the same `packs\poses.log`. If it fails, the install fails:
-  `the depth models could not be fetched; see <log>`.
+  `the depth models could not be fetched; see <log>`. It then fetches the person model's weights into `rfdetr\` in
+  the same cache folder (`rf_home` in `poses.py`, beside Hugging Face's `hub`; Apache-2.0, with its licence notice
+  `NOTICE.txt` written beside them). That one cannot fail the install: without the weights a scan masks what moves with
+  the free-space test alone, and says so in its log ([live](live.md#people-are-movers)). A scan never downloads them.
 - **It is found without a restart.** The app always sets `DAYCUBE_POSES_PYTHON` to where the pack's
   interpreter will be (`packs\poses\Scripts\python.exe`), installed or not. The API runs the scans and is
   not restarted by an install; it looks for the file at each scan, so a pack installed while the app runs is

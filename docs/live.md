@@ -104,22 +104,28 @@ what moved taken out of it; the track is where it is. Code: `ingest/videoscan/tr
 mask), `trackjob.py` (the job). The viewer's side is [S19's](#where-it-lives).
 
 **What moves.** A pixel is a mover when views taken at least `MOVER_GAP_S` (1.0 s) away look straight through the place
-it puts in the world (the free-space test): the share of the views that see the place that look through it is at least
-`MOVER_SHARE` (0.5), and at least `MOVER_MIN_VIEWS` (2) do; a view whose own nearer surface hides the place says nothing.
-The nearest `MOVER_VIEWS` (16) views are asked, the mask is grown by `MOVER_GROW` (2 px at 256 columns). A person who
-stands where they are for the whole clip is not a mover: every view agrees. Measured on the synthetic hall of
-`tests/moving_room.py` (a box that stays, a walker crossing in 3 s of 8, 12 keyframes): 97% of the walker's pixels, 2.1% of
-the pixels away from a silhouette marked wrongly (mostly single pixels, 3 x 3 after the growing), and 5% of all pixels marked
-against 1.4% that are the walker; a person who stays: none of their pixels. Cost: about 98 ms a view at 504 x 378, about 88 ms
-a picture of the track.
+it puts in the world (the free-space test): a view looks through when its own surface is behind the place by more than
+`MOVER_BEHIND` (2.0) of the pair's spreads and by at least `MOVER_BEHIND_M` (1.0 m); the share of the views that see the place
+that look through it is at least `MOVER_SHARE` (0.5), and at least `MOVER_MIN_VIEWS` (2) do; a view whose own nearer surface
+hides the place says nothing. Only places nearer than `MOVER_REACH_M` (7 m) are asked, the nearest `MOVER_VIEWS` (32) views
+are asked, the marks are opened by `MOVER_OPEN` (2 px at 256 columns: specks go) and grown by `MOVER_GROW` (2 px at 256
+columns). A person who stands where they are for the whole clip is not a mover: every view agrees. Why the limits, and what
+they cost: [the free-space test on a static scene](#the-free-space-test-on-a-static-scene). Measured on the synthetic hall of
+`tests/moving_room.py` (a box that stays, a walker crossing in 3 s of 8, 12 keyframes, the stand-in's depth almost exact):
+78% of the walker's pixels (97% before the limits), none of the others marked away from a silhouette (2.1% before); a person
+who stays: none of their pixels. Cost: about 98 ms a view at 504 x 378; the 57 keyframes of the real walk take 8.8 s and the 93 of
+TUM 16 s through `movers.movers`, on 2 cores. A person model's masks are joined to this test's, so that a person is a mover
+whether they move or not: [People are movers](#people-are-movers).
 
-**Frames.** A frame at a keyframe's time is the keyframe: the capture's pose, its settled depth and its stored mask. The
+**Frames.** A frame at a keyframe's time is the keyframe: the capture's pose, its settled depth and its stored mask (the
+free-space test's with the people's joined). The
 others are put through the pose model in windows of two keyframes and up to `CHUNK` (4) pictures between them (the first two
 or last two keyframes for the pictures before and after them), and laid on the world through those two keyframes: the scale
 from the median ratio of the depths they share, then the rotation and place from the two cameras (`track.lay`, as
 `join.join` lays a window on the one before). The pose is in exactly the frame of `splat/cameras.json`. `t` is seconds into the
 video; `cameras.json`'s `t` is from the first keyframe, so the two differ by that keyframe's time. Depth past the capture's
-`reach_m` is 0.
+`reach_m` is 0. The mask of such a frame is the free-space test's joined to the people the person model finds in its picture
+(below), where the capture was made with one.
 
 | Constant | Value | Source |
 | --- | --- | --- |
@@ -177,6 +183,175 @@ be it says:
 reads the moment again. When a job that was going completes, the moment's `track` is read again and the toggle, the history slider and
 Live appear without reopening it (Live is the layer, as for a moment opened with a track).
 
+## The free-space test on a static scene
+
+S18e. The test as it was (16 views, a view looks through at `rel < -tol`, no reach, no opening) marked 11 to 15% of three
+captures in which nothing moves, so every marked pixel was false, and CI's town scan lost 8.6% of its mesh triangles to it.
+Cause, measured on the same captures over the pairs of views that `settle.sight` compares: the depth model's (Depth
+Anything 3's) answers for a static place disagree between views. A pair's spread (1.4826 x the median absolute deviation of
+`rel`) has a median of 0.019 (town), 0.022 (TUM), 0.054 (truck); only 77, 80 and 80% of the places both views see are within
+the pair's `tol` (3 spreads; a Gaussian would be 99.7%); 5.1 to 5.8% are further behind than `tol` (the other side: 15 to
+17%). The error is a scale of a window's own and patches of a picture that the model gets wrong, so the same wrong answer comes
+from every view of a window: asking for a larger share (`MOVER_SHARE` 1.0) still left 5 to 8%.
+
+**The sweep** (scripts outside the repo; a vote's evidence cached per view and the settings tried
+on it, 14,580 and then 4,608 settings over `MOVER_GAP_S`, views, behind-margin, behind-metres, reach, share, minimum views and
+opening, on the three captures; the hall; the real walk's keyframes). Share of all keyframes' pixels marked, nothing moves:
+
+| Setting | Town | TUM | Truck |
+| --- | --- | --- | --- |
+| As it was | 15.0% | 11.6% | 13.8% |
+| `MOVER_MIN_VIEWS` 8 alone | 2.7% | 1.3% | 2.2% |
+| reach 5 m alone | 0.5% | 11.0% | 6.4% |
+| opening 2 alone | 6.4% | 5.2% | 5.9% |
+| `MOVER_SHARE` 1.0 alone | 8.1% | 5.3% | 6.2% |
+| **Chosen** (below), the sweep's evidence | 0.2% | 1.0% | 0.8% |
+| **Chosen**, through `movers.movers` as shipped | 0.17% | 1.0% | 0.8% |
+
+No single knob gets all three under `STATIC_FALSE_MAX` (2%); many combinations do, and the region is broad. Chosen:
+views 32, `MOVER_BEHIND` 2.0, `MOVER_BEHIND_M` 1.0, `MOVER_REACH_M` 7.0, `MOVER_OPEN` 2; `MOVER_GAP_S`, `MOVER_SHARE`,
+`MOVER_MIN_VIEWS` as they were. Each addresses a source: reach the far field (the false share beyond 7 m was 4.6 to 27%,
+at most 1.3% with the chosen setting; 97% of his people's pixels are nearer than 7 m), the behind-margin and metres the small
+absolute disagreement at close range (TUM), the opening the specks, more views more evidence. One knob changed from the leading
+setting of the sweep (opening 1 then): 16 views, truck 2.4%; behind 1.5, TUM 1.6%; behind-metres 0.5, TUM 2.3%; reach 15 m,
+truck 2.6%; no opening, TUM 2.6% and truck 2.8%; 48 or 64 views, fewer of the man ahead found (0.32 and 0.30 against 0.43).
+
+**Rule (a) of the spec holds**: a setting keeps all three under 2% with useful recall, so the geometric masks still cut the
+memory, and `people` stays its own mask joined to them (`people.union`); the switch for rule (b) (the geometric test no
+longer cuts the memory, only the people do) is leaving `movers.movers` out of the union in `run.convert`.
+
+**What it costs in recall** (the person model's masks of his 57 keyframes as labels, away from silhouettes; the hall):
+
+| | As it was | Chosen |
+| --- | --- | --- |
+| The real walk, pixels marked by the test alone | 10.75% | 7.93% |
+| The real walk, with the people (`movers_share`) | 27.6% | 26.4% |
+| The man ahead (28 frames): share of his pixels the test finds | 0.41 | 0.40 |
+| Hall, the walker's pixels | 0.97 | 0.78 |
+| Hall, false away from a silhouette | 2.1% | 0.0% |
+| S19d's spots A to E (37 painting frames, share 0.3 or more): masked by the test alone | 9 | 6 |
+| The same, with the people | 30 | 30 |
+
+What the memory leaves out of the three static captures, through `movers.movers` (the people model was not run on them):
+
+| | Town | TUM | Truck |
+| --- | --- | --- | --- |
+| As it was | 14.96% | 11.55% | 13.85% |
+| Now | 0.17% | 1.00% | 0.80% |
+| Keyframes over 2% | 0 of 16 | 15 of 93 | 10 of 87 |
+
+**Not settled.** The held-out captures (the same scenes at other sampling or with another model) are not independent scenes:
+the largest at the chosen setting was 1.3%, and one, truck at a coarser step, 2.0% with opening 1. There are three scenes
+and one video with people; no real movers other than the real walk and the hall. The track's pictures between keyframes
+(`movers.mover_mask`) take the same test but were not measured on the static captures. The stand-in of the test
+(`moving_room.DA3`) is symmetric where the real tails are not; its seeds range from 0.7 to 2.7% marked, so the bound is met
+with little margin there (the seed of the test, 7, gives 0.7%; the old settings 4.7%).
+
+## People are movers
+
+The free-space test marks a pixel only when views at least `MOVER_GAP_S` away look through it, so it misses a person where
+the floor behind them is as near as its tolerance (lower legs and shoes), a person who is in the way of every view that could
+look through them (the man who stays just ahead of the camera), and a person who stands still. On the 23.5 s concourse walk (57
+keyframes, request 75) that left 9 keyframes with no mask at all, and those people were painted on the memory mesh's floor, two
+of them fused into its geometry. A person is not part of a place, so a person model's masks are added: **movers = the free-space
+test's pixels and the people's.** (`videoscan/people.py`; the model's side is `items/poses.py`.)
+
+**The model.** RF-DETR-Seg Medium (Roboflow; `rfdetr` 1.12.1), instance segmentation, class `person` only, in the poses
+environment. It runs in the same warm worker as the depth models (`warm.Depth.people`, a `people <name>` request of
+`poses.py --serve`; one process, one card, and a request that fails answers with its error and leaves the depth models as they
+were). It is loaded at the first request and not at the start, so the warm-up and the start of a scan without people are as
+they were; it is about 0.75 GB resident on a processor (measured). A scan never downloads it: the weights are fetched by the
+pack's install (`poses.py --fetch`, 136 MiB, `PEOPLE_BYTES`).
+
+| Constant | Value | Source |
+| --- | --- | --- |
+| `PEOPLE_MODEL` | `rf-detr-seg-medium` | the size, below |
+| `PEOPLE_SCORE` | 0.3 | the man ahead, 28 keyframes: at 0.3 Medium covers 0.972 or more of his pixels in every frame, at the package's default 0.5 as little as 0.745 in one (head and neck close to the lens); the 0.3 to 0.5 band adds 0.1 to 4.5% of a picture, far or edge-cut people |
+| `PEOPLE_GROW` | 3 px at `LIVE_DEPTH_W` (256) columns, 5 at 378 (`movers.band`) | 79 people of the 57 keyframes: the depth map is blended at a person's edge, and the share of the pixels just outside the mask that the depth gave a depth nearer the person's than the background's was 60, 48, 42, 39, 36% at 1 to 5 px out of 378 columns and 34% (the floor's own slope) from 8 on |
+| `FIT_SHARE` | 0.5 | a cell of a smaller map is set when a majority of the picture pixels it covers are |
+| `BATCH` | 6 | `join.WINDOW`: one answer is 6 pictures of masks, a byte a pixel |
+
+**Size, by measurement** on this walk (57 keyframes, 480 x 640 pictures, a processor with 2 threads, the three sizes taken in
+turn on the same pictures while another job used the machine, so the seconds are the ones of that comparison):
+
+| Size | Seconds a picture (fewest / median) | Man ahead, 28 frames, at score 0.3 | Weights | Mask AP, COCO (Roboflow) |
+| --- | --- | --- | --- | --- |
+| Nano | 0.23 / 0.25 | mean 0.943, 26 of 28 at 0.9 or more, one at 0 | 134,545,398 B | 40.3 |
+| Small | 0.32 / 0.36 | mean 0.914, 26 of 28, two at 0 | 135,042,342 B | 43.1 |
+| **Medium** | 0.43 / 0.47 | mean 0.986, **28 of 28**, fewest 0.972 | 143,024,058 B | 45.3 |
+
+Nano finds none of the man in keyframe 41 and 0.83 of him in 42; Small finds none of him in 41 and in 44. Medium is the
+largest size whose licence allows it here (the detection-only XL and 2XL sizes are under Roboflow's PML 1.0 and are not used,
+nor is anything AGPL). It costs 0.2 s a picture more than Nano on a processor, which a scan of about a hundred pictures does
+not feel, and it is the only one that finds all of the man. The seconds of the chosen size alone, on the 57 keyframes in
+turn (`poses.PEOPLE_MODEL` through `warm`'s worker code): 0.42 s of wall time and 0.82 s of processor time a picture
+(23.8 s for the 57), 0.38 s at the fewest; on one thread 0.69 s. A track on a processor (`LIVE_FPS_CPU`, 2 a second) adds
+about 0.8 s for each second of video.
+
+**The RTX 5070, estimated and not measured** (no GPU here): Medium takes 74.6 GFLOPs a picture (35.7 M parameters, 432 x 432 input;
+`torch.utils.flop_counter` on one forward pass), and an RTX 5070 has 30.9 TFLOPS in FP32 (NVIDIA's specification). A transformer
+detector at 10 to 25% of that does a picture in 10 to 25 ms. Roboflow's own figure for Medium is 5.9 ms on a T4 with TensorRT in
+FP16 (its benchmarks page). So the 57 keyframes take about 1 s and a 235-frame track (23.5 s at `LIVE_FPS`, 10) 2.4 to 6 s,
+before the masks are cut to the pictures' size.
+
+**What a scan does with it.** In the MOVING step (`run.convert`) the pictures are asked of `people.find`, `BATCH` at a time, and
+each mask is fitted to the depth map (`people.fit`), grown by `PEOPLE_GROW` and joined to the free-space test's
+(`people.union`): the union is what `capture/movers/` holds, so the points, the mesh's fusion, the pose check and
+`mesh/frames/*.mover.png` skip people with no change of their own. The bar does not move for it (no step count of its own).
+`capture.json` has `movers_share` (the union's share of the keyframes' pixels), `people_share` (the model's alone) and `people`
+(`{"model", "version", "score", "grow"}`). The track (`track.build`) joins the people it finds in the pictures between the
+keyframes to each frame's free-space mask, and the keyframes' frames take the capture's masks, so the two agree.
+
+**Where the model is missing or fails** (no weights, no package, an error, an answer of the wrong size): the scan goes on with
+the free-space masks alone, writes one line ("people: not found, the free-space masks alone (reason)"), and `capture.json` has
+`"people": null` and `"people_share": null`. None of the people found so far is kept, so that the masks of a scan are one thing
+or the other. A track of a capture whose `people` is null does not use the model either (one line), so that its frames agree
+with the keyframes and with the memory layer that had none; a model that fails in the middle of a track costs one line and the
+free-space masks for the frames after it. A scan or a track never fails because of it.
+
+**Measured on a real walk** (a 23.5 s phone video of a busy concourse, not in the repo: its 57 keyframes, through the
+worker's own code, the masks then joined and unioned by `people.find` and `people.union`):
+
+| | Before (free-space test) | Now (union) |
+| --- | --- | --- |
+| Share of the keyframes' pixels that are movers (`movers_share`) | 0.1075 | 0.2757 (the people's alone, `people_share`: 0.2472) |
+| Keyframes with no mask | 9 of 57 (22, 24, 25, 26, 27, 39, 40, 51, 52) | 0, and each of the 9 has people in it (0.13 to 0.41 of the picture) |
+| The man ahead (28 of the 57): share of his pixels masked | mean 0.41; 0.5 or more in 12 frames, 0.9 or more in 3; no mask at all in 4 | mean 0.999; 0.9 or more in 28; fewest 0.989 |
+| The woman who stands (keyframes 49 to 53) | mean 0.05; 0 of 5 at 0.5 | 5 of 5 at 1.00 |
+
+The man's and the woman's pixels are the largest connected part of the union of the three sizes' masks at 0.3 in each of those
+frames (there is no hand-made truth for this video), so "masked" is the share of those pixels that the final mask covers.
+
+S19d's five shapes: the frames that paint each spot on the memory mesh (its probe files, with a share of 0.3 or more), and of
+those, the ones that show a person at the spot (by eye, in the strips) whose mask covers it:
+
+| Shape (spot, video time) | Frames that show a person there | Masked before | Masked now | Others |
+| --- | --- | --- | --- | --- |
+| A, the walker's legs (D2, 15 s) | 6 | 1 | 6 | frame 33: the spot is on the leg's edge, 1 map pixel outside the mask |
+| A, his torso (D1, 15 s) | 7 | 3 | 7 | |
+| B, the streak (S2c, 21 s) | 7 | 2 | 7 | |
+| C, the standing legs (S1, 21 s) | 2 | 0 | 2 | frame 43 paints it from bare floor |
+| D, the ghost (D4, 15 s) | 4 | 3 | 4 | frame 37, which painted the ghost, had no mask at the spot; frames 31 and 32 paint it from bare floor, frame 34 from the floor's edge (1 pixel outside) |
+| E, no mask (N2, 22 s) | 4 | 0 | 4 | frames 40 and 41 show bare floor |
+
+That is 30 frames of the six that show a person at the spot, 9 masked before and all 30 now; two more sit on a person's edge, 1 map pixel
+outside the grown mask, and the rest paint a spot from bare floor, which stays unmasked. Strips:
+`shape_*.jpg` (the spot's crop in each painting frame, the free-space mask outlined in red, what the person model adds in cyan),
+`man_ahead_28_frames.jpg`, `standing_woman_5_frames.jpg`, `frames_without_a_free_space_mask_9.jpg`.
+
+**What it costs.** More of the picture is out of the memory: 27.6% of the keyframes' pixels here, against 10.8%, on a walk
+through a busy concourse (79 people in 57 keyframes). The person model finds people only: a trolley or a door that moves is still
+the free-space test's. Masks are found one picture at a time, with no tracking between them (a per-frame mask that flickers is
+where SAM 2.1 would come in; it is not added).
+
+**Licences.** `rfdetr` and the weights of every RF-DETR-Seg size are Apache-2.0 (the package's metadata; Roboflow's benchmarks
+page); the backbone, DINOv2 with registers, is Apache-2.0 for code and weights (its README, "released under the Apache License
+2.0"), and the checkpoints carry it themselves, so nothing of Meta's is fetched. `av` (supervision's video reader, never
+imported here, bundles LGPL FFmpeg libraries) is overridden away, so the pack does not carry it. The licence text and the
+attribution (Roboflow; LW-DETR, Conditional DETR, Deformable DETR, DETR; DINOv2) are in `NOTICE.txt`, written beside the weights
+by the install, and the pack's entry is in [dependencies](dependencies.md). The terms of the data the checkpoints were trained
+on (COCO) are not part of that licence and were not reviewed.
+
 ## Where it lives
 
 | What | File |
@@ -188,3 +363,4 @@ Live appear without reopening it (Live is the layer, as for a moment opened with
 | The video's first frame | `lib/firstFrame.ts` |
 | The routes | `packages/api-client/src/index.ts` (`liveFrames`, `liveFile`, `liveSeen`) |
 | The track job followed, and made again | `lib/useMomentJob.ts` (the polling `useImagineJob` shares), `lib/useTrackJob.ts`, `components/modals/TrackJobLine.tsx`, `RecordedMomentModal.tsx`; `scanWording.ts` (`trackStatus`); route `retryTrack` in `packages/api-client/src/index.ts`; `apps/viewer/e2e/track.spec.ts` |
+| The people masks | `ingest/videoscan/people.py` (`find`, `fit`, `union`), `run.py` (MOVING), `track.py` (the frames between), `warm.py` (`Depth.people`); the model: `ingest/items/poses.py` (`load_people`, `Persons`, `fetch_people`); `tests/test_people.py` |

@@ -20,9 +20,9 @@ from test_splat import FRAMES, GROUND_Y, make_capture, make_model_capture
 
 pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs FFmpeg")
 
-RECALL = 0.9  # of the walker's pixels, the share found (measured: 0.97 on the hall's 12 keyframes)
-FALSE_INTERIOR = 0.04  # of the pixels far from a silhouette, the share wrongly marked (measured: 0.021)
-FALSE_STILL = 0.06  # the same, of the box that stays, its silhouette's halo left out (measured: 0.03)
+RECALL = 0.75  # of the walker's pixels, the share found (measured: 0.78 on the hall's 12 keyframes; 0.97 before S18e)
+FALSE_INTERIOR = 0.04  # of the pixels far from a silhouette, the share wrongly marked (measured: 0.0; 0.021 before)
+FALSE_STILL = 0.06  # the same, of the box that stays, its silhouette's halo left out (measured: 0.0; 0.03 before)
 HALO_PX = 3  # a silhouette's halo: the grown mask, and a pixel of depth that a pose's error moves it by
 STAYS = (np.array([-0.25, 0.0, -7.2]), np.array([0.25, 1.7, -6.8]))  # a person who stands in the hall the whole clip
 
@@ -92,7 +92,8 @@ def test_the_capture_keeps_each_keyframes_mask_and_their_share(walked: Hall) -> 
     assert again is not None and (again == walked.world.moving).all()
     assert walked.meta["movers_share"] == pytest.approx(movers.share(list(walked.world.moving)), abs=1e-4)
     assert 0 < walked.meta["movers_share"] < 0.1
-    assert list(walked.meta)[-2:] == ["movers_share", "seconds"]
+    assert list(walked.meta)[-4:] == ["movers_share", "people_share", "people", "seconds"]
+    assert walked.meta["people"] is None and walked.meta["people_share"] is None  # made without a person model
 
 
 def test_a_person_who_stands_where_they_are_the_whole_clip_is_not_a_mover(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -111,9 +112,9 @@ def test_a_person_who_stands_where_they_are_the_whole_clip_is_not_a_mover(monkey
 
     crossing, share_crossing = found_on_them(hall.walker_at)
     staying, share_staying = found_on_them(lambda t: np.stack(STAYS))
-    assert crossing > 0.6  # (0.8 with eight views: the walker is in three of them)
+    assert crossing > 0.4  # (0.50 with eight views, the walker is in three of them; 0.8 before S18e)
     assert staying < 0.02  # they were there in every view: every view agrees (measured: none of their 1870 pixels)
-    assert share_staying < 0.005 < 0.01 < share_crossing  # (0.0007 and 0.016)
+    assert share_staying < 0.005 < share_crossing  # (0.0007 and 0.0093; 0.016 before S18e)
 
 
 def tiny_scene(times: list[float], hole: tuple[slice, slice] | None = None) -> dict:
@@ -199,10 +200,95 @@ def test_the_rim_is_in_proportion_to_the_maps_width_and_a_share_is_of_all_the_pi
 
 def test_the_constants_say_where_they_come_from() -> None:
     source = Path(movers.__file__).read_text(encoding="utf-8")
-    for name in ("MOVER_GAP_S", "MOVER_SHARE", "MOVER_MIN_VIEWS", "MOVER_GROW", "MOVER_VIEWS"):
+    names = ("MOVER_GAP_S", "MOVER_SHARE", "MOVER_MIN_VIEWS", "MOVER_GROW", "MOVER_VIEWS", "MOVER_BEHIND")
+    for name in (*names, "MOVER_BEHIND_M", "MOVER_REACH_M", "MOVER_OPEN", "STATIC_FALSE_MAX"):
         before = source.split(f"\n{name} = ")[0].splitlines()[-1]
         assert before.startswith("#"), name  # a comment on the lines above it
     assert 0 < movers.MOVER_SHARE <= 1 and movers.MOVER_GAP_S * 1.4 > 0.45  # a walker clears their own width in the gap
+
+
+# The free-space test on a static scene (S18e): the first version marked 11.6 to 14.9 % of three static captures.
+
+DA3_SIGMA = (0.015, 0.065)  # a pair's spread of rel, median over pairs: measured 0.019 to 0.054, less and more 20%
+DA3_WITHIN = (
+    0.70,
+    0.90,
+)  # the share of a pair's places within ``tol``: measured 0.77 to 0.80, the stand-in's seed spread
+DA3_NEG_MIN = 0.05  # the share of places that a view puts further than ``tol`` behind: measured 0.051 to 0.058
+SHIPPED = {  # the constants as they were before S18e
+    "MOVER_VIEWS": 16, "MOVER_BEHIND": 1.0, "MOVER_BEHIND_M": 0.0, "MOVER_REACH_M": float("inf"),
+}  # fmt: skip
+
+
+@pytest.fixture(scope="module")
+def still(tmp_path_factory: pytest.TempPathFactory) -> Hall:
+    """The hall without its walker, through ``run.convert`` with depth that disagrees between views as DA3's does."""
+    folder = tmp_path_factory.mktemp("still")
+    saved, hall.WALKS = hall.WALKS, (100.0, 101.0)  # a walk that starts after the clip ends
+    try:
+        room = hall.make_room()
+    finally:
+        hall.WALKS = saved
+    hall.encode(room.frames, folder / "walk.mp4")
+    models = hall.Models(room, **hall.DA3)
+    meta = run.convert(
+        folder / "walk.mp4", folder / "capture", see=models.see, metric=models.metric, say=lambda _: None
+    )
+    world = track.read_world(folder / "capture")
+    return Hall(room, models, folder, meta, world, np.rint(world.t * hall.FPS).astype(int))
+
+
+def pair_spread(scene: dict, times: np.ndarray) -> tuple[float, float, float]:
+    """What ``settle.sight`` sees between each keyframe and its nearest views at least ``MOVER_GAP_S`` away: the median
+    of the pairs' spread (1.4826 x the median absolute deviation of ``rel``), and the shares of the places that are
+    within ``tol`` and that are further than ``tol`` behind."""
+    smooth = settle.smooth_maps(scene)
+    sigma, within, behind, seen = [], [], [], []
+    for i, t in enumerate(times):
+        use = np.flatnonzero(np.abs(times - t) >= movers.MOVER_GAP_S)
+        c2w = scene["c2w"][i]
+        P = movers.lift(scene["depth"][i], scene["K"][i], c2w).reshape(-1, 3)
+        for j in settle.nearest(scene, c2w[:3, 3], c2w[:3, 2], use, 16):
+            s = settle.sight(P, scene, j, smooth)
+            if s is not None and s.seen.sum() > 50:
+                rel = s.rel[s.seen]
+                sigma.append(1.4826 * np.median(np.abs(rel - np.median(rel))))
+                within.append(np.mean(np.abs(rel) <= s.tol))
+                behind.append(np.mean(rel < -s.tol))
+                seen.append(len(rel))
+    return float(np.median(sigma)), float(np.average(within, weights=seen)), float(np.average(behind, weights=seen))
+
+
+def test_the_stand_in_disagrees_between_views_as_the_depth_model_does(still: Hall) -> None:
+    sigma, within, behind = pair_spread(still.world.scene(), still.world.t)
+    assert DA3_SIGMA[0] <= sigma <= DA3_SIGMA[1], sigma  # (0.016 to 0.044, by the seed)
+    assert DA3_WITHIN[0] <= within <= DA3_WITHIN[1], within  # (0.84: a Gaussian's 3 sigma would be 0.997)
+    assert behind >= DA3_NEG_MIN, behind  # (0.07: as many places look through as the real ones do, or more)
+
+
+def test_a_static_scene_is_marked_for_at_most_the_share_the_memory_may_lose(still: Hall) -> None:
+    masks = movers.movers(still.world.scene(), still.world.t)
+    assert movers.share(masks) <= movers.STATIC_FALSE_MAX  # (0.007; nothing in this scene moves)
+    assert still.meta["movers_share"] <= movers.STATIC_FALSE_MAX
+    assert (still.room.what[still.keys] != hall.WALKER).all()
+
+
+def test_the_first_version_of_the_test_marked_more_than_that_of_the_same_scene(
+    still: Hall, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The test that would have caught it: the constants of before S18e fail the bound on this scene."""
+    for name, value in SHIPPED.items():
+        monkeypatch.setattr(movers, name, value)
+    monkeypatch.setattr(movers, "opened", lambda mask: mask)
+    assert movers.share(movers.movers(still.world.scene(), still.world.t)) > movers.STATIC_FALSE_MAX  # (0.047)
+
+
+def test_the_stand_in_without_its_errors_is_as_it_was(walked: Hall) -> None:
+    models = hall.Models(walked.room)
+    assert (models.scale_sd, models.patch_p) == (
+        0.0,
+        0.0,
+    )  # off by default: the noise stream of the other tests is as before
 
 
 # The memory layer: a capture made with the movers marked, and without.

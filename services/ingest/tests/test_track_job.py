@@ -39,6 +39,7 @@ class Models:
     def __init__(self, walk: Hall, device: str | None = "Stand-in GPU", state: str = "ready") -> None:
         self.walk, self.device, self.state, self.closed = walk, device, state, False
         self.video = walk.models.see
+        self.people: Callable | None = None  # the person model: these captures were made without one
 
     def start(self) -> None:
         pass

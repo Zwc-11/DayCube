@@ -15,7 +15,11 @@ from the ratio of the depths each gives the same pixels, then the rotation and p
 (``lay``). The window's other pictures come out in metres, in the world's frame.
 
 **What moves** in a picture is what the keyframes, at least ``movers.MOVER_GAP_S`` away, look straight through
-(``movers.mover_mask``).
+(``movers.mover_mask``) and the people the person model finds in it (``people``), standing still or not: the keyframes'
+own masks are the capture's, which are that union already. Where the capture says it was made without the person model
+(``people: null``) the track does not use it either, so that the masks of its frames agree with those of the keyframes
+and of the memory layer; a model that fails in the middle is said in one line, and the rest of the frames have the
+free-space masks alone.
 
 **Files**, in the folder ``build`` is given (``moments/<id>/track/``), the ``Live`` folder of ``live.py`` with a
 mask and a stage of its own (docs/live.md, "The track"):
@@ -42,7 +46,7 @@ import numpy as np
 from ..items.store import jpeg
 from ..splat import dataset
 from ..vault import atomic_text
-from . import join, keyframes, movers, settle
+from . import join, keyframes, movers, people, settle
 from .keyframes import SIDE
 from .live import FILE, thin, thin_step
 from .run import SCAN_FPS, Step, no_step
@@ -73,8 +77,11 @@ class World:
     K: np.ndarray  # (n, 3, 3) at the maps' size, the principal point counted from a pixel's corner (a model's)
     depth: np.ndarray  # (n, h, w) metres, along the camera's z
     trust: np.ndarray  # (n, h, w) 0, 1 or 2: ``settle.settle``
-    moving: np.ndarray  # (n, h, w) bool: ``movers``
+    moving: np.ndarray  # (n, h, w) bool: ``movers``, with the people where the scan found them
     reach_m: float  # how far the capture's depth is trusted
+    people: dict | None = (
+        None  # ``capture.json``'s ``people`` (the person model that found them): None where it had none
+    )
 
     def scene(self) -> dict[str, np.ndarray]:
         return {"depth": self.depth, "K": self.K, "c2w": self.c2w}
@@ -98,7 +105,7 @@ def read_world(capture: Path) -> World:
     return World(
         seconds[: len(c2w)], c2w, K, (maps("depth", "gray16le", "<u2") / 1000.0).astype(np.float32),
         maps("confidence", "gray", "u1"), np.zeros((len(c2w), mh, mw), bool) if moving is None else moving,
-        float(meta["reach_m"]),
+        float(meta["reach_m"]), meta.get("people"),
     )  # fmt: skip
 
 
@@ -190,11 +197,13 @@ def build(
     say: Callable[[str], None] = print,
     step: Step = no_step,
     stopped: Callable[[], bool] = lambda: False,
+    find_people: people.Find | None = None,
 ) -> dict:
     """Write the track of ``video`` (the file the scan was made from) into ``out`` at ``fps`` frames a second, in the
     world of ``capture`` (the moment's capture folder). ``see(pictures)`` is the pose model (``join.Look``).
     ``step(name, done, total)`` is told, as ``"windows"``, how many windows are done of all; ``stopped()`` is asked before
-    each window, and when it says so ``Stopped`` is raised with the frames so far in ``out``. Returns ``{count, windows,
+    each window, and when it says so ``Stopped`` is raised with the frames so far in ``out``. ``find_people`` is the person
+    model (``people.Find``), used where the capture was made with one. Returns ``{count, windows,
     keyframes, movers_share, seconds}``. Raises ValueError for a capture that is not on the scan's frame grid, or a
     video that decodes to nothing."""
     started = time.monotonic()
@@ -223,6 +232,25 @@ def build(
     mh, mw = world.depth.shape[1:]
     grid = thin_step(mw)
     size = (-(-mw // grid), -(-mh // grid))  # the depth's and the mask's: the map's, taken at every ``grid``-th pixel
+    use_people = find_people if world.people is not None else None
+    if find_people is not None and use_people is None:
+        say(
+            "track: the scan was made without the person model: the masks are the free-space test's alone, as the scan's"
+        )
+
+    def people_in(held: list[tuple[int, np.ndarray]]) -> dict[int, np.ndarray]:
+        """The people in the pictures ``held`` (frame number, picture), as masks of the track's grid by frame number; none
+        where the model is not used or fails (it is said once, and it is not asked again)."""
+        nonlocal use_people
+        if use_people is None:
+            return {}
+        try:
+            found = people.find(use_people, np.stack([p for _, p in held]), (size[1], size[0]))
+        except Exception as error:  # a track never fails because of the person model
+            say(f"track: people not found, the free-space masks alone from here on ({type(error).__name__}: {error})")
+            use_people = None
+            return {}
+        return {n: mask for (n, _), mask in zip(held, found.masks, strict=True)}
 
     def publish() -> None:
         atomic_text(
@@ -261,12 +289,13 @@ def build(
                        key=lambda item: item[0])  # fmt: skip
         mine = tuple(k for k, (_, _, tag) in enumerate(order) if tag[0] == "key")
         laid = lay(join.solve(see, np.stack([p for _, p, _ in order])), mine, world, (a, a + 1))  # type: ignore[arg-type]
+        seen = people_in(pending)
         for m, (t, picture, tag) in enumerate(order):
             if tag[0] == "key":
                 continue
             depth, K, c2w = laid["depth"][m], laid["K"][m], laid["c2w"][m]
             mask = movers.mover_mask(depth, K, c2w, t, scene, world.t, smooth=smooth)
-            write(tag[1], picture, K, c2w, depth, mask, False)
+            write(tag[1], picture, K, c2w, depth, mask | seen.get(tag[1], False), False)
         pending.clear()
         windows += 1
         step("windows", windows, planned)

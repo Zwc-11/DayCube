@@ -35,6 +35,11 @@ for line in sys.stdin:
     if not pictures.any():
         print(f"error {name} ValueError: black pictures", flush=True)
         continue
+    if kind == "people":  # the person model: a mask of the bright pixels, and what made it
+        np.savez(folder / f"{name}.npz", masks=(pictures.mean(-1) > 100).astype(np.uint8), model=np.array("stand-in-seg"),
+                 version=np.array("1.2.3"), score=np.array(0.3), pid=np.array(os.getpid()))
+        print(name, flush=True)
+        continue
     np.savez(folder / f"{name}.npz", depth=pictures.mean(-1) + (kind == "metric"), pid=np.array(os.getpid()),
              argv=np.array(sys.argv[1:]))  # what it was started with, after the script's name
     print(name, flush=True)
@@ -133,6 +138,22 @@ def test_a_request_that_fails_says_why_and_the_child_goes_on(server: Path, depth
     with pytest.raises(RuntimeError, match="The depth models failed: ValueError: black pictures"):
         depth.video(np.zeros((1, 4, 6, 3), np.uint8))
     assert int(depth.video(PICTURES)["pid"]) == pid and depth.status()["state"] == "ready"
+
+
+def test_the_person_model_answers_through_the_same_child_and_its_failure_says_so(
+    server: Path, depth: warm.Depth
+) -> None:
+    server.write_text("go")
+    pictures = np.full((2, 4, 6, 3), 10, np.uint8)
+    pictures[1] = 200  # the second picture is bright: the stand-in's "person" everywhere in it
+    pid = int(depth.video(PICTURES)["pid"])
+    answer = depth.people(pictures)
+    assert answer["masks"].shape == (2, 4, 6) and not answer["masks"][0].any() and answer["masks"][1].all()
+    assert (str(answer["model"]), str(answer["version"]), float(answer["score"])) == ("stand-in-seg", "1.2.3", 0.3)
+    assert int(answer["pid"]) == pid  # the one process the depth models are in (nothing second to load or to hold)
+    with pytest.raises(RuntimeError, match="^The person model failed: ValueError: black pictures$"):
+        depth.people(np.zeros((1, 4, 6, 3), np.uint8))
+    assert int(depth.video(PICTURES)["pid"]) == pid and depth.status()["state"] == "ready"  # the depth models go on
 
 
 def test_models_that_cannot_be_loaded_fail_the_call_and_are_tried_again_by_the_next(
