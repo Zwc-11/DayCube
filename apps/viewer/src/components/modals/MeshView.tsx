@@ -4,6 +4,9 @@ import { SceneResources, disposeMaterials, disposeObject } from '../../lib/scene
 import { DRAW_TAIL_MS } from './SplatView';
 import { createCameraPose, poseAt, type CameraPose } from '../../lib/cameraPose';
 import { trackHeadings, trackPoseAt } from '../../lib/trackPlayer';
+import { GroundLayer, type GroundProp } from '../live/GroundLayer';
+import { ObjectLayer } from '../live/ObjectLayer';
+import { Receivers, ShadowRig } from '../live/shadowRig';
 import { TrackLayer, type TrackHost, type TrackProp } from '../live/TrackLayer';
 import type { FrameTexturing } from '../../lib/frameTexturing';
 import { type ImaginedLayer, loadImaginedLayer } from '../../lib/imaginedLayer';
@@ -46,6 +49,8 @@ interface MeshViewProps {
   /** The moment's track, when the view is to draw it (``TrackLayer``): in Live, drawn at the video's time, and followed by the
    * camera in place of the keyframes' path. */
   track?: TrackProp;
+  /** The ground as the cameras' pixels (``GroundLayer``), when the scan has one; drawn in Memory and in Live. */
+  ground?: GroundProp | null;
 }
 
 type Live = {
@@ -118,7 +123,7 @@ function pin(v: Live, position: Vec3, forward: Vec3, up: Vec3, fovDeg: number): 
   v.touch();
 }
 
-const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictures, t, clock, following, stand = 'camera', imagined, onLookAround, label, track }) => {
+const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictures, t, clock, following, stand = 'camera', imagined, onLookAround, label, track, ground }) => {
   const root = useRef<HTMLDivElement>(null);
   const live = useRef<Live | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
@@ -149,6 +154,7 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
       resources.own(() => { renderer.dispose(); renderer.domElement.remove(); });
       renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
       renderer.setSize(el.clientWidth, el.clientHeight);
+      ShadowRig.enable(renderer); // the sun's shadow map (``ObjectLayer``), drawn with the overlay pass
       el.appendChild(renderer.domElement);
       const scene = new THREE.Scene();
       scene.background = new THREE.Color('#0b0d10');
@@ -206,6 +212,10 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
       });
       releaseOriginals();
       scene.add(gltf.scene);
+      // The mesh takes the sun's shadow, by a copy of its geometry in the overlay (``shadowRig.ts``); it casts none.
+      const receivers = new Receivers();
+      gltf.scene.updateMatrixWorld(true);
+      for (const mesh of meshes) resources.own(receivers.add({ geometry: mesh.geometry, matrix: mesh.matrixWorld.clone() }));
       if (cameras) {
         const { PhoneTrail } = await import('../../lib/phoneTrail');
         if (!alive) return;
@@ -257,7 +267,8 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
       resources.own(() => resize.disconnect());
       resize.observe(el);
       setState('ready');
-      setHost({ scene: overlay, touch });
+      // The camera holder's figure, when it is drawn (``ObjectLayer``), stands where the phone's marker does: the marker comes off, the path stays.
+      setHost({ scene: overlay, touch, camera, onEgo: (drawn) => v.trail?.setMarkerShown(!drawn), receivers, memory: scene, maxTexture: renderer.capabilities.maxTextureSize });
       // The mesh is shown at once, in its vertex colours; the frames take over when they are in. A scan
       // whose frames cannot be had keeps its vertex colours.
       if (frames) {
@@ -355,7 +366,9 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
         )}
       </div>
       {imagined && state === 'ready' && <ImaginedBar imagined={imagined} on={on} drawn={layer !== null && on} onToggle={() => setOn((was) => !was)} />}
+      {ground && <GroundLayer host={host} ground={ground} />}
       {track && <TrackLayer host={host} {...track} />}
+      {track?.objects && <ObjectLayer host={host} objects={track.objects} live={track.live} clock={track.clock} />}
     </>
   );
 };

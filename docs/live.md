@@ -256,8 +256,9 @@ keyframes, request 75) that left 9 keyframes with no mask at all, and those peop
 of them fused into its geometry. A person is not part of a place, so a person model's masks are added: **movers = the free-space
 test's pixels and the people's.** (`videoscan/people.py`; the model's side is `items/poses.py`.)
 
-**The model.** RF-DETR-Seg Medium (Roboflow; `rfdetr` 1.12.1), instance segmentation, class `person` only, in the poses
-environment. It runs in the same warm worker as the depth models (`warm.Depth.people`, a `people <name>` request of
+**The model.** RF-DETR-Seg Medium (Roboflow; `rfdetr` 1.12.1), instance segmentation, in the poses
+environment. The movers take its class `person` only; the worker lists the instances of the other classes as well
+([Things as objects](#things-as-objects)). It runs in the same warm worker as the depth models (`warm.Depth.people`, a `people <name>` request of
 `poses.py --serve`; one process, one card, and a request that fails answers with its error and leaves the depth models as they
 were). It is loaded at the first request and not at the start, so the warm-up and the start of a scan without people are as
 they were; it is about 0.75 GB resident on a processor (measured). A scan never downloads it: the weights are fetched by the
@@ -352,6 +353,298 @@ attribution (Roboflow; LW-DETR, Conditional DETR, Deformable DETR, DETR; DINOv2)
 by the install, and the pack's entry is in [dependencies](dependencies.md). The terms of the data the checkpoints were trained
 on (COCO) are not part of that licence and were not reviewed.
 
+## Things as objects
+
+The track says where every pixel was; it does not say who stood there. A track of a walk through a square has people, parked
+cars and the one who held the camera in it, and a viewer that is to put a figure where a person was, and keep it there as the
+video plays, needs them as things: a place on the ground for each frame, a height, a heading, a colour. `track/objects.json` is
+that. Code: `ingest/videoscan/objects.py` (where a thing stood, the camera holder, the file), `follow.py` (one thing through the
+frames), `people.py` (`instances`), `trackjob.py` (`place_things`).
+
+**What it is, and what it is not.** A thing here is a *mark of where something was*, read from a mask and a depth. A figure the
+viewer draws on it is a stand-in: a box, a capsule, a person-shaped sprite at the right height and the right place. It is not a
+reconstruction of the person (their clothes, their face and their gait are not in the file but for two colours), and the scan's
+memory of the place is not changed by it.
+
+### The file
+
+`moments/<id>/track/objects.json`, listed in the track's `frames.json` as `"objects": "objects.json"` and served by the
+vault route like `frames.json` (`/vault/{date}/moments/<id>/track/objects.json`; no other `.json` of the track is served).
+`scene.json`'s `track` has `objects` (the things followed, the camera holder not counted) and `people` (how many of them are people)
+when the file was made, and neither when it was not. The moment's `track` in the API carries both.
+
+```json
+{
+  "version": 1, "stage": "objects", "fps": 10.0,
+  "up": [0.0, 1.0, 0.0],
+  "ground": {"point": [0.0, -1.5, 0.0], "normal": [0.0, 1.0, 0.0]},
+  "objects": [
+    {"id": 4, "kind": "person", "class": "person", "ego": false,
+     "height_m": 1.786, "height_from": "measured", "width_m": 0.668, "length_m": null,
+     "colours": {"upper": [26, 26, 28], "lower": [39, 40, 51]},
+     "samples": [{"t": 0.0, "foot": [-0.068, -1.5, -2.673], "heading": [0.0435, 0.0, -0.9991], "speed": 1.16,
+                  "seen": true, "score": 0.95, "foot_from": "ground", "cut": "", "range_sd": 0.21}]}
+  ]
+}
+```
+
+(Cut from the stand-in's file below: 10 objects, the holder among them, and up to 160 samples each, 128 KB. The object is the walker
+who goes ahead of the camera; the world's origin is the first camera and the walker's first sample is 2.7 m in front of it.)
+
+| Field | Meaning |
+| --- | --- |
+| frame | The frame of `track/frames.json`'s `c2w` and `splat/cameras.json`: the scan's world, in metres, **+y up**, the first camera over the origin (`settle.level`). Positions and headings are in it. |
+| `up` | `[0, 1, 0]`: the direction away from the ground, in that frame, written so that a reader does not assume it (`objects.WORLD_UP`). (The camera's own axes are OpenCV's, y down; it is the world that is y up.) |
+| `ground` | A point of the ground plane and its unit normal (equal to `up`). Every `foot` is on it. |
+| `kind` | `person`, `car`, `bicycle`, `motorcycle`, `bus`, `truck`, `animal` (COCO's ten animals) or `other` (any other class the model finds at `OBJECT_SCORE`). A track's kind is the one the model's scores add up to most. `class` is the model's own class name (the commonest in the track). |
+| `ego` | `true` for the one object that is the camera holder (below), the last in the list; else `false`. |
+| `height_m`, `height_from`, `width_m`, `length_m` | `height_m` is the median over the thing's **whole** sightings (below), told only from `HEIGHT_MIN_WHOLE` (3) of them or more, and then `height_from` is `measured`; otherwise it is the kind's typical height (`STATURE_M`, 1.69 m, for a person) and `height_from` is `prior`. `width_m`: the median over the samples whose mask is not cut at the sides. A vehicle's width and length are its class's typical ones (`TYPICAL`), a bicycle's, motorcycle's too; a person's, an animal's and an other's width is measured, and its `length_m` is `null`. |
+| `colours` | The median sRGB colour (0 to 255) of the mask's upper and lower half, read 2 px in from its edge, over the seen samples. A vehicle has `upper` only. The camera holder's are `null` (they are not in the picture). |
+| `samples` | One for each frame of the track from the thing's first to its last sighting, gaps included, in `t`'s order. `t`: the frame's time (seconds). `foot`: where its nearest contact with the ground to the middle of its body is, on the plane (a vehicle's: the middle of the vehicle). `heading`: a unit vector in the plane. `speed`: m/s. `seen`: false where it was not found in that frame and the place is the filter's. `score`: the model's, 0 where not seen. `foot_from`: which range estimates the place was fused from (below), joined by `+` in the order `ground`, `depth`, `stature` (`ground` alone, `ground+depth`, `depth+stature`, ...), or `predicted` (not seen), or `camera` (the holder's). `cut`: how the mask was cut, `""` for a whole mask, else any of `bottom`, `top`, `side` joined by `+` (the holder's is `""`). `range_sd`: the standard deviation, in metres, of the fused range from the camera (`null` for the holder and for a predicted sample). |
+
+`id`s are 0 and up, in the order the things first appeared, the camera holder last. A thing that goes out of view for longer than
+`TRACK_KEEP_S` and comes back has a new id: the file does not say it is the same person.
+
+### How it is made
+
+**In the job.** The track job makes the frames (`track.build`) and then the things (`objects.build`), `PLACING` ("Placing the people
+and cars in it", then "k of N": frames done of all) being its second step. The video's frames are decoded again at the track's rate
+and size (`keyframes.frames`, the same pictures the track was made of), `BATCH` (6) at a time put to the person model's worker
+(`warm.Depth.people`), which answers each picture with its instances: `inst_class`, `inst_score`, a bit-packed `inst_masks` and
+`inst_picture`, besides the `masks` it always had (`poses.instance_arrays`). **The movers do not change:** `masks` is the
+union of the instances of class `person` and is what `people.find` reads; `people.instances` reads the others. A person is kept from
+`PEOPLE_SCORE` (0.3), anything else from `OBJECT_SCORE` (0.5).
+
+**Where it is not made.** No person model (`models.people` is None), no level ground to stand anything on (the scan's mesh recorded none
+and the track's own depth shows none: one line in the log), any failure in the model or the video (a log line): the track is whole
+without them, its `scene.json` entry has no `objects` or `people`, `frames.json` no `"objects"`, and there is no file. A track made again
+loses the old file first (`objects.remove`). A dropped video stops the step as it stops the track (`track.Stopped`, nothing written).
+
+**The ground.** The plane is the one the scan has: the height `scene.json`'s `mesh.ground.height` recorded (`splat.ground.level` run
+on the memory mesh), with +y up. A scan with no mesh gets the same function's answer on the track's own depth
+(`floor_height`: `FLOOR_FRAMES` frames spread through the track, every `FLOOR_STRIDE`-th depth sample as a mesh of the grid's quads,
+bins of `FLOOR_BIN_M`). No plane is fitted anew where one was recorded.
+
+**A place, in one frame** (`objects.place`). The mask is read as it is at the track's picture size (640 px on its long side). Its
+bottom is the `BOTTOM_PERCENTILE` (90th) of the lowest row of each of the middle `MIDDLE_SHARE` (60%) of its columns (a swinging arm
+or a bag does not make it), its top the `TOP_PERCENTILE` (5th) of the highest. The ray through the bottom, at the middle of the
+lowest `BAND_SHARE` (5%) of the mask's rows, meets the plane at the nearest contact. Where the mask touches the picture's bottom
+(`EDGE_PX`: 1), the feet are out of the picture: the median depth of the lowest `LOWER_SHARE` (25%) of its rows, at least
+`MIN_DEPTH_PX` (20) pixels of them with a depth, is dropped onto the plane (`foot_from: depth`). The thing's middle is the contact
+moved away from the camera along the ground by `Typical.near_to_centre` (a person's: half a foot, 0.13 m; a car's 0.9 m). Its height
+is the top ray's, taken at the same distance along the ground from the camera as the middle (so a standing figure reads the same
+height from near and from far); its width the mask's, in metres at the middle's distance. Discarded: a mask under `MIN_MASK_PX` (100: a
+person 20 m away at 640 px is about 900), a ray that does not go down to the plane, a middle behind the camera or past `reach_m`
+(`capture.json`'s: how far the scan trusts its depth), and a height outside the kind's range (`TYPICAL`: 0.5 to 2.5 m for a person,
+1.0 to 2.3 m for a car).
+
+**What the mask is cut by** (`Seen.cut`). A mask is *bottom-cut* when it touches the picture's bottom (`EDGE_PX`), or when another instance's
+mask or a surface nearer than the floor lies directly under it (`covered_below`: within `OCC_BAND_FRAC` (1%) of the picture's long side below the
+mask's bottom, over its middle, at `OCC_SHARE` (25%) of those pixels or more; a pixel is a nearer surface when its depth is under `1 - OCC_REL`
+of the floor's there); *top-cut* in the same way above, or at the picture's top; *side-cut* at the picture's left or right edge. A *whole*
+mask is none of them. What each allows: a bottom-cut mask has no foot, so no `ground` estimate, and no `stature` one (the top and the foot
+are both needed); a top-cut mask has no height and no `stature`; a side-cut one has no width. Height is measured only on a whole mask. A
+bottom-cut mask is used for its depth, which the cut does not spoil.
+
+**Three range estimates, fused** (`fuse`). Each instance's range from the camera along its bearing is told up to three ways, each with its
+own standard deviation: `ground`, where the foot is in view (the ray through the lowest pixels meets the plane; the standard deviation is the
+mask's bottom error `FOOT_SD_FRAC` carried to the ground, which grows as the range squared over the camera's height and focal length);
+`depth`, the median depth of the mask eroded by one depth cell (at least `MIN_DEPTH_CELLS` (3) cells and `MIN_DEPTH_PX` pixels of it; at most
+`DEPTH_SAMPLE` pixels read), put right by the frame's depth scale, with `DEPTH_REL_SD` of the range (`DEPTH_RAW_SD` where the scale could not
+be read); and `stature`, for a whole mask of a person with the foot below the horizon, the range at which a mean adult (`STATURE_M`, with the
+spread `STATURE_SD_M`) would fill the mask's height. They are combined by the mean weighted by the reciprocal of each variance, the sum of
+the weights giving the fused standard deviation (`range_sd`). Where they disagree by more than `CONSISTENCY_CHI2` allows (the 99.9th percentile of
+a chi-square on the estimates less one degrees of freedom), the one furthest from the rest in its own deviations is left out, once.
+
+**The depth's scale, per frame** (`depth_scale`). A depth model's metric scale is a guess for each picture: on a real walk the ratio of the floor's
+depth the plane and the camera's height give to what the depth map holds at the floor pixels went from 0.94 to 1.42 between frames (standard
+deviation 0.15). It is read from the floor pixels that no mask covers, as a median, and used when it lies in `SCALE_RATIO` (0.5 to 2) and at
+least `FLOOR_SHARE` (20%) of the cells the plane says are floor are such pixels. Where it cannot be read the depth keeps `DEPTH_RAW_SD`.
+
+**Births** (`as_place`, `follow.Tracker`). A place starts a track only when its mask is whole and its fused `range_sd` is at most
+`BIRTH_SD_M` (a person's shoulder width, about 0.44 m). A cut instance may *continue* a track (it is matched like any other) but never starts one:
+a head filling the frame, or a person at an arm's length whom the frame cuts, has no foot to place and made junk tracks before.
+
+**One thing through the frames** (`follow.py`; numpy only, SciPy is not a dependency of the core). Each place is a point on the plane
+with an error ellipse: the mask's edge error (`FOOT_SD_FRAC`, 0.3% of the long side, 1.9 px) carried to the ground along and across the
+view, the depth's (`DEPTH_REL_SD`, 5% of the distance, where the place is read from depth), and the middle's own (`CENTRE_SD_M`, 0.40 m
+for a body; for a vehicle `UNIFORM_SD`: length over the square root of 12, 1.3 m for a 4.5 m car, since the contact is anywhere along the
+side that faces the camera and not at its middle). Per frame: every live track is predicted by a constant-velocity Kalman filter on the
+plane (acceleration as white noise: `accel_sd` `ACCEL_SD_PERSON` 0.35 m/s^2 for a person, measured on a real walk's camera path; 1.5 for a vehicle: a car
+from rest reaches 2.8 m/s^2, and 1.5 was chosen so that a parked car's place is not carried by every error of a mask); tracks
+and places are matched one to one by the shortest-augmenting-path Hungarian method (Kuhn 1955, Munkres 1957, Jonker and Volgenant 1987),
+at a cost of the squared Mahalanobis distance plus `OVERLAP_WEIGHT` (4.0) times what the mask lacks of lying in the track's projected
+box (as big as the thing was last seen, `BOX_MARGIN` (0.25) more each way), plus the **colour term** (`looks_like`): the squared colour
+distance between the track's last sighting and the instance (upper and lower halves where both are whole, else the whole mask's colour)
+over `COLOUR_SD` squared, at most `APPEARANCE_CAP` (the gate), so that the look of a thing is a hint and not a veto. Height is not in the cost
+(see `looks_like`); a pair is not a pair when its distance is past `CHI2_GATE`
+(13.82: the 99.9th percentile of a chi-square on 2 degrees of freedom) or when the two are of different groups (a person and a car;
+a car, a truck and a bus are one group, since the model takes one for another). A track that was not matched goes on as its
+prediction, and ends after `TRACK_KEEP_S` (2.0 s) unseen; a place that was not matched starts one only if it may be born (above; speed deviation `INIT_SPEED_SD`,
+1.5 m/s). At the end each track is smoothed backward (Rauch, Tung and Striebel), cut at its first and last sighting, and dropped if it was
+seen in fewer than `TRACK_MIN_SEEN` (3) frames.
+
+**Speed.** The smoothed filter also says how well each sample's velocity is known (`vel_sd`, the larger axis' standard deviation). Where
+it is above `VELOCITY_SD_MAX` (`WALKING_MPS` over 2, 0.2 m/s) the track is too short to know its velocity at that sample: the speed is 0 and the
+heading is the last one, or facing the camera. The process noise is measured, not chosen, so that the same track gives the same speeds at 2 and
+at 10 frames a second.
+
+**Heading.** The direction of the smoothed velocity where the speed is told and above `WALKING_MPS` (0.4 m/s: the lowest class of walking
+speed, Perry et al. 1995, Stroke 26:982: under it is household ambulation, a pace of someone standing, shuffling or waiting); else the
+last heading the thing had; else the way it faces the camera (from the thing to the camera). So a person who stands still keeps the
+heading they arrived with, and one that has not moved since they were first seen faces the lens. A vehicle that does not move has the same
+rule's heading, which is not a measure of where it points (below).
+
+**The camera holder.** The camera's centre dropped along `-up` onto the plane at each frame is their foot; the camera's height
+over the plane (median over the track) over `EYE_TO_STATURE` (0.936: eye height over stature, Drillis and Contini 1966; Winter 2009,
+fig. 4.1) is their stature, and `SHOULDER_OVER_STATURE` (0.259) of it their width. Their heading is the path's, averaged over
+`EGO_SMOOTH_S` (1.0 s: about one stride, two steps at the 100 to 120 steps a minute of ordinary walking, Tudor-Locke and Rowe 2012),
+the same rule as above, with the way the camera looks as the last resort. A phone held at the chest or low in front of the body is
+below the eyes (about 0.7 to 0.8 of stature): the stature is then **under**-stated, by up to a quarter. The constant is kept, and the
+figure is the camera's height over what holding it at the eyes would mean.
+
+### The constants
+
+| Constant | Value | Source |
+| --- | --- | --- |
+| `PEOPLE_SCORE` / `OBJECT_SCORE` | 0.3 / 0.5 | S18d's measurement for people (above); the package's own default (`RFDETR.predict`'s threshold) for everything else: a person left out is painted into the floor, a thing listed that is not there is a model in the viewer that is not there. Not measured on video with cars in it |
+| `TRACK_KEEP_S`, `TRACK_MIN_SEEN` | 2.0 s, 3 | chosen on the stand-in: long enough for a crossing (a walker at 1.4 m/s passes a person's width in a third of a second) and a missed frame or two; a single frame's false detection is not a thing. Not measured on real video |
+| `CHI2_GATE` | 13.82 | the 99.9th percentile of a chi-square, 2 degrees of freedom |
+| `OVERLAP_WEIGHT`, `BOX_MARGIN` | 4.0, 0.25 | chosen: 4 is a place two deviations from the prediction; settles which of two places near one prediction is the track's |
+| `MIN_MASK_PX` | 100 | a person 20 m away at 640 px is about 900 px |
+| `MIDDLE_SHARE`, `BOTTOM_PERCENTILE`, `TOP_PERCENTILE`, `BAND_SHARE` | 0.6, 90, 5, 0.05 | chosen; they decide which row is the foot and the head; not measured against hand-made masks |
+| `FOOT_SD_FRAC` | 0.003 | the person model's masks are good to a couple of pixels at 640 (1.9 px); chosen |
+| `DEPTH_REL_SD` | 0.05 | "a few percent: 0.3% indoors and 2.9% outdoors" (`splat.dataset.MODEL_DEPTH_BOUND`'s own check), rounded up |
+| `CENTRE_SD_M` | 0.40 m | 45 consecutive triples of one person's sightings on a real walk: the second difference's rms (0.85 and 1.10 m per axis at 2 a second) less the walking acceleration, over the square root of 6. (The 0.08 m a foot's turn would give was believed before, and made speeds of 0.4 to 7.4 m/s) |
+| `UNIFORM_SD` | 12^-0.5 | a uniform error over a length has a deviation of length over the square root of 12 |
+| `ACCEL_SD_PERSON` | 0.35 m/s^2 | the second difference of the camera holder's path on a real walk: 0.37, 0.33, 0.25 per axis at smoothing widths of 1, 2 and 3 frames; the middle one, rounded |
+| `VELOCITY_SD_MAX` | 0.2 m/s | `WALKING_MPS` over 2: a speed is then known to be above or below the walking threshold to two deviations |
+| `HEIGHT_MIN_WHOLE` | 3 | on a real walk 8 of 23 tracks had one whole sighting and heights of 0.82 to 2.29 m; two sightings do not make a median |
+| `STATURE_M`, `STATURE_SD_M` | 1.693 m, 0.092 m | Gordon et al. 1988 (ANSUR, NATICK/TR-89/044): men 1.756 m (sd 0.069), women 1.629 m (0.064), half each |
+| `BIRTH_SD_M` | about 0.44 m | `SHOULDER_OVER_STATURE` of `STATURE_M`: at a deviation of a body's width a place cannot be told from the next person's. Chosen |
+| `CONSISTENCY_CHI2` | 10.83, 13.82 | the 99.9th percentile of a chi-square on 1 and 2 degrees of freedom |
+| `OCC_BAND_FRAC`, `OCC_SHARE`, `OCC_REL` | 0.01, 0.25, 3 x `DEPTH_REL_SD` (0.15) | chosen on a real walk's contact sheets and the simulated crowd; `OCC_REL` is three of the depth's relative deviations |
+| `COLOUR_SD`, `APPEARANCE_CAP` | 20, `CHI2_GATE` | the longest track of a real walk (25 sightings of one man): 24.8 upper, 17.7 lower, 15.8 whole mask per channel, rounded to 20; on the simulated crowd at 2 a second this took the id switches from 7 to 1 |
+| `SCALE_RATIO`, `FLOOR_SHARE`, `DEPTH_RAW_SD` | (0.5, 2.0), 0.2, 0.15 | the frame-to-frame depth scale of a real walk ran from 0.94 to 1.42 (sd 0.15); the other two are chosen |
+| `MIN_DEPTH_CELLS`, `DEPTH_SAMPLE` | 3, 2000 | chosen: a mask's depth is read only where it has cells of its own (at a cell's edge the depth is a nearer thing's) |
+| `WALKING_MPS` | 0.4 m/s | Perry et al. 1995 |
+| `EYE_TO_STATURE`, `SHOULDER_OVER_STATURE` | 0.936, 0.259 | Drillis and Contini 1966, as Winter 2009 draws them |
+| `EGO_SMOOTH_S` | 1.0 s | one stride (Tudor-Locke and Rowe 2012); the town's hand sways 2 cm at 0.95 Hz |
+| `TYPICAL` (sizes) | a table | stature 0.5 to 2.5 m (a two-year-old is 0.85 m, CDC growth charts); vehicles: EU Directive 96/53/EC limits, a car as the VW Golf VIII and Toyota Camry are, 1.8 x 4.5 m; a bicycle 1.75 x 0.6 m (UCI Technical Regulation 1.3.020), a motorcycle 2.1 x 0.8 m (Honda CB500F), a straight truck 7.5 m |
+| `FLOOR_FRAMES`, `FLOOR_STRIDE`, `FLOOR_BIN_M` | 24, 2, 0.05 m | the floor where the scan recorded none; chosen near `splat.ground.level`'s voxel (4 cm on a depth model's mesh) |
+
+### Should vehicles be movers?
+
+**No: not by class.** Measured on the stand-in (16 s, 160 frames, true masks; below): the people are 10.31% of all the pixels of the
+track's frames and the two parked cars 6.79%. A mover is cut from the memory's points and mesh. A car that stays is part of the
+place, and cutting every car from the model would take 6.79% of the picture out of it for scenery that does not move. The free-space test flags 0.2% of the cars' pixels (it is right: they stay) and 0.7% of the people's, before the
+person model joins it. Nor is the speed of a vehicle's track safe to decide on: the middle of a vehicle is known to within 1.3 m
+(above), and the parked cars of the stand-in read a median speed of 0.22 to 0.37 m/s and up to 1.10 m/s over their tracks (one car's
+90th percentile 0.95), against `WALKING_MPS` 0.4, as the visible part of a car changes while the camera passes. A vehicle that is
+driving should join the movers by its track's *travel* (how far its smoothed path goes over `MOVER_GAP_S`, against its own centre
+error) and not by its class or its speed: that needs the cars of a real scan to set a number on, and is not done here. The movers
+union is unchanged by this stage (`test_instances.py` and `test_objects_town.py` hold it to the person masks alone).
+
+### The eval (`eval/videoscan/`)
+
+`town.py` has five people and two parked cars in its simulated square (`walkers.py`, the answer key: `walkers.json` beside the
+pictures): `ahead` walks 2.8 m in front of the phone along its path and 0.3 m to its left (`LEAD_M`: "just ahead", as the man does in the real video), `cross_a` and `cross_b` cross its
+path, `curve` goes round in an arc, `still` stands, `parked_a` and `parked_b` are cars of 4.3 x 1.8 x 1.45 m (a VW Golf VIII; the file gives them the class's 4.5 m length and measures 1.47 and 1.48 m of height). They are boxes of an adult's
+proportions that swing their legs and arms as they walk; the answer key has their true foot, height, heading and speed at each of the
+phone's pictures and the holder's own. `--empty` renders the square without them (the one `docs/splat.md`'s numbers were measured on).
+`eval/videoscan/objects.py MOMENT/track` scores a scan's `objects.json` against them:
+
+- the scan's cameras are put onto the true phone path by one similarity (`tum.align`: a scale, a turn, a shift), with a point a metre above each
+  camera to fix the roll about a nearly straight path;
+- each seen sample is matched, one to one in each frame, to the nearest figure of its kind within `GATE_M` (1.5 m for people, 3.0 m for
+  vehicles); a track belongs to the figure most of its matched samples are matched to, and is **false** when fewer than `FALSE_SHARE` (0.5)
+  of its seen samples are matched;
+- **foot** (cm, median and 90th percentile, people and vehicles apart), **height** (% of the figure's, one for each track), **heading**
+  (degrees, over the samples where the figure walks), **ID switches** (a figure's matched track changing from one frame it is matched in
+  to the next), **missed** (a figure in view within `EXPECT_RANGE_M` (20 m) for at least `EXPECT_FRAMES` (10) frames and matched in none),
+  **false** tracks, **recall** for each figure (the share of its frames in view that it is matched in), and the holder's own.
+
+**On the stand-in first**, with no model (`tests/walker_town.py`, an analytic ray caster of the same town; true depth through the stand-in
+depth models, true masks through a stand-in person model, 160 frames at 10 a second of a 16 s walk, a video through FFmpeg; reach 25 m,
+because the stand-in's own `reach_m` of 5.77 m is a trust of its depth that the wide ground does not earn). **This is a harder stand-in
+than the one the first version of this stage was measured on, so its numbers are not to be compared with that line as if it were the same
+test:** the mask bottoms are shaken by 2 rows at 384 px (`Instances(jitter_px)`, `FOOT_SD_FRAC` rounded up to a whole row; assumed, not measured
+on the person model), a person's mask is cut by the frame at an arm's length (`close_by`), and a crowd hides the legs of the people behind
+(`crowd`, `test_objects_crowd.py`). The town's tests hold these (measured, and the bound they must stay within):
+
+| | n | measured: median / 90th percentile | bound the test holds |
+| --- | --- | --- | --- |
+| People, foot (cm) | 354 samples | 5.2 / 19.7 | 10 / 30 |
+| People, height (% of the true) | 6 tracks | 1.0 (90th percentile) | 5 |
+| People, heading while walking (degrees) | 323 samples | 0.9 / 16.1 | 5 / 30 |
+| Cars, foot (cm; the middle of the car) | 122 samples | 83 / 167 | 120 / 220 |
+| Cars, height (%) | 3 tracks | 2.35 (90th percentile) | 5 |
+
+The crowd (`test_objects_crowd.py`; people at `ahead(lead, aside)`, 12 s, at 10 and at 2 a second): the speed's absolute error is 0.03 m/s median
+and 0.21 at the 90th percentile at 10 a second (428 samples; bound 0.1 and 0.4), 0.08 and 1.2 at 2 a second (83 samples, short tracks; the median is
+held to 0.25), heights 0.8% at the 90th percentile at 10 a second (bound 5), id switches 0 at both rates (bound 2). The people's foot error at the 90th percentile and the vehicle's are worse than the first version's measured on the plainer stand-in (13.5 and 89 cm);
+the stand-in is harder, and the cause was not isolated.
+
+These are the numbers of **perfect masks and exact depth** (but for the shaken mask bottoms): what the geometry and the tracker give, and no
+more. The camera holder's rows and the scan's ground against the true one were not re-measured for this version.
+
+**On a simulated walk with the real depth models** (`eval/videoscan/place_true.py TRACK SIM`): the walk with the five people and two parked
+cars (`town_walkers`) scanned with the real depth models, scored with **true masks** (below), 40 frames at 2 a second, scale 1.060, ground 8.7 cm
+off. Measured on 2026-12-07 with this version's code:
+
+| | n | median | 90th percentile |
+| --- | --- | --- | --- |
+| People, foot (cm) | 77 samples | 32.7 | 63.6 |
+| People, height (% of the true) | 5 tracks | 4.1 | |
+| People, heading while walking (degrees) | 71 samples | 2.4 | 66.9 |
+| People, speed error (m/s) | | 0.13 | 1.24 |
+| Cars, foot (cm; the middle of the car) | 15 samples | 50.0 | 144.9 |
+| Camera holder, foot (cm) | | 21.6 | |
+
+No identity switch, no false track and none missed over 6 tracks. Recall by figure (the share of its frames in view that it is matched in):
+1.0, 0.94, 0.86, 0.33 and 0.55 for the five people, 0.60 and 0.26 for the two parked cars.
+
+**`place_true.py`: what it measures and what it does not.** It takes the real depth and the real cameras of a scan of the simulated walk, puts
+the figures' *true* masks (the ray caster's, at the true camera of each frame matched, kept only where the render's true depth says the figure is
+in front: `VISIBLE_M` 0.15 m) through the same `objects.build`, writes `objects_truemask.json` beside the track and scores it with the scorer above.
+So it measures the placement (the range estimates, the depth scale, the fusion, the tracker) under a real depth model's errors. It does not
+measure the person model: no detection, no mask-edge noise, no missed or false instances. The track's frames are at 2 a second and the render's at
+5, so each track frame is matched to the nearer of the two render frames around its time by the picture's mean absolute difference.
+
+**A real walk** (a 23.5 s walk through a concourse, 47 track frames at 2 a second; the person model's instances and the depth model's depth, the
+person model run once and cached). Measured on 2026-12-07 with this version's code against the version before:
+
+| | before | now |
+| --- | --- | --- |
+| People followed | 23 | 21 (242 samples) |
+| Samples that are predicted | 39% | 24% |
+| Tracks whose median speed is above 2 m/s | up to 7.37 m/s | none (the highest 1.51) |
+| Heights outside 1.4 to 1.9 m | 0.96 to 2.33 m | none |
+| Tracks born while a head fills the frame | 2 | none |
+
+There is no truth for a real walk: these are counts of what is implausible, not errors.
+
+### Known limits
+
+- After a head filled the frame for about 2 s on the real walk, the person walking ahead had no figure for the next three frames and then continued
+  under another track's id: one identity switch, and that track's figure glides between the two places.
+- A person passing within about 2 m whose mask the frame cuts never starts a track, so the closest passers-by have no figure.
+- The two parked cars of the simulated walk merged into one track (real depth, true masks).
+- Heading and speed are unreliable on short tracks at 2 frames a second (the 90th percentiles of the table above).
+- Vehicles have not been measured on a real video with cars. The person model's mask-bottom noise is assumed (2 rows at 384 px), not measured.
+- The person model does not see the simulated walk's box figures, so no simulation scores detection.
+- Far figures are born only once their range is known to 0.44 m, so recall at long range is lower (0.33 and 0.26 above).
+
+**The cost of the render.** `town.py` has not been run whole. On 2 processor cores (the other jobs of the box using them too), three
+phone pictures (frames 40 to 42) took 6.8 s each with the figures and 6.5 s each with `--empty`, two views (frames 20 and 21) 12.2 s each, at the
+default 16 samples: the walk is 100 phone pictures and 76 views, about 100 x 6.8 s + 76 x 12.2 s = 1,607 s, 27 minutes (the file's earlier estimate
+of about 30 minutes stands).
+
+**What was not measured.** The person model on the simulated walk's box figures (it does not see them) and its mask-bottom noise; the depth models
+beyond the two scans used; vehicles on a real video with cars; children's heights (a child's whole mask is measured, but no walk had one). A vehicle's
+heading is its track's velocity or the last one, not the axis of its contour, so a parked car reads the heading the rule gives it, which is
+not where it points, and the eval does not score it. A real car's length is its class's typical one, not read from the depth.
+
 ## Where it lives
 
 | What | File |
@@ -364,3 +657,4 @@ on (COCO) are not part of that licence and were not reviewed.
 | The routes | `packages/api-client/src/index.ts` (`liveFrames`, `liveFile`, `liveSeen`) |
 | The track job followed, and made again | `lib/useMomentJob.ts` (the polling `useImagineJob` shares), `lib/useTrackJob.ts`, `components/modals/TrackJobLine.tsx`, `RecordedMomentModal.tsx`; `scanWording.ts` (`trackStatus`); route `retryTrack` in `packages/api-client/src/index.ts`; `apps/viewer/e2e/track.spec.ts` |
 | The people masks | `ingest/videoscan/people.py` (`find`, `fit`, `union`), `run.py` (MOVING), `track.py` (the frames between), `warm.py` (`Depth.people`); the model: `ingest/items/poses.py` (`load_people`, `Persons`, `fetch_people`); `tests/test_people.py` |
+| The things as objects | `ingest/videoscan/objects.py` (the places, the camera holder, the file), `follow.py` (the tracks), `people.py` (`instances`), `trackjob.py` (`place_things`), `api/days.py` (the route); `eval/videoscan/walkers.py`, `town.py`, `objects.py`; `tests/test_objects.py`, `test_follow.py`, `test_instances.py`, `test_objects_town.py`, `test_eval_objects.py`, `walker_town.py` |

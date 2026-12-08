@@ -8,6 +8,29 @@ The release is pinned by version and SHA-256 and unpacked once into a per-user t
 ``DAYCUBE_BRUSH`` points at a Brush of your own instead. It runs headless (a dataset on the
 command line opens no window), and its log says how far it is and how well it fits the frames it
 holds out (PSNR).
+
+**Flags.** Brush's README says only "run ``brush --help``" (which a box with no GPU cannot do), so the flags below are
+Brush's own words, from its source at the tag ``v0.3.0`` (``crates/brush-process/src/config.rs``,
+``crates/brush-dataset/src/config.rs`` and ``crates/brush-train/src/config.rs``): the help text and the default of each
+flag ``train`` passes. None is guessed; ``tests/test_splat_job.py`` holds the list and checks every flag that is passed
+against it.
+
+- ``--total-steps``, "Total number of steps to train for." (30000)
+- ``--max-splats``, "Max nr. of splats. This is an upper bound, but the actual final number of splats might be lower than
+  this." (10000000)
+- ``--growth-stop-iter``, "Period after which splat growth stops." (15000)
+- ``--sh-degree``, "SH degree of splats." (3)
+- ``--max-resolution``, "Max resolution of images to load." (1920)
+- ``--eval-split-every``, "Create an eval dataset by selecting every nth image" (none). In the source it is the images
+  whose index is a multiple of n, so the first image is held out, and ``ceil(images / n)`` of them are.
+- ``--eval-every``, "Eval every this many steps." (1000); the source also evaluates at the last step, so the last
+  "Eval iter" line is the finished splat's PSNR on the held-out images, averaged over them.
+- ``--export-every`` "Export every this many steps." (5000), ``--export-path`` "Location to put exported files." (the
+  working folder) and ``--export-name`` "Filename of exported ply file".
+
+Not passed, and why: ``--refine-every`` ("how often splats are replaced and densified. This should roughly be the number of
+images it takes to properly cover your scene", 200) and the learning rates are Brush's own, since nothing measured on a
+video scan says that others are better.
 """
 
 from __future__ import annotations
@@ -46,7 +69,11 @@ URL = "https://github.com/ArthurBrussee/brush/releases/download/v{version}/{asse
 
 EVAL = re.compile(r"Eval iter (\d+): PSNR ([\d.]+), ssim ([\d.]+)")
 REFINE = re.compile(r"Refine iter (\d+), (\d+) splats")
+LOADED = re.compile(
+    r"Loaded dataset with (\d+) training, (\d+) eval views"
+)  # brush_cli's own line, when it has read the frames
 STEP = re.compile(r"(\d+)/(\d+)")
+STOP_POLL_S = 1.0  # how often a training is asked whether it is to stop (``train``'s ``stopped``): a dropped video waits no longer
 
 
 def tools_dir() -> Path:
@@ -113,6 +140,10 @@ def install(say: Callable[[str], None] = print) -> Path:
     return found
 
 
+class Stopped(Exception):
+    """The training was ended because ``train``'s ``stopped`` said so: Brush's process is gone, and nothing it wrote is kept."""
+
+
 @dataclass
 class Progress:
     step: int = 0
@@ -122,8 +153,12 @@ class Progress:
     ssim: float | None = None
     seconds: float = 0.0
     lines: list[str] = field(default_factory=list)
+    train_views: int | None = None  # the frames it trains on and the frames it holds out, as it says it has read them
+    eval_views: int | None = None
 
     def read(self, line: str) -> None:
+        if m := LOADED.search(line):
+            self.train_views, self.eval_views = int(m[1]), int(m[2])
         if m := EVAL.search(line):
             self.psnr.append((int(m[1]), float(m[2])))
             self.ssim = float(m[3])
@@ -150,11 +185,15 @@ def train(
     eval_every_n_frames: int = 25,
     sh_degree: int = 3,
     max_splats: int = 4_000_000,
+    growth_stop_iter: int | None = None,
     log: Path | None = None,
     on_progress: Callable[[Progress], None] | None = None,
     timeout_s: float = 6 * 3600,
+    stopped: Callable[[], bool] | None = None,
 ) -> Progress:
-    """Train on ``dataset`` (its transforms.json) and write ``export/splat.ply``."""
+    """Train on ``dataset`` (its transforms.json) and write ``export/splat.ply``. ``growth_stop_iter`` is the step after
+    which splats stop growing (Brush's own, 15000 of its 30000, where None). ``stopped()`` is asked every ``STOP_POLL_S``
+    seconds from a thread of its own; once it says so Brush's process is ended and ``Stopped`` is raised (nothing is kept)."""
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError("Brush timeout must be finite and positive")
     exe = install()
@@ -171,6 +210,8 @@ def train(
         "--export-path", str(export.resolve()),
         "--export-name", "splat.ply",
     ]  # fmt: skip
+    if growth_stop_iter is not None:
+        args += ["--growth-stop-iter", str(growth_stop_iter)]
     env = {**os.environ, "RUST_LOG": os.environ.get("RUST_LOG", "info")}
     progress = Progress(total=steps)
     started = time.monotonic()
@@ -199,8 +240,21 @@ def train(
 
             watchdog = threading.Timer(timeout_s, stop_overdue)
             watchdog.daemon = True
+            halted, finished = threading.Event(), threading.Event()
+
+            def watch_for_stop() -> None:
+                while not finished.wait(STOP_POLL_S):
+                    if stopped is not None and stopped():
+                        halted.set()
+                        with suppress(ProcessLookupError):
+                            proc.kill()
+                        return
+
+            watcher = threading.Thread(target=watch_for_stop, name="brush-stop", daemon=True)
             try:
                 watchdog.start()
+                if stopped is not None:
+                    watcher.start()
                 buffer = b""
                 last = 0.0
                 while chunk := proc.stdout.read1(65536):
@@ -218,9 +272,12 @@ def train(
                         last = now
                 read_line(buffer)
                 code = proc.wait()
+                if halted.is_set():
+                    raise Stopped("asked to stop")
                 if expired.is_set():
                     raise RuntimeError(f"Brush ran past {timeout_s:g} s; stopped")
             finally:
+                finished.set()
                 watchdog.cancel()
                 if proc.poll() is None:
                     with suppress(ProcessLookupError):
@@ -228,6 +285,8 @@ def train(
                 proc.wait(timeout=5)
                 if watchdog.ident is not None:
                     watchdog.join(timeout=1)
+                if watcher.ident is not None:
+                    watcher.join(timeout=STOP_POLL_S + 1)
     finally:
         if stream:
             stream.close()

@@ -605,6 +605,17 @@ export class BackendBridge {
     return this.client.retryTrack(moment, date);
   }
 
+  /** The latest splat-training job of a moment (its photographic 3D, docs/api.md), or null when none was made since the API began. */
+  splatJob(moment: string, signal?: AbortSignal): Promise<Job | null> {
+    return this.client.latestJob('splat', moment, signal);
+  }
+
+  /** Queue a scan's splat training, which only a person's ask does (needs the vault token): the job now queued or running for it. Throws an `ApiError`:
+   *  409 with the reason in words, 429 when the registry is full, 404 for no such moment. */
+  retrySplat(moment: string, date: string): Promise<{ job_id: string }> {
+    return this.client.retrySplat(moment, date);
+  }
+
   /** What a video scan has drawn of its world so far; throws an `ApiError` of 404 once the job has ended. */
   liveFrames(id: string, signal?: AbortSignal): Promise<LiveAnswer> {
     return this.client.liveFrames(id, signal);

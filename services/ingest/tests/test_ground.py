@@ -360,7 +360,7 @@ def test_the_ground_is_in_the_scene_entry_and_the_log(vault: Vault, tmp_path: Pa
     lines: list[str] = []
     entry = mesh_moment(vault, moment.parent.parent.name, moment.name, say=lines.append)
     made = entry["ground"]
-    assert set(made) == {"height", "cells", "area_m2"} and made["cells"] > 0
+    assert set(made) == {"height", "cells", "area_m2", "texture"} and made["cells"] > 0  # the texture: ``groundtex``
     assert made["area_m2"] == pytest.approx(made["cells"] * CELL**2, abs=0.05)
     assert read_json(moment / "scene.json")["mesh"]["ground"] == made
     said = f"Ground: {made['cells'] * CELL**2:.0f} m2 of level ground the frames saw but the fusion could not confirm"

@@ -12,7 +12,8 @@ others are kept back to check the result: the median distance from their points 
 the movers too.
 
 A depth model's capture also gets a level ground plane where its frames saw ground that the fusion could
-not confirm (``ground``); a scanner's ground is measured and its mesh is left as fused.
+not confirm (``ground``), and that plane's texture, made from all the frames' own pixels (``groundtex``); a
+scanner's ground is measured and its mesh is left as fused.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from . import dataset, ground
+from . import dataset, ground, groundtex
 
 if TYPE_CHECKING:
     import open3d as o3d
@@ -83,7 +84,8 @@ def build(
     capture is fused to its ``reach_m`` in place of ``max_depth_m``, with ``voxel_m`` kept up to a reach
     of ``FINE_REACH_M`` and growing in proportion to the reach beyond it, and has its ground plane
     (``ground``, ``_add_ground``) appended after the cleanup, so that neither removes nor simplifies it;
-    the check measures against the whole mesh. ``ground`` in the result: what the plane is, or None."""
+    the check measures against the whole mesh. ``ground`` in the result: what the plane is, or None; its
+    ``texture`` (``groundtex``, written beside the mesh) when the frames could paint it."""
     import open3d as o3d
 
     started = time.monotonic()
@@ -158,6 +160,13 @@ def build(
     if source.reach_m is not None:
         views = ground.Views(odo.c2w[fused], odo.K[fused], depths, colours, s)
         added = _add_ground(mesh, views, voxel, reach_m, source.depth_bound, say)
+        if added:  # its texture, from the frames' own pixels (``groundtex``), beside the mesh
+            texture = groundtex.make(views, added["height"], target.parent, reach_m=reach_m,
+                                     depth_bound=source.depth_bound, movers=moving, say=say)  # fmt: skip
+            if texture:
+                added["texture"] = texture
+        else:
+            groundtex.clear(target.parent)  # none that this mesh's entry does not list
     mesh.compute_vertex_normals()
     target.parent.mkdir(parents=True, exist_ok=True)
     if not o3d.io.write_triangle_mesh(str(target), mesh, write_ascii=False, compressed=False):

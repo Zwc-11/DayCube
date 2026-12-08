@@ -8,7 +8,7 @@ They are queued in `vault/jobs.sqlite` and run by the capture receiver with no c
 | Stage | Needs | Version | Runs | Leads to |
 | --- | --- | --- | --- | --- |
 | `splat_preview` | CPU | 1 | the scan's training set and LiDAR preview (`ingest/splat`, a minute or two) | `splat_train` |
-| `splat_train` | GPU | 1 | Brush on the RTX 5070 (tens of minutes); ready once Brush is installed | |
+| `splat_train` | GPU | 1 | Brush on the RTX 5070 (tens of minutes); ready once Brush is installed; never queued for a depth model's scan (a dropped video): the API's job trains it, see [splat](splat.md) | |
 | `scan_mesh` | CPU | 1 | the scan's mesh (`ingest/splat/mesh.py`); ready once Open3D is installed | |
 | `scan_items` | GPU | 1 | the things in the scan, each placed in 3D ([items.md](items.md)): a child process in the 3D environment (`services/recon`, or the app's 3D pack), its output in `vault/logs/items.log`; ready once that environment exists | |
 | `conversations` | CPU | 1 | the speech worker finds the talks in an hour of the app's sound; the receiver makes them talk moments | `speech` for each |

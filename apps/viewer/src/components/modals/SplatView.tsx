@@ -4,6 +4,9 @@ import { SceneResources } from '../../lib/sceneResources';
 import { createCameraPose, poseAt, type CameraPose } from '../../lib/cameraPose';
 import { LIVE_STAND, trackHeadings, trackPoseAt } from '../../lib/trackPlayer';
 import { FIRST_HEADING, type Bounds, type Heading, smoothedHeading, standView } from '../../lib/meshStand';
+import { GroundLayer, type GroundProp } from '../live/GroundLayer';
+import { ObjectLayer } from '../live/ObjectLayer';
+import { Receivers, ShadowRig } from '../live/shadowRig';
 import { TrackLayer, type TrackHost, type TrackProp } from '../live/TrackLayer';
 export { poseAt } from '../../lib/cameraPose';
 import {
@@ -68,6 +71,8 @@ interface SplatViewProps {
   /** The moment's track, when the view is to draw it (``TrackLayer``): in Live, drawn at the video's time, and followed by the
    * camera in place of the keyframes' path. */
   track?: TrackProp;
+  /** The ground as the cameras' pixels (``GroundLayer``), when the scan has one; drawn in Memory and in Live. */
+  ground?: GroundProp | null;
 }
 
 type Live = {
@@ -122,7 +127,7 @@ function gpuHint(gpu: GpuInfo): string {
   return `${drawn} On a laptop with an NVIDIA GPU, set this browser to High performance: Windows Settings › System › Display › Graphics.`;
 }
 
-const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, following, onLookAround, label, track }) => {
+const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, following, onLookAround, label, track, ground }) => {
   const root = useRef<HTMLDivElement>(null);
   const live = useRef<Live | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
@@ -165,6 +170,7 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
       // budget changed it, 2026-10-26).
       renderer.setPixelRatio(Math.min(window.devicePixelRatio, budget.pixels));
       renderer.setSize(el.clientWidth, el.clientHeight);
+      ShadowRig.enable(renderer); // the sun's shadow map (``ObjectLayer``), drawn with the overlay pass
       el.appendChild(renderer.domElement);
       const scene = new THREE.Scene();
       scene.background = new THREE.Color('#0b0c0e');
@@ -201,7 +207,7 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
       controls.addEventListener('change', () => touch());
       const v: Live = { camera, controls, touch, threeScene: overlay, frames: 0, pose: createCameraPose(), heading: FIRST_HEADING, gpu, budget, timed: Boolean(timer), frameMs: [], stalls: [] };
       live.current = v;
-      setHost({ scene: overlay, touch });
+      setHost({ scene: overlay, touch, camera, receivers: new Receivers(), memory: scene, maxTexture: renderer.capabilities.maxTextureSize });
       // A new budget shows in the next frame drawn anyway; it does not draw one itself, so the
       // view still rests when still.
       const apply = (next: Budget) => {
@@ -376,7 +382,9 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
           {budgetLabel(quality.gpu, quality.budget)}
         </div>
       )}
+      {ground && <GroundLayer host={host} ground={ground} />}
       {track && <TrackLayer host={host} {...track} />}
+      {track?.objects && <ObjectLayer host={host} objects={track.objects} live={track.live} clock={track.clock} />}
     </div>
   );
 };

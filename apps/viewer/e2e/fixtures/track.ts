@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import type { Page } from '@playwright/test';
 import { DAY, MOMENT } from './scanScene';
 import { flatQuadsGlb } from './meshView';
+import { GROUND_TEXTURE, groundPictures } from './groundPicture';
 
 // A scan's track (docs/live.md, "The track") for the specs of the 3D that plays with the video: a few seconds of a plane at a
 // known depth, 2 m in front of a camera that walks along -z at 1 m/s, with a "mover" patch of the plane marked in each frame's
@@ -165,6 +166,8 @@ export interface TrackAnswers {
   /** ``track_possible`` of the moment: the scan has a depth model's capture and its kept video (true), a LiDAR scan or a capture with no video
    *  has not (false), or the API does not say (undefined: an older one). */
   trackPossible: boolean | undefined;
+  /** The mesh has a ground texture (``mesh.ground.texture``, ``fixtures/groundPicture.ts``) and the files of it are served. */
+  ground: boolean;
   /** The track job that ``GET /jobs?kind=track&moment=`` answers: null for none (a scan from before tracks, or an API that has restarted). */
   job: TrackJobAnswer | null;
   /** The jobs route does not answer (503). */
@@ -173,8 +176,26 @@ export interface TrackAnswers {
   retry: { status: number; body: unknown; then: TrackJobAnswer | null };
   /** The asks of ``POST /moment/<id>/track``, as the API got them. */
   retried: { url: string; method: string; authorization: string | undefined }[];
+  /** The photographic splat's answers. */
+  splat: SplatAnswers;
   /** Files asked for, by name, and ``jobs`` and ``moment`` for the job and the moment: for a test to say what was and was not fetched. */
   asked: Map<string, number>;
+}
+
+/** What the mocked API answers of the scan's photographic splat (S24: ``splat_possible``, ``GET /jobs?kind=splat``, ``POST /moment/{id}/splat``). The defaults are a scan that says nothing of it. */
+export interface SplatAnswers {
+  /** ``splat_possible`` of the moment; undefined leaves the key out (an older API). */
+  possible: boolean | undefined;
+  /** The scene's splat is a depth model's (``depth_by: 'model'``), as a video's scan is; a LiDAR scan's is not. */
+  model: boolean;
+  /** The moment has the trained splat (``splat.trained``). */
+  trained: boolean;
+  /** The splat job that ``GET /jobs?kind=splat&moment=`` answers: null for none. */
+  job: TrackJobAnswer | null;
+  /** What ``POST /moment/<id>/splat`` answers and, for a 202, the job that is the latest after it. */
+  retry: { status: number; body: unknown; then: TrackJobAnswer | null };
+  /** The asks of ``POST /moment/<id>/splat``. */
+  retried: string[];
 }
 
 /** A track job as ``GET /jobs`` has it (``api/jobs.py``): ``pct`` is as far as its last step with a count, ``message`` the step. */
@@ -246,8 +267,9 @@ function ranged(body: Buffer, range: string | undefined, type: string) {
  */
 export async function serveTrack(page: Page, folder: TrackFolder, over: Partial<TrackAnswers> = {}): Promise<TrackAnswers> {
   const answers: TrackAnswers = {
-    track: true, movers: true, wobble: 0, historyS: 3, video: true, markers: false, trackPossible: true, job: null, jobsDown: false,
-    retry: { status: 202, body: { job_id: 'job-2' }, then: RETRIED_JOB }, retried: [], asked: new Map(), ...over,
+    track: true, movers: true, wobble: 0, historyS: 3, video: true, markers: false, ground: false, trackPossible: true, job: null, jobsDown: false,
+    retry: { status: 202, body: { job_id: 'job-2' }, then: RETRIED_JOB }, retried: [], asked: new Map(),
+    splat: { possible: undefined, model: false, trained: false, job: null, retry: { status: 202, body: { job_id: 'splat-1' }, then: null }, retried: [] }, ...over,
   };
   const count = (name: string) => answers.asked.set(name, (answers.asked.get(name) ?? 0) + 1);
   const depth = depthFile();
@@ -259,7 +281,16 @@ export async function serveTrack(page: Page, folder: TrackFolder, over: Partial<
     await route.fulfill({
       json: {
         ...real,
-        scene: { ...real.scene, mesh: MESH, splat: SPLAT },
+        scene: {
+          ...real.scene,
+          mesh: answers.ground ? { ...MESH, ground: { height: 0, cells: 2, area_m2: 192, texture: GROUND_TEXTURE } } : MESH,
+          splat: {
+            ...SPLAT,
+            ...(answers.splat.model ? { depth_by: 'model' } : {}),
+            ...(answers.splat.trained ? { status: 'trained', trained: 'splat/trained.splat', splats: 300, psnr_db: 24.1, seconds: 612 } : {}),
+          },
+        },
+        ...(answers.splat.possible === undefined ? {} : { splat_possible: answers.splat.possible }),
         splat_cameras: CAMERAS,
         ...(answers.trackPossible === undefined ? {} : { track_possible: answers.trackPossible }),
         track: answers.track
@@ -276,14 +307,29 @@ export async function serveTrack(page: Page, folder: TrackFolder, over: Partial<
     if (answers.jobsDown) return route.fulfill({ status: 503, json: { detail: 'The API is not answering' } });
     return route.fulfill({ json: answers.job });
   });
+  await page.route(new RegExp(`/api/jobs\\?kind=splat&moment=${MOMENT}$`), (route) => {
+    count('splat-jobs');
+    return route.fulfill({ json: answers.splat.job });
+  });
+  await page.route(new RegExp(`/api/moment/${MOMENT}/splat\\?date=${DAY}$`), (route) => {
+    answers.splat.retried.push(route.request().method());
+    if (answers.splat.retry.status === 202) answers.splat.job = answers.splat.retry.then;
+    return route.fulfill({ status: answers.splat.retry.status, json: answers.splat.retry.body });
+  });
   await page.route(new RegExp(`/api/moment/${MOMENT}/track\\?date=${DAY}$`), (route) => {
     const request = route.request();
     answers.retried.push({ url: request.url(), method: request.method(), authorization: request.headers().authorization });
     if (answers.retry.status === 202) answers.job = answers.retry.then;
     return route.fulfill({ status: answers.retry.status, json: answers.retry.body });
   });
+  if (answers.ground) {
+    const pictures = groundPictures();
+    await page.route(`**${SCAN}/${GROUND_TEXTURE.colour}`, (route) => route.fulfill({ body: pictures.colour, contentType: 'image/png' }));
+    await page.route(`**${SCAN}/${GROUND_TEXTURE.alpha}`, (route) => route.fulfill({ body: pictures.alpha, contentType: 'image/png' }));
+  }
   await page.route(`**${SCAN}/mesh/scene.glb`, (route) => route.fulfill({ body: ground, contentType: 'model/gltf-binary' }));
   await page.route(`**${SCAN}/splat/lidar.splat`, (route) => route.fulfill({ body: points, contentType: 'application/octet-stream' }));
+  await page.route(`**${SCAN}/splat/trained.splat`, (route) => route.fulfill({ body: points, contentType: 'application/octet-stream' }));
   await page.route(`**${SCAN}/splat/cameras.json`, (route) => route.fulfill({ json: CAMERAS }));
   await page.route(`**${SCAN}/full.mp4`, (route) => {
     const made = ranged(folder.video, route.request().headers().range, 'video/mp4');

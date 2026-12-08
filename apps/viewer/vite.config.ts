@@ -42,6 +42,8 @@ export default defineConfig(({ mode }) => ({
     include: [
       'three/examples/jsm/loaders/GLTFLoader.js', 'three/examples/jsm/controls/OrbitControls.js', '@sparkjsdev/spark',
       'three/examples/jsm/loaders/DRACOLoader.js', 'three/examples/jsm/utils/BufferGeometryUtils.js',
+      // The detailed models of a scan's track (``components/live/characterMeshes.ts``): the meshopt decoder, and the skeleton cloner.
+      'three/examples/jsm/libs/meshopt_decoder.module.js', 'three/examples/jsm/utils/SkeletonUtils.js',
       '3d-tiles-renderer/three', '3d-tiles-renderer/three/plugins', '3d-tiles-renderer/core/plugins',
     ],
   },

@@ -6,6 +6,11 @@ capture). It runs behind every scan waiting, and before any painting: the painte
 ``track.LIVE_FPS_CPU``, and gives way to a dropped video between two windows (``stopped``): ``Preempted`` goes back to the
 job, which is queued again behind that scan, and the frames written are kept; the next run goes on from them if it
 runs at the same rate (``track.read_partial``), else starts over.
+
+When the frames are made and the person model runs, the job goes on to the things in them (``objects``: ``track/objects.json``,
+listed in the index): the people, cars and the like, each with a place, a size and a heading in every frame. They are one more
+step of the same job, after the frames and with the same models; where they cannot be made (no person model, a failure) the track
+stands without them, and says so in the log. A track that is made again loses them until they are made again.
 """
 
 from __future__ import annotations
@@ -21,12 +26,15 @@ from ..imagined import Preempted
 from ..items.poses import VIDEO_MODEL
 from ..splat.run import write_scene
 from ..vault import Record, Vault, read_json
-from . import original, track
+from . import objects, original, track
 from .warm import Depth
 
 log = logging.getLogger("daycube.track")
 TRACKING = (
     "Making it play with the video"  # the job's message is "<TRACKING> k of N" (``Jobs.tell``): windows done of all
+)
+PLACING = (
+    "Placing the people and cars in it"  # ... and then "<PLACING> k of N": frames done of all, for the things in them
 )
 FOLDER = "track"  # in the moment's folder
 FRAMES = f"{FOLDER}/{track.FILE}"
@@ -93,15 +101,40 @@ def forget(vault: Vault, moment: Path) -> None:
             vault.write_json(moment / "scene.json", scene)
 
 
+def place_things(moment: Path, video: Path, models: Depth, step: Step, stopped: Callable[[], bool]) -> Record | None:
+    """The things in the track's frames (``objects.build``, with the person model of ``models``): ``{objects, people, seconds}``,
+    or None when there are none to make: no person model, no ground to stand them on, or a failure (said in the log: the track is
+    complete without them, and the job does not fail for them). Raises ``track.Stopped`` as a dropped video stops it."""
+    if models.people is None:
+        return None
+    try:
+        reach = float(read_json(moment / "capture" / "capture.json")["reach_m"])
+        made = objects.build(
+            moment / FOLDER, video, look=models.people, reach_m=reach,
+            recorded_ground=objects.recorded_ground(read_json(moment / "scene.json")), say=log.info,
+            step=lambda _name, done, total: step(PLACING, done, total), stopped=stopped,
+        )  # fmt: skip
+    except track.Stopped:
+        raise
+    except (
+        Exception
+    ) as error:  # the person model failed to load or answer, a video that decodes short, a capture without its reach
+        log.warning("%s: no objects in the track: %s", moment.name, error)
+        objects.remove(moment / FOLDER)
+        return None
+    return made
+
+
 def make(vault: Vault, depth: Depth | None, day: str, moment_id: str, step: Step, stopped: Callable[[], bool],
          preempted: int, *, models: Callable[[str], Depth] = Depth) -> Record:  # fmt: skip
     """Make the track of the scan ``moment_id`` of ``day`` and record it in the moment's ``scene.json`` (``track``:
-    ``frames``, ``fps``, ``count``, ``movers_share``, ``seconds``, ``device`` and ``video``, the kept video's name).
+    ``frames``, ``fps``, ``count``, ``movers_share``, ``seconds``, ``device`` and ``video``, the kept video's name; and
+    ``objects`` and ``people``: how many things and how many of them people, when they were made (``place_things``)).
     ``depth`` is the API's models, or None: the job then loads its own (``models``, given the scan's model) and lets them
     go at its end. ``step`` is told ``TRACKING`` and the windows done of all; ``stopped()`` turns true while a video
     waits, and this raises ``Preempted``. ``preempted`` is how many times it did before. Returns the track's ``count``,
-    ``fps``, ``windows``, ``movers_share``, ``seconds`` and ``device``. RuntimeError (worded for a person) when it
-    cannot be made."""
+    ``fps``, ``windows``, ``movers_share``, ``seconds`` and ``device`` (and ``objects`` and ``people`` where there are
+    things). RuntimeError (worded for a person) when it cannot be made."""
     moment = vault.day_path(day) / "moments" / moment_id
     video = original.find(moment)
     if video is None or not (moment / "capture" / "capture.json").is_file():
@@ -115,12 +148,14 @@ def make(vault: Vault, depth: Depth | None, day: str, moment_id: str, step: Step
         status = ready(models_in_use, stopped)
         fps = device_fps(status)
         forget(vault, moment)
+        objects.remove(moment / FOLDER)  # the old track's things are not this one's
         try:
             made = track.build(
                 moment / "capture", video, moment / FOLDER, see=models_in_use.video, fps=fps, say=log.info,
                 step=lambda _name, done, total: step(TRACKING, done, total), stopped=stopped,
                 find_people=models_in_use.people,
             )  # fmt: skip
+            things = place_things(moment, video, models_in_use, step, stopped)
         except track.Stopped:
             raise Preempted from None
     finally:
@@ -130,9 +165,11 @@ def make(vault: Vault, depth: Depth | None, day: str, moment_id: str, step: Step
     seconds = round(time.monotonic() - started, 1)
     entry = {"frames": FRAMES, "fps": fps, "count": made["count"], "movers_share": made["movers_share"],
              "seconds": seconds, "device": status["device"], "video": video.name}  # fmt: skip
+    if things is not None:
+        entry |= {"objects": things["objects"], "people": things["people"]}
     write_scene(vault, moment, entry, "track")
     log.info("%s: a track of %d frames in %.1f s (%d windows, %d times preempted)", moment_id, made["count"], seconds,
              made["windows"], preempted)  # fmt: skip
     return {"day": day, "moment": moment_id, "windows": made["windows"]} | {
-        k: entry[k] for k in ("count", "fps", "movers_share", "seconds", "device")
+        k: entry[k] for k in ("count", "fps", "movers_share", "seconds", "device", "objects", "people") if k in entry
     }

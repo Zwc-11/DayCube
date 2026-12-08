@@ -14,6 +14,9 @@ masks is what the capture's ``movers/`` holds for a keyframe (``run.convert``) a
 
 Where the model cannot run (no weights, no package, an error) the caller goes on with the free-space masks alone and says
 so in one line; a scan never fails because of it.
+
+The same answer lists the model's *instances* of every class (``items.poses.instance_arrays``): ``instances`` reads them, for
+``objects`` to place in the world. The union above is made of the instances whose class is ``person`` and is not changed by them.
 """
 
 from __future__ import annotations
@@ -96,6 +99,50 @@ def find(look: Find, pictures: np.ndarray, shape: tuple[int, int]) -> Found:
     if first is None:
         raise RuntimeError("no pictures to find people in")
     return Found(masks, str(first["model"]), str(first["version"]), float(first["score"]))
+
+
+@dataclass
+class Instance:
+    """One thing the person model found in one picture."""
+
+    name: str  # the model's own class name (COCO's: ``person``, ``car``...)
+    score: float
+    mask: np.ndarray  # bool (h, w), at the size asked for, not grown
+
+
+def unpack(answer: dict[str, np.ndarray], count: int) -> list[list[Instance]]:
+    """The instances of an answer to a request for ``count`` pictures (``items.poses.instance_arrays``): a list for each picture,
+    masks unpacked at the pictures' own size. Raises RuntimeError for an answer without them (a model that lists none), or one that
+    names a picture it was not asked about."""
+    try:
+        picture, name, score = answer["inst_picture"], answer["inst_class"], answer["inst_score"]
+        packed, width = answer["inst_masks"], int(np.asarray(answer["inst_size"])[1])
+    except KeyError as error:
+        raise RuntimeError(f"the person model's answer lists no instances ({error})") from error
+    if not len(picture) == len(name) == len(score) == len(packed) or (
+        len(picture) and not 0 <= picture.min() <= picture.max() < count
+    ):
+        raise RuntimeError(f"the person model's instances do not fit {count} pictures")
+    out: list[list[Instance]] = [[] for _ in range(count)]
+    for k, n, c, mask in zip(picture, name, score, packed, strict=True):
+        out[int(k)].append(Instance(str(n), float(c), np.unpackbits(mask, axis=-1)[:, :width].astype(bool)))
+    return out
+
+
+def instances(look: Find, pictures: np.ndarray, shape: tuple[int, int] | None = None) -> list[list[Instance]]:
+    """The instances of every class the person model finds in ``pictures`` (n, h, w, 3), asked of ``look`` ``BATCH`` at a time: a
+    list for each picture, their masks at ``shape`` (h, w) (the pictures' own size by default; ``fit``), not grown. Raises what
+    ``look`` raises, and RuntimeError for an answer that lists no instances."""
+    out: list[list[Instance]] = []
+    for a in range(0, len(pictures), BATCH):
+        chunk = pictures[a : a + BATCH]
+        found = unpack(look(chunk), len(chunk))
+        if shape is not None:
+            for each in found:
+                for item in each:
+                    item.mask = fit(item.mask, shape)
+        out += found
+    return out
 
 
 def union(free: list[np.ndarray], found: Found) -> list[np.ndarray]:

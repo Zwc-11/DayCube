@@ -3819,8 +3819,15 @@ button.np-link:hover {
   font-size: 12px;
 }
 
-.track-job[data-state='failed'] > span:first-child {
+.track-job[data-state='failed'] > span:first-child,
+.track-job[data-state='refused'] > span:first-child {
   color: var(--fg);
+}
+
+.track-job__bar {
+  width: 96px;
+  height: 6px;
+  accent-color: var(--accent);
 }
 
 .track-job__error {

@@ -51,6 +51,11 @@ export class PhoneTrail {
     this.marker.quaternion.setFromUnitVectors(TIP, this.heading.set(...forward));
   }
 
+  /** Shows the phone's cone, or takes it off while something else (the camera holder's figure) stands in its place; the path stays either way. */
+  setMarkerShown(shown: boolean): void {
+    this.marker.visible = shown;
+  }
+
   dispose(): void {
     this.object.removeFromParent();
     this.line.geometry.dispose();

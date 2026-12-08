@@ -1,8 +1,10 @@
 import React, { useEffect, useRef } from 'react';
-import { Group, Mesh, type Scene } from 'three';
+import { type Camera, Group, Mesh, type Scene } from 'three';
 import type { TrackIndex } from '@daycube/api-client';
+import type { ObjectTracks } from '../../lib/objectTracks';
 import { historyLimitS, shownAt, wantedAt } from '../../lib/trackPlayer';
 import { TrackSheets } from '../../lib/trackSheets';
+import type { Receivers } from './shadowRig';
 import { disposeSheetParts, sheetParts, type SheetParts } from './sheetParts';
 
 /**
@@ -10,7 +12,8 @@ import { disposeSheetParts, sheetParts, type SheetParts } from './sheetParts';
  * the video's time: the frame at that time as a real-pixel sheet (``liveSheet``'s grid lift, silhouettes dropped by
  * ``EDGE``, every pixel, what moved too), and under it the frames of the history, each with only the pixels that did
  * not move (the first ``Sheet.still`` indices). What moved is drawn from the frame at the time alone, so no walker is smeared
- * along the walk; a frame shows once, at its own place. Nothing fades: a frame is in the history or it is not.
+ * along the walk; a frame shows once, at its own place. Nothing fades: a frame is in the history or it is not. While the things found in the video are
+ * drawn as figures (``TrackProp.objects``, ``ObjectLayer``), the current frame leaves out its moved pixels too: a person is the figure, not also a sheet.
  *
  * The decoding is the live view's (``trackSheets.ts`` over ``liveSheet.ts``), and so is the sheet's mesh (``sheetParts``).
  * This component draws nothing in React: it puts a group in the scene of the view that holds it and keeps it, each
@@ -24,6 +27,17 @@ import { disposeSheetParts, sheetParts, type SheetParts } from './sheetParts';
 export interface TrackHost {
   scene: Scene;
   touch: (ms?: number) => void;
+  /** The view's camera, for what depends on where it is: the figures' key light, and no figure drawn round the lens (``ObjectLayer``). */
+  camera?: Camera;
+  /** The camera holder's figure is drawn (true) or is not (false), told when it changes: the view takes the phone's own marker off while the
+   *  figure stands in its place, and puts it back when the figure is gone. */
+  onEgo?: (drawn: boolean) => void;
+  /** Where the surfaces that take the sun's shadow register (``shadowRig.ts``): the track's sheets do, as they are made. */
+  receivers?: Receivers;
+  /** The view's scene of the memory layer (``scene``, where ``TrackHost.scene`` is the overlay drawn after it): the ground's picture goes in it (``GroundLayer``). */
+  memory?: Scene;
+  /** The largest texture the view's GPU takes, texels on a side. */
+  maxTexture?: number;
 }
 
 /** What a view is told of its moment's track. */
@@ -38,6 +52,10 @@ export interface TrackProp {
   historyS: number;
   /** The video's time now, seconds (``videoClock.ts``). */
   clock: () => number;
+  /** The things found in the video, when they are drawn as figures (``ObjectLayer``): the current frame's sheet then leaves out the pixels of what moved
+   *  (``Sheet.still``, the mask that marks people), so that a person is not drawn twice, as pixels and as a figure. Null: no figures, and the sheet is
+   *  whole, as it is for a track without objects. */
+  objects?: ObjectTracks | null;
 }
 
 /** What the end-to-end tests read (``window.__track``, development and test builds): the frame drawn as the one at the time (its
@@ -63,6 +81,8 @@ function publish(status: TrackStatus): void {
 interface Drawn {
   mesh: Mesh;
   parts: SheetParts;
+  /** Unregisters the sheet as a surface that takes shadows. */
+  unregister?: () => void;
 }
 
 /** The three.js side of the layer: a group of sheets in ``host``'s scene, one for each decoded frame that is on show. */
@@ -94,14 +114,14 @@ class TrackDrawing {
     this.dirty = true;
   }
 
-  update(t: number, live: boolean, historyS: number): void {
+  update(t: number, live: boolean, historyS: number, leaveMovers: boolean): void {
     if (!this.dirty && t === this.lastT) return;
     this.dirty = false;
     this.lastT = t;
     const { frames, fps, history_s } = this.index;
     if (!live) {
       this.sheets.request([]);
-      this.show([], null, t);
+      this.show([], null, t, leaveMovers);
       return;
     }
     const history = Math.min(historyS, historyLimitS(fps, history_s));
@@ -109,11 +129,11 @@ class TrackDrawing {
     const { current, past } = shownAt(frames, t, history);
     // Only a frame that is decoded is on show: the layer has holes while a seek loads, and never an old frame in the place of the new.
     const ready = (frame: { key: string } | null): string | null => (frame && this.sheets.get(frame.key) ? frame.key : null);
-    this.show(past.map(ready).filter((key): key is string => key !== null), ready(current), t);
+    this.show(past.map(ready).filter((key): key is string => key !== null), ready(current), t, leaveMovers);
   }
 
   /** Puts on show the sheets of ``past`` (their still triangles) and of ``current`` (all of them), by key. */
-  private show(past: string[], current: string | null, t: number): void {
+  private show(past: string[], current: string | null, t: number, leaveMovers: boolean): void {
     const roles = new Map<string, 'current' | 'past'>(past.map((key) => [key, 'past']));
     if (current) roles.set(current, 'current');
     let points = 0;
@@ -130,14 +150,17 @@ class TrackDrawing {
         mesh.matrixWorldNeedsUpdate = true;
         this.group.add(mesh);
         entry = { mesh, parts };
+        const shown = mesh;
+        entry.unregister = this.host.receivers?.add({ geometry: parts.geometry, matrix: parts.matrix, visible: () => shown.visible });
         this.drawn.set(key, entry);
       }
       entry.mesh.visible = true;
-      entry.parts.geometry.setDrawRange(0, role === 'current' ? made.sheet.indices.length : made.sheet.still);
-      points += role === 'current' ? made.sheet.points : made.sheet.stillPoints;
+      const whole = role === 'current' && !leaveMovers;
+      entry.parts.geometry.setDrawRange(0, whole ? made.sheet.indices.length : made.sheet.still);
+      points += whole ? made.sheet.points : made.sheet.stillPoints;
     }
     for (const [key, entry] of this.drawn) if (!roles.has(key)) entry.mesh.visible = false;
-    const now = [...roles].map(([key, role]) => `${role}:${key}`).join(',');
+    const now = [...roles].map(([key, role]) => `${role}:${key}`).join(',') + (leaveMovers ? '|figures' : '');
     if (now !== this.shown) {
       this.shown = now;
       this.host.touch();
@@ -150,6 +173,7 @@ class TrackDrawing {
     const entry = this.drawn.get(key);
     if (!entry) return;
     this.drawn.delete(key);
+    entry.unregister?.();
     this.group.remove(entry.mesh);
     disposeSheetParts(entry.parts);
   }
@@ -168,9 +192,10 @@ interface TrackLayerProps extends TrackProp {
   host: TrackHost | null;
 }
 
-export const TrackLayer: React.FC<TrackLayerProps> = ({ host, index, base, live, historyS, clock }) => {
-  const now = useRef({ live, historyS, clock });
-  now.current = { live, historyS, clock };
+export const TrackLayer: React.FC<TrackLayerProps> = ({ host, index, base, live, historyS, clock, objects }) => {
+  const leaveMovers = !!objects;
+  const now = useRef({ live, historyS, clock, leaveMovers });
+  now.current = { live, historyS, clock, leaveMovers };
   const drawing = useRef<TrackDrawing | null>(null);
 
   useEffect(() => {
@@ -181,8 +206,8 @@ export const TrackLayer: React.FC<TrackLayerProps> = ({ host, index, base, live,
     const tick = () => {
       frame = requestAnimationFrame(tick);
       if (document.visibilityState !== 'visible') return;
-      const { live, historyS, clock } = now.current;
-      made.update(clock(), live, historyS);
+      const { live, historyS, clock, leaveMovers } = now.current;
+      made.update(clock(), live, historyS, leaveMovers);
     };
     frame = requestAnimationFrame(tick);
     return () => {
@@ -194,7 +219,7 @@ export const TrackLayer: React.FC<TrackLayerProps> = ({ host, index, base, live,
 
   useEffect(() => {
     drawing.current?.invalidate();
-  }, [live, historyS]);
+  }, [live, historyS, leaveMovers]);
 
   return null;
 };

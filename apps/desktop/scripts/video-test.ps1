@@ -42,7 +42,15 @@ $day = '2026-10-21'   # the video's container creation time (fixtures/video-walk
 # self-test app ends itself that many seconds after its report.
 $installLimitMinutes = 45
 $scanLimitMinutes = 20
-$holdSeconds = ($installLimitMinutes + $scanLimitMinutes + 5) * 60
+# The trained splat (step 6b) waits for the training job after the track, up to SPLAT_WAIT_S. An ESTIMATE, not a measurement of a
+# video scan (none has been trained on the PC yet): Brush 0.3.0 on the RTX 5070 took 36 to 38 minutes for 30000 steps at 1440 px
+# and up to 4 M splats (docs/splat.md), 13.4 steps a second; a video scan trains VIDEO_STEPS = 15000 steps at 960 px and up to
+# 2 M splats (splat/run.py), so at that slowest rate 15000 / 13.4 = 1119 s. Its first 1800 steps took 88 s (20.5 steps a second, at
+# 2.15 M splats), which would give 730 s. Add about 100 s for the frames, the track before it (10 to 20 s) and Brush's start, and
+# 25 % for a slower card: 1500 s. The app is held open that long more (--hold).
+$splatWaitS = 1500
+$splatPollS = 5
+$holdSeconds = ($installLimitMinutes + $scanLimitMinutes + 5) * 60 + $splatWaitS
 # The worlds check (step 6) asks GET /api/worlds again every WORLDS_POLL_S seconds, for up to WORLDS_WAIT_S seconds, before it
 # fails: the API lists a scan only where it can read the moment's scene.json and meta.json, and the track job that starts right
 # after a scan on a GPU rewrites scene.json. 60 s is an estimate of that job's length with a margin, not a measurement: the walk is
@@ -251,6 +259,7 @@ function Get-JobFacts([string]$JobId, [string]$MomentId) {
   [ordered]@{
     scan    = Get-JobFact "/api/jobs/$JobId"
     track   = Get-JobFact "/api/jobs?kind=track&moment=$escaped"
+    splat   = Get-JobFact "/api/jobs?kind=splat&moment=$escaped"
     imagine = Get-JobFact "/api/jobs?kind=imagine&moment=$escaped"
   }
 }
@@ -339,7 +348,7 @@ function Save-WorldsEvidence($World, $Asks, [string]$JobId, $WaitedS) {
     if ($jobs -is [string]) {
       Write-Host "jobs: $jobs"
     } else {
-      foreach ($label in @('scan', 'track', 'imagine')) {
+      foreach ($label in @('scan', 'track', 'splat', 'imagine')) {
         $one = $jobs[$label]
         if ($one['error']) { Write-Host "  ${label} job, $($one['ask']) failed: $($one['error'])" }
         elseif ($one['job']) { Write-Host "  ${label} job, $($one['ask']): $($one['job'])" }
@@ -549,7 +558,9 @@ try {
   $installDir = $appExe.DirectoryName
   $appData = Join-Path $env:LOCALAPPDATA 'app.daycube.desktop'
   $packLog = Join-Path $appData 'packs\poses.log'
-  $roots = @(($installDir.TrimEnd('\') + '\'), ((Join-Path $appData 'packs').TrimEnd('\') + '\'))
+  # The trainer (Brush) is unpacked by the pack's fetch into the tools folder: it must not outlive the app either.
+  $roots = @(($installDir.TrimEnd('\') + '\'), ((Join-Path $appData 'packs').TrimEnd('\') + '\'),
+    ((Join-Path $env:LOCALAPPDATA 'DayCube\tools').TrimEnd('\') + '\'))
   Write-Host "Installed at $installDir"
 
   # 1. The app, on a new empty vault, with no pack installed by the script.
@@ -1037,6 +1048,63 @@ try {
     }
   }
 
+  # 6b. The trained splat. On a GPU, where Brush is installed, the scan queued a training job (kind splat) that runs after the
+  # track and before any painting; it is followed to its end, up to $splatWaitS s. Not a failure: no job (no GPU, as on CI, or no
+  # trainer), and a job still running at the limit (said in the result). A job that fails is.
+  $splat = [ordered]@{ queued = $false; status = 'none'; seconds = $null; psnr_db = $null; splats = $null; steps = $null; device = $null
+    waited_s = 0; wait_limit_s = $splatWaitS; reason = $null }
+  $splatJob = Get-JsonOrNull ("/api/jobs?kind=splat&moment=" + [uri]::EscapeDataString($world.Moment))
+  if (-not $splatJob) {
+    foreach ($logName in @('desktop-api.log', 'desktop.log')) {
+      $logFile = Join-Path $vault "logs\$logName"
+      if (Test-Path -LiteralPath $logFile) {
+        $said = @(Get-Content -LiteralPath $logFile -Encoding UTF8 -ErrorAction SilentlyContinue | Where-Object { $_ -match 'is not trained:' } | Select-Object -Last 1)
+        if ($said.Count -gt 0) { $splat['reason'] = Limit-Text $said[0] 300; break }
+      }
+    }
+  } else {
+    $splat['queued'] = $true
+    $splatClock = [Diagnostics.Stopwatch]::StartNew()
+    $lastSaid = $null
+    while ($true) {
+      $splatJob = Get-JsonOrNull ("/api/jobs/" + $splatJob.id)
+      if (-not $splatJob) { Fail 'GET /api/jobs/<splat job> did not answer' }
+      if ($splatJob.message -ne $lastSaid) {
+        $lastSaid = $splatJob.message
+        Write-Host ('{0,6:N0} s  splat {1}  {2}' -f $splatClock.Elapsed.TotalSeconds, $splatJob.status, $splatJob.message)
+      }
+      if ($splatJob.status -eq 'complete' -or $splatJob.status -eq 'failed') { break }
+      if ($splatClock.Elapsed.TotalSeconds -ge $splatWaitS) { break }
+      if ($app.HasExited) { Fail "DayCube exited (code $($app.ExitCode)) while the splat was trained" }
+      Start-Sleep -Seconds $splatPollS
+    }
+    $splat['status'] = [string]$splatJob.status
+    $splat['waited_s'] = Get-Seconds $splatClock
+    $splat['preempted'] = $splatJob.preempted
+    if ($splatJob.status -eq 'complete' -and $splatJob.result) {
+      $splat['seconds'] = $splatJob.result.seconds
+      $splat['psnr_db'] = $splatJob.result.psnr_db
+      $splat['splats'] = $splatJob.result.splats
+      $splat['steps'] = $splatJob.result.steps
+      $splat['device'] = $splatJob.result.device
+      $trainedFile = Join-Path $world.Folder 'splat\scene.splat'
+      if (Test-Path -LiteralPath $trainedFile) { $splat['trained_bytes'] = (Get-Item -LiteralPath $trainedFile).Length }
+    } elseif ($splatJob.status -eq 'failed') {
+      $splat['message'] = [string]$splatJob.message
+    } else {
+      $splat['message'] = "still running after $splatWaitS s: " + [string]$splatJob.message
+    }
+  }
+  $result['splat'] = $splat
+  Save-Result
+  $splatLine = 'splat: queued {0}, status {1}, {2} s of training, PSNR {3} dB on held-out frames, {4} splats' -f `
+    $splat['queued'], $splat['status'], $(if ($null -eq $splat['seconds']) { 'n/a' } else { $splat['seconds'] }),
+    $(if ($null -eq $splat['psnr_db']) { 'n/a' } else { Format-Ms $splat['psnr_db'] }), $(if ($null -eq $splat['splats']) { 'n/a' } else { $splat['splats'] })
+  if ($splat['message']) { $splatLine += ': ' + $splat['message'] }
+  if ($splat['reason']) { $splatLine += ' (' + $splat['reason'] + ')' }
+  Write-Host $splatLine
+  if ($splat['status'] -eq 'failed') { Fail "the splat training failed: $($splat['message'])" }
+
   # 7. What the window shows: it moves to the new moment by itself.
   Start-Sleep -Seconds 15
   if ($app.HasExited) { Fail "DayCube exited (code $($app.ExitCode)) before the screen was taken" }
@@ -1090,6 +1158,7 @@ $lines = @(
   $gpuLine,
   "drop: $($result['os_drop'])",
   $latencyLine,
+  $splatLine,
   ("world: {0:N0} s from the start of the scan, {1:N0} triangles, {2} fused frames, {3} keyframes, closed normally: {4}" -f `
       $result['world'].seconds, $result['world'].triangles, $result['world'].fused_frames, $result['world'].keyframes, $result['end'].closed_normally)
 )

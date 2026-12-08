@@ -10,26 +10,95 @@ the viewer shows the best available and a failed training leaves the preview in 
 The capture's depth comes from the moment's ``capture/`` folder (kept by the importer since
 2026-10-25), else from the phone inbox's ``imported/`` copy of the same capture (same video name and
 size), else from ``--capture``.
+
+A dropped video's scan is trained as a job in the API (``train_video``, queued by ``api.videos``): Brush is told what
+``video_tuning`` says, sized for the keyframes of a phone video and for a card that the depth models share; it gives way to
+a video that is dropped (``Preempted``) and starts again after it, since Brush has nothing to resume from.
 """
 
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import shutil
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
 
+from ..imagined import Preempted
 from ..training import Run
 from ..vault import Vault, read_json
 from . import brush, dataset, export
 
+log = logging.getLogger("daycube.splat")
 CAMERA_EVERY = 3  # frames between camera poses kept for the viewer ...
 CAMERA_DENSE_PER_S = 10  # ... of a capture with at least this many frames a second; a sparser one keeps every frame
+
+# What Brush is told for a depth model's scan of a plain video: 6 to 120 keyframes (``videoscan.run.FEWEST``, ``MOST``) of a
+# 20 to 60 s phone video, trained on the RTX 5070's 12 GB while the depth models keep about 3 GB of it (``imagined.job``). The
+# LiDAR scans' own settings (``brush.train``'s defaults: 30,000 steps, 1440 px, SH degree 3, 4 M splats, every 25th frame
+# held out) were measured on 420 and 1,260 frames of a 165 m forest track (docs/splat.md); a video scan has a tenth of the
+# frames and no first-hand measurement yet: the first run on the PC (``apps/desktop/scripts/video-test.ps1``) gives one, in
+# the held-out PSNR at every 1,500th step (``brush.log``).
+# Steps: half of Brush's 30,000. The 3D Gaussian splatting paper trains scenes of some 100 to 300 images for 30,000 steps,
+# 100 to 300 passes over each image; 15,000 steps over 57 to 120 keyframes is 260 to 125 passes, the same range. The forest
+# run's held-out PSNR was highest at step 9,000 of its 30,000 and fell after it (the frames were learned by heart), and a
+# scan with fewer frames overfits sooner.
+VIDEO_STEPS = 15_000
+# Splats stop growing at this share of the steps: Brush's own default is step 15,000 of its 30,000 (``--growth-stop-iter``), and
+# the rest of the run refines the splats it has.
+VIDEO_GROWTH_STOP = 0.5
+# The long side of the frames Brush trains on, at most: that of a portrait phone video (720 x 960) and of a 1280 x 720 one
+# at three quarters. A 1080p video's frames (1440 x 810 in the training set, ``dataset.build``) are trained at 960 x 540. A
+# step renders about 0.44 of the pixels the 1440 px setting does, so a step is cheaper, and the splats it needs are fewer.
+VIDEO_MAX_RESOLUTION = 960
+# SH degree 1: four coefficients a colour channel, 12 numbers a splat where degree 3 has 48 (23 numbers in all against 59). The
+# viewer's ``.splat`` keeps only the base colour (``export``), so what higher degrees fit is not shown, yet it is what Brush's
+# held-out PSNR counts; and 57 views hold too little to fit them.
+VIDEO_SH_DEGREE = 1
+# At most 2 M splats, half of the LiDAR setting's 4 M. A splat's parameters (23 numbers at degree 1), their gradients and
+# Adam's two moments are 23 x 4 x 4 = 368 bytes: 0.75 GB at 2 M, beside the render buffers, inside the 9 GB the depth models
+# leave. 57 to 120 keyframes at up to 0.7 MP are 39 to 83 MP of training pixels: 20 to 40 pixels a splat. The viewer's
+# ``.splat`` takes 3 M at most (``export.splat_from_gaussians``).
+VIDEO_MAX_SPLATS = 2_000_000
+# Held-out frames, by Brush's ``--eval-split-every n``: the frames whose index is a multiple of n, the first among them.
+EVAL_VIEWS = 5  # at least this many are held out of a scan of 21 keyframes or more (a 57-keyframe scan holds out 6) ...
+# ... and never more than every fifth frame (``ceil(frames / 5)``): a scan of 6 keyframes trains on 4
+EVAL_LEAST_EVERY = 5
+
+
+def eval_every(frames: int) -> int:
+    """Brush's ``--eval-split-every`` for a scan of ``frames`` keyframes: ``EVAL_VIEWS`` of them held out, at most one in
+    ``EVAL_LEAST_EVERY``. 57 keyframes: every 11th, 6 held out; 120: every 24th, 5."""
+    return max(EVAL_LEAST_EVERY, frames // EVAL_VIEWS)
+
+
+@dataclass(frozen=True)
+class Tuning:
+    """What Brush is told (``brush.train``'s keywords), for a scan of ``frames`` frames of at most ``size`` px on the long side."""
+
+    steps: int
+    max_resolution: int
+    sh_degree: int
+    max_splats: int
+    eval_every_n_frames: int
+    growth_stop_iter: int | None = None
+
+    def keywords(self) -> dict[str, int | None]:
+        return asdict(self)
+
+
+def video_tuning(frames: int, size: int) -> Tuning:
+    """The settings for a depth model's scan of ``frames`` keyframes whose training frames are ``size`` px on the long side."""
+    return Tuning(steps=VIDEO_STEPS, max_resolution=min(size, VIDEO_MAX_RESOLUTION), sh_degree=VIDEO_SH_DEGREE,
+                  max_splats=VIDEO_MAX_SPLATS, eval_every_n_frames=eval_every(frames),
+                  growth_stop_iter=round(VIDEO_STEPS * VIDEO_GROWTH_STOP))  # fmt: skip
 
 
 class Busy(RuntimeError):
@@ -200,7 +269,14 @@ def splat_moment(
     frames: int = 1260,
     train: bool = True,
     say: Callable[[str], None] = print,
+    tuning: Callable[[int, int], Tuning] | None = None,
+    stopped: Callable[[], bool] | None = None,
+    told: Callable[[brush.Progress], None] | None = None,
 ) -> dict:
+    """The scan's preview and, with ``train``, its trained splat. ``steps`` and the other settings are a LiDAR scan's
+    (``brush.train``'s); ``tuning(frames, size)`` gives them instead (``video_tuning``: a depth model's scan, in the job).
+    ``stopped()`` ends the training when it says so (``brush.Stopped``, the scan's status as it was); ``told(progress)``
+    hears Brush's progress."""
     moment = vault.day_path(date) / "moments" / moment_id
     if not (moment / "scene.json").is_file():
         raise SplatError(f"No moment {moment_id} on {date}")
@@ -213,11 +289,14 @@ def splat_moment(
     video = moment / scene["video"] if (moment / str(scene.get("video"))).is_file() else capture / "rgb.mp4"
     work = vault.root / "derived" / "splat" / date / moment_id
     with exclusive(work):
-        return _make(vault, moment, scene, capture, video, work, date, steps=steps, frames=frames, train=train, say=say)
+        return _make(vault, moment, scene, capture, video, work, date, steps=steps, frames=frames, train=train, say=say,
+                     tuning=tuning, stopped=stopped, told=told)  # fmt: skip
 
 
 def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, work: Path, date: str, *, steps: int,
-          frames: int, train: bool, say: Callable[[str], None]) -> dict:  # fmt: skip
+          frames: int, train: bool, say: Callable[[str], None], tuning: Callable[[int, int], Tuning] | None = None,
+          stopped: Callable[[], bool] | None = None,
+          told: Callable[[brush.Progress], None] | None = None) -> dict:  # fmt: skip
     train_dir = work / "train"
     if train_dir.exists():
         shutil.rmtree(train_dir)
@@ -262,17 +341,30 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
     splat["status"] = "training"
     write_scene(vault, moment, splat)
 
+    # A depth model's scan is trained as ``tuning`` says, and as ``video_tuning`` where the caller gave none (the CLI, a scan with
+    # ``--train``, the job alike); a LiDAR scan's as ``steps`` and Brush's own defaults.
+    if tuning is None and depth_model_capture(capture, moment):
+        tuning = video_tuning
+    plan = tuning(report["frames"], max(report["size"])) if tuning else None
+    asked = plan.keywords() if plan else {"steps": steps, "max_resolution": max(report["size"])}
+    steps = int(asked["steps"] or steps)
+    every = int(asked.get("eval_every_n_frames") or 25)  # ``brush.train``'s own default
     # The Training page follows it: each held-out evaluation and the splat count as it grows.
     run = Run(vault.root, "splat", f"3D of {moment.name}, {date}", steps_total=steps, source=f"{date}/{moment.name}",
               device=f"GPU (Brush {brush.VERSION})", metrics={"psnr_db": ("dB", "higher"), "splats": ("splats", None)})  # fmt: skip
-    progress = training_progress(run, say)
+    progress = training_progress(run, say, told)
     try:
         with run:
-            result = brush.train(train_dir, work / "export", steps=steps, max_resolution=max(report["size"]),
-                                 log=work / "brush.log", on_progress=progress)  # fmt: skip
+            result = brush.train(train_dir, work / "export", log=work / "brush.log", on_progress=progress,
+                                 stopped=stopped, **asked)  # fmt: skip
             progress(result)  # the evaluations after the last report
             run.result.update(psnr_db=result.psnr[-1][1] if result.psnr else None, ssim=result.ssim,
                               minutes=round(result.seconds / 60, 1))  # fmt: skip
+    except brush.Stopped:
+        # as it was before: the preview, or the last training
+        splat["status"] = "trained" if splat.get("trained") else "lidar"
+        write_scene(vault, moment, splat)
+        raise
     except Exception as error:
         splat["status"] = "failed"
         splat["error"] = str(error)[:2000]
@@ -288,33 +380,43 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
     walked = np.array(cameras(capture, width, height)["position"])
     trained = export.splat_from_gaussians(work / "export" / "splat.ply", out / "scene.splat", near=(path.mean(0), reach),
                                           free=walked)  # fmt: skip
+    # Brush's last evaluation, at its last step: the held-out frames' mean
+    psnr = result.psnr[-1][1] if result.psnr else None
     splat |= {
         "status": "trained",
         "trained": "splat/scene.splat",
         "splats": trained["splats"],
+        "psnr_db": psnr,  # on the frames it never saw (``training.held_out_frames`` of them)
+        "seconds": round(result.seconds, 1),  # of Brush's run
         "on_path": trained["on_path"],  # left out: they covered the walked path
         "bounds": trained["bounds"] or splat["bounds"],
         "training": {
             "trainer": f"Brush {brush.VERSION}",
             "steps": steps,
             "minutes": round(result.seconds / 60, 1),
-            "psnr_db": result.psnr[-1][1] if result.psnr else None,
+            "psnr_db": psnr,
             "ssim": result.ssim,
-            "held_out_frames": report["frames"] // 25,
-        },
+            # what Brush says it read, else what ``--eval-split-every`` makes of the frames: ceil(frames / n)
+            "held_out_frames": result.eval_views
+            if result.eval_views is not None
+            else math.ceil(report["frames"] / every),
+            "eval_every": every,
+        }
+        | {k: asked[k] for k in ("max_resolution", "sh_degree", "max_splats") if k in asked},
     }
     splat.pop("error", None)
     write_scene(vault, moment, splat)
     # The frames can be made again from the video; the trained PLY (with view-dependent colour) stays.
     shutil.rmtree(train_dir / "images", ignore_errors=True)
     say(f"Trained: {trained['splats']:,} splats in {result.seconds / 60:.0f} min"
-        + (f", PSNR {result.psnr[-1][1]:.1f} dB on held-out frames" if result.psnr else ""))  # fmt: skip
+        + (f", PSNR {psnr:.1f} dB on held-out frames" if psnr is not None else ""))  # fmt: skip
     return splat
 
 
-def training_progress(run: Run, say: Callable[[str], None]) -> Callable[[brush.Progress], None]:
+def training_progress(run: Run, say: Callable[[str], None],
+                      told: Callable[[brush.Progress], None] | None = None) -> Callable[[brush.Progress], None]:  # fmt: skip
     """What each progress report of Brush does: every held-out evaluation once and the splat count
-    into ``run``, and a line for ``say``."""
+    into ``run``, a line for ``say``, and the report itself for ``told``."""
     logged = 0  # evaluations already written
 
     def progress(p: brush.Progress) -> None:
@@ -325,8 +427,81 @@ def training_progress(run: Run, say: Callable[[str], None]) -> Callable[[brush.P
         run.log(p.step, splats=p.splats)
         psnr = f", PSNR {p.psnr[-1][1]:.1f} dB" if p.psnr else ""
         say(f"Training {p.step:,}/{p.total:,} steps, {p.splats:,} splats, {p.seconds / 60:.0f} min{psnr}")
+        if told is not None:
+            told(p)
 
     return progress
+
+
+# The job (``api.jobs``, ``api.videos``): a dropped video's scan trained in the background, on the card the depth models run on.
+PREPARING = "Preparing the pictures for training"
+TRAINING = "Training the photographic 3D, step"  # the job's message is "<TRAINING> k of N" (``Jobs.tell``): Brush's steps done of all
+FAILED = "The photographic 3D could not be trained; Brush's own messages are in brush.log in the vault's derived/splat folder"
+
+
+def wanted(moment: Path) -> bool:
+    """Whether the scan in the folder ``moment`` can be trained as a video's: a depth model's capture is kept in it (the
+    track's ``trackjob.wanted`` asks the same, and for the video) and its preview is made (``scene.json`` has a ``splat``)."""
+    try:
+        info = read_json(moment / "capture" / "capture.json")
+        scene = read_json(moment / "scene.json")
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(info, dict)
+        and info.get("by") == "depth model"
+        and (moment / "capture" / "odometry.csv").is_file()
+        and (moment / "capture" / "depth").is_dir()
+        and isinstance(scene, dict)
+        and isinstance(scene.get("splat"), dict)
+    )
+
+
+def depth_model_capture(capture: Path, moment: Path) -> bool:
+    """Whether the capture ``capture`` of the scan in the folder ``moment`` was made by a depth model (a phone video's world)
+    and not by a LiDAR: its ``capture.json`` says ``by``, beside the capture or, for one kept in the moment, in it."""
+    for folder in (capture, moment / "capture"):
+        try:
+            info = read_json(folder / "capture.json")
+        except (OSError, ValueError):
+            continue
+        if isinstance(info, dict):
+            return info.get("by") == "depth model"
+    return False
+
+
+def has_trained(moment: Path) -> bool:
+    """Whether the scan in the folder ``moment`` has its trained splat: ``scene.json`` says ``trained`` and the file is there."""
+    try:
+        entry = read_json(moment / "scene.json").get("splat")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return (
+        isinstance(entry, dict) and entry.get("status") == "trained" and (moment / str(entry.get("trained"))).is_file()
+    )
+
+
+def train_video(vault: Vault, date: str, moment_id: str, *, step: Callable[[str, int, int], None],
+                stopped: Callable[[], bool], say: Callable[[str], None] = log.info) -> dict:  # fmt: skip
+    """Train the splat of the video scan ``moment_id`` of ``date`` as ``video_tuning`` says, and write it into the moment
+    (``scene.json``'s ``splat``): the job's work. ``step`` is told ``PREPARING``, then ``TRAINING`` with Brush's steps done of
+    all; ``stopped()`` turns true while a video waits, and Brush is ended and this raises ``Preempted``: the job starts again
+    from the frames (Brush 0.3.0 has no way to go on from where it was: its ``--start-iter`` restarts the counter, not the
+    optimizer). Returns ``splats``, ``psnr_db`` (on the held-out frames), ``seconds`` (of Brush's run) and ``steps``. A
+    RuntimeError worded for a person where it cannot be trained (``SplatError``, ``Busy``, and ``FAILED`` for Brush's)."""
+    step(PREPARING, 0, 0)
+    try:
+        splat = splat_moment(vault, date, moment_id, train=True, say=say, tuning=video_tuning, stopped=stopped,
+                             told=lambda p: step(TRAINING, p.step, p.total))  # fmt: skip
+    except brush.Stopped:
+        raise Preempted from None
+    except (SplatError, Busy):
+        raise
+    except Exception as error:  # Brush's own failure (its tail is in ``scene.json`` and ``brush.log``), or the disk's
+        log.warning("%s: training failed: %s", moment_id, error)
+        raise RuntimeError(FAILED) from error
+    return {"day": date, "moment": moment_id, "splats": splat["splats"], "psnr_db": splat["psnr_db"],
+            "seconds": splat["seconds"], "steps": splat["training"]["steps"]}  # fmt: skip
 
 
 def scans(vault: Vault, date: str) -> list[str]:

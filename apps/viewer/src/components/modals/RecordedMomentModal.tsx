@@ -5,13 +5,16 @@ import { backendBridge } from '../../lib/backendBridge';
 import { meshSummary, pointsTab, splatSummary } from '../../lib/scanWording';
 import type { Stand } from '../../lib/meshStand';
 import { LIVE_STAND, MAX_FPS, historyLimitS } from '../../lib/trackPlayer';
+import { useObjectTracks } from '../../lib/useObjectTracks';
 import { useTrackIndex } from '../../lib/useTrackIndex';
+import { useSplatJob } from '../../lib/useSplatJob';
 import { useTrackJob } from '../../lib/useTrackJob';
 import { useVideoClock } from '../../lib/useVideoClock';
 import type { TrackProp } from '../live/TrackLayer';
 import { Dialog } from '../ui';
 import { CameraMap } from './CameraMap';
 import { StandButtons } from './StandButtons';
+import { SplatJobLine } from './SplatJobLine';
 import { TrackJobLine } from './TrackJobLine';
 
 /** A moment recorded on the phone and imported into the vault (a voice memo, a LiDAR scan): its
@@ -196,6 +199,9 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   const [chosenHistory, setChosenHistory] = useState<number | null>(null); // null: all the track offers
   const trackUrl = moment && moment !== 'loading' ? moment.track?.frames ?? null : null;
   const trackIndex = useTrackIndex(trackUrl);
+  // What the track found in the video (docs/live.md "Things as objects"), drawn as figures in Live: on whenever the track has any, until the person turns them off.
+  const objectTracks = useObjectTracks(trackUrl, trackIndex);
+  const [figures, setFigures] = useState(true);
 
   useEffect(() => {
     let live = true;
@@ -223,6 +229,18 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   // video) and has none yet. A LiDAR scan, a recording, and an API that does not say, are asked nothing.
   const trackable = moment !== 'loading' && moment !== null && moment.trackPossible && moment.track === null;
   const trackJob = useTrackJob(trackable ? momentId : null, date, readTrack);
+  // The splat's training job is followed the same way for a scan that is a depth model's world and not trained (or that the API says can be): a LiDAR scan is asked nothing. When it ends
+  // well the scene's splat is read again, and the view the person is on is kept: ``which`` is held as the chosen scene before the trained splat becomes the default one.
+  const whichNow = useRef<'trained' | 'lidar' | 'mesh'>('mesh');
+  const readSplat = () =>
+    backendBridge.moment(date, momentId).then((m) => {
+      if (!m) return;
+      setSource((chosen) => chosen ?? whichNow.current);
+      setMoment((now) => (now && now !== 'loading' ? { ...now, scene: { ...now.scene, splat: m.scene.splat }, splatPossible: m.splatPossible } : now));
+    });
+  const splatable =
+    moment !== 'loading' && moment !== null && (moment.splatPossible || ((moment.scene.splat as SceneSplat | undefined)?.depth_by === 'model' && !(moment.scene.splat as SceneSplat).trained));
+  const splatJob = useSplatJob(splatable ? momentId : null, date, readSplat);
   const segments = moment && moment !== 'loading' ? moment.transcript.segments : [];
   const active = segments.findIndex((s) => t >= s.start && t <= s.end);
   useEffect(() => {
@@ -270,8 +288,13 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   const mesh = isScan && scene.mesh && typeof scene.mesh === 'object' ? (scene.mesh as SceneMesh) : null;
   const showing3d = (splat !== null || mesh !== null) && (view ?? '3d') === '3d';
   const which = source ?? (splat?.trained ? 'trained' : splat ? 'lidar' : 'mesh');
+  whichNow.current = which;
   const splatUrl = splat && which !== 'mesh' ? file(which === 'trained' && splat.trained ? splat.trained : splat.lidar) : null;
   const meshUrl = mesh && which === 'mesh' ? file(mesh.file) : null;
+  // The ground as the cameras' pixels, when the scan made one (``mesh.ground.texture``): drawn under the splats or the mesh, with either.
+  const groundTexture = mesh?.ground?.texture;
+  // (``GroundLayer`` depends on the fields, not on this object, so that a new one at each render does not redraw it.)
+  const ground = groundTexture ? { ...groundTexture, colour: file(groundTexture.colour) ?? '', alpha: file(groundTexture.alpha) ?? '' } : null;
   // Who spoke (services/speech): each speaker label with its name, given here or by the same voice
   // elsewhere; S1 speaks most.
   const speech = moment.speech;
@@ -298,7 +321,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   const maxHistory = trackIndex ? historyLimitS(trackIndex.fps, trackIndex.history_s) : 0;
   const history = Math.min(chosenHistory ?? maxHistory, maxHistory);
   const track: TrackProp | undefined =
-    trackIndex && trackUrl ? { index: trackIndex, base: trackUrl, live, historyS: history, clock: videoClock } : undefined;
+    trackIndex && trackUrl ? { index: trackIndex, base: trackUrl, live, historyS: history, clock: videoClock, objects: figures ? objectTracks : null } : undefined;
   // Where the mesh view's camera stands: Live, with a track, follows from behind unless another stand was picked; the scan alone from the phone.
   const stand: Stand = picked ?? (track && live ? LIVE_STAND : 'camera');
 
@@ -350,6 +373,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                   stand={stand}
                   imagined={{ moment: meta.id, layer: moment.imagined, onMade: readImagined }}
                   track={track}
+                  ground={ground}
                   onLookAround={() => setFollowing(false)}
                   label={`The scan's surfaces: ${meshSummary(mesh!)}`}
                 />
@@ -362,12 +386,14 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                   clock={readVideo}
                   following={following}
                   track={track}
+                  ground={ground}
                   onLookAround={() => setFollowing(false)}
                   label={`The scan in 3D: ${splat ? splatSummary(splat) : ''}`}
                 />
               )}
               <div className="splat__controls">
                 {!track && trackable && <TrackJobLine track={trackJob} />}
+                {splatable && <SplatJobLine splat={splatJob} possible={moment.splatPossible} />}
                 {track && (
                   <>
                     <div className="seg seg--sm" role="group" aria-label="Layer">
@@ -392,7 +418,15 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                           />
                           {history.toFixed(1)} s
                         </label>
+                        {objectTracks && (
+                          <div className="seg seg--sm">
+                            <button type="button" className="seg__item" aria-pressed={figures} title="Figures stand in for the people and things found in the video; off shows their own pixels" onClick={() => setFigures((was) => !was)}>
+                              Figures
+                            </button>
+                          </div>
+                        )}
                         <span className="splat__badge">Live · depth estimate</span>
+                        {objectTracks && figures && <span className="splat__badge" data-testid="figures-badge">Figures mark people and things found in the video</span>}
                       </>
                     )}
                   </>

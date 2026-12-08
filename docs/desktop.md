@@ -101,7 +101,7 @@ OpenCV 4; the rest of DayCube has numpy 2 and OpenCV 5). It scans a video droppe
 ([splat](splat.md)) and gives the items their camera poses ([items](items.md)). It is about 7 GB: the
 environment about 5 GB (PyTorch for CUDA 12.8; `torch\lib` alone is 4.2 GB), the two models a scan runs
 (DA3-BASE and DA3METRIC-LARGE) 1.8 GB, measured on an RTX 5070, and the person model (RF-DETR-Seg Medium) 136 MiB
-(`PEOPLE_BYTES` in `poses.py`, the size Roboflow's server lists).
+(`PEOPLE_BYTES` in `poses.py`, the size Roboflow's server lists). Its `--fetch` also installs the trainer, Brush (the version pinned in `splat/brush.py`), so a scan is trained without a download; a failed trainer download leaves the pack installed and its scans untrained.
 - **The models are fetched at install time.** After the sync, the app runs the pack's interpreter on
   `src\services\ingest\ingest\items\poses.py --fetch`, which loads each of the app's depth models once
   (`MODELS` in that file: DA3-SMALL for the items, DA3-BASE and DA3METRIC-LARGE for scans) and so downloads

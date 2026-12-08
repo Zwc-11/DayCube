@@ -26,6 +26,12 @@ and writes ``<folder>/<name>.npz`` with ``masks`` (N, H, W; 1 where a person is,
 request, not at the start, and from the weights on disk only: a scan never downloads them (``--fetch`` does), and where they
 are missing or the package is, that request is answered with ``error`` and the depth models go on (``ingest.videoscan.people``).
 
+The same answer lists every *instance* the model found, of any class (``instance_arrays``): ``inst_picture`` (M,) the picture's
+number in the request, ``inst_class`` (M,) the model's own class name (COCO's), ``inst_score`` (M,), ``inst_masks`` (M, H, ceil(W / 8))
+the instance's mask, a bit a pixel (``numpy.packbits`` along the width), and ``inst_size`` (2,) H and W. A person is kept from
+``PEOPLE_SCORE``, any other class from ``OBJECT_SCORE``. ``masks`` is the union of the instances of class ``person``, as it was before
+instances were listed (``ingest.videoscan.objects`` places the instances in the world).
+
 ``--serve`` asks Hugging Face for nothing when both of its models are in the local cache (``cached``): it sets
 ``HF_HUB_OFFLINE=1`` before the package is imported, since a load that is not offline makes a request to the hub each
 time, with the models on disk, and waits on it. Where a model is missing (the first use) it goes online as it did, and a
@@ -35,13 +41,19 @@ load that fails offline is made again online. ``HF_HUB_OFFLINE`` set by whoever 
 model's weights (``PEOPLE_BYTES``, into ``rf_home``) with the licence notice of the two (``notice``): what the desktop app's
 ``poses`` pack does once its environment is built, so that the first scan waits for no download. A person model that
 cannot be fetched is said in a line and does not fail the fetch: scans go on without it.
+
+The same ``--fetch`` then installs the trainer Brush (``ingest/splat/brush.py``: its pinned release, SHA-256 checked, unpacked into
+the tools folder the API looks in), so that no scan's training waits for a download (a scan never downloads it). It is loaded from its
+file, since ``ingest`` is not importable in this environment; it fails the fetch no more than the person model does.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
 import importlib.metadata
+import importlib.util
 import os
 import sys
 import time
@@ -76,6 +88,12 @@ PEOPLE_BYTES = 143_024_058
 # model adds 0.1 to 4.5% of a picture, of people who are far, small or cut by the picture's edge on a look at all 57 keyframes.
 # A person left out is painted into the floor, a patch wrongly left out is a patch of the memory, so the lower one.
 PEOPLE_SCORE = 0.3
+# A thing that is not a person is kept (listed as an instance, ``instance_arrays``) when the model's score for it is at least this:
+# the package's own default threshold (``RFDETR.predict``'s ``threshold=0.5``), which Roboflow's benchmarks use. It is higher than a
+# person's because a person left out is painted into the floor, which a vehicle or a chair that is not found is not: a thing
+# listed that is not there is a model in the viewer that is not there. Not measured on a video with cars in it (the walk it
+# was measured on had people alone); the town simulation (``eval/videoscan``) scores what it gives.
+OBJECT_SCORE = 0.5
 FIELDS = {"w2c": "extrinsics", "K": "intrinsics", "depth": "depth", "conf": "conf", "sky": "sky"}  # answer: prediction
 
 
@@ -180,24 +198,88 @@ def people_weights() -> Path:
     return rf_home() / f"{PEOPLE_MODEL}.pt"
 
 
+PERSON = "person"  # the model's own name of the class whose instances are the ``masks`` (COCO's)
+
+
+def names_of(found: Any) -> list[str] | None:
+    """The class name of each instance of a picture's detections (``supervision.Detections``: its ``data["class_name"]``,
+    which the package fills), or None for a detection set that carries none (a person-only model's)."""
+    data = getattr(found, "data", None)
+    if not data or "class_name" not in data:
+        return None
+    return [str(name) for name in data["class_name"]]
+
+
+def instance_arrays(
+    per_picture: Sequence[tuple[Sequence[str], Sequence[float], Any]], size: tuple[int, int]
+) -> dict[str, Any]:
+    """The instances of every picture as the arrays the answer holds (the module's docstring): ``per_picture`` is, for each, the
+    class names, the scores and the masks (K, H, W; bool) of the K instances it has; ``size`` is the pictures' (H, W).
+    Instances are listed picture by picture, in the order the model gave them."""
+    import numpy as np
+
+    height, width = size
+    picture, names, scores, masks = [], [], [], []
+    for k, (cls, score, mask) in enumerate(per_picture):
+        picture += [k] * len(cls)
+        names += [str(c) for c in cls]
+        scores += [float(x) for x in score]
+        if len(cls):
+            masks.append(np.packbits(np.asarray(mask, bool).reshape(len(cls), height, width), axis=-1))
+    return {
+        "inst_picture": np.array(picture, np.int32), "inst_class": np.array(names, "<U32"),
+        "inst_score": np.array(scores, np.float32),
+        "inst_masks": np.concatenate(masks) if masks else np.zeros((0, height, -(-width // 8)), np.uint8),
+        "inst_size": np.array([height, width], np.int32),
+    }  # fmt: skip
+
+
 class Persons:
     """The person model as it is asked: ``net`` is an RF-DETR-Seg model, ``thresholds`` what it keeps (``ClassThresholds``:
-    people, from ``PEOPLE_SCORE`` up, and no other class)."""
+    people from ``PEOPLE_SCORE`` up, any other class from ``OBJECT_SCORE`` up)."""
 
     def __init__(self, net: Any, thresholds: Any) -> None:
         self.net, self.thresholds = net, thresholds
 
-    def masks(self, pictures: Any) -> Any:
-        """Where people are in each of ``pictures`` (N, H, W, 3; RGB bytes): uint8 (N, H, W), 1 inside any person. One picture at
-        a time: the model resizes each to its own square and its masks come back at the picture's size."""
+    def detect(self, pictures: Any) -> list[Any]:
+        """The model's detections of each of ``pictures`` (N, H, W, 3; RGB bytes), one picture at a time: the model resizes each
+        to its own square and its masks come back at the picture's size."""
+        return [self.net.predict(p, threshold=self.thresholds, include_source_image=False) for p in pictures]
+
+    @staticmethod
+    def instances(found: Any) -> tuple[list[str], list[float], Any]:
+        """One picture's detections as (class names, scores, masks (K, H, W)): none for a picture the model found nothing in. A
+        detection set without class names is the person model's alone: its instances are people."""
         import numpy as np
 
-        out = np.zeros(pictures.shape[:3], np.uint8)
-        for k, picture in enumerate(pictures):
-            found = self.net.predict(picture, threshold=self.thresholds, include_source_image=False)
-            if found.mask is not None and len(found.mask):
-                out[k] = np.asarray(found.mask).any(axis=0)
+        if found.mask is None or not len(found.mask):
+            return [], [], np.zeros((0, 0, 0), bool)
+        names = names_of(found) or [PERSON] * len(found.mask)
+        score = getattr(found, "confidence", None)
+        return names, [1.0] * len(names) if score is None else [float(x) for x in score], np.asarray(found.mask, bool)
+
+    def masks(self, pictures: Any) -> Any:
+        """Where people are in each of ``pictures`` (N, H, W, 3; RGB bytes): uint8 (N, H, W), 1 inside any person."""
+        return self.union(self.detect(pictures), pictures.shape[:3])
+
+    def union(self, detected: list[Any], shape: Any) -> Any:
+        """The people of ``detected`` (``detect``'s answer) as uint8 for pictures of ``shape`` (N, H, W): 1 inside any instance
+        of class ``person``."""
+        import numpy as np
+
+        out = np.zeros(shape, np.uint8)
+        for k, found in enumerate(detected):
+            names, _, masks = self.instances(found)
+            people = [i for i, name in enumerate(names) if name == PERSON]
+            if people:
+                out[k] = masks[people].any(axis=0)
         return out
+
+    def answer(self, pictures: Any) -> dict[str, Any]:
+        """``masks`` (the people's union) and the instances of every class, from one pass of the model over ``pictures``."""
+        detected = self.detect(pictures)
+        listed = [self.instances(found) for found in detected]
+        return {"masks": self.union(detected, pictures.shape[:3]), **instance_arrays(listed, pictures.shape[1:3])}
 
 
 def load_people(device: str) -> Persons:
@@ -211,15 +293,15 @@ def load_people(device: str) -> Persons:
     from rfdetr import ClassThresholds, RFDETRSegMedium
 
     net = RFDETRSegMedium(pretrain_weights=str(weights), device=device)
-    return Persons(net, ClassThresholds({"person": PEOPLE_SCORE}, default=float("inf")))
+    return Persons(net, ClassThresholds({PERSON: PEOPLE_SCORE}, default=OBJECT_SCORE))
 
 
 def people_answer(model: Persons, file: Path) -> None:
-    """The person model's masks for the pictures in ``file`` (``.npy``), written beside it as ``.npz`` (the module's docstring)."""
+    """The person model's answer for the pictures in ``file`` (``.npy``), written beside it as ``.npz`` (the module's docstring)."""
     import numpy as np
 
     np.savez(
-        file.with_suffix(".npz"), masks=model.masks(np.load(file)), model=np.array(PEOPLE_MODEL),
+        file.with_suffix(".npz"), **model.answer(np.load(file)), model=np.array(PEOPLE_MODEL),
         version=np.array(importlib.metadata.version("rfdetr")), score=np.array(PEOPLE_SCORE),
     )  # fmt: skip
 
@@ -336,10 +418,46 @@ def fetch_people() -> None:
     )
 
 
+def load_brush() -> Any:
+    """``ingest/splat/brush.py``, which imports nothing outside the standard library. This file runs in the poses environment,
+    where ``ingest`` is not a package that can be imported, so the module is loaded from its file, two folders up; where ``ingest``
+    can be imported (the tests, a checkout's own interpreter) the module that is imported is the one used."""
+    try:
+        return importlib.import_module("ingest.splat.brush")
+    except ImportError:
+        pass
+    path = Path(__file__).resolve().parents[1] / "splat" / "brush.py"
+    spec = importlib.util.spec_from_file_location("daycube_brush", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"{path} cannot be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # its dataclasses look their module up here
+    spec.loader.exec_module(module)
+    return module
+
+
+def fetch_brush() -> None:
+    """Download and check Brush (``brush.install``) and say so in one line on stdout. A failure is one line on stderr and nothing
+    more: a scan without the trainer keeps its point preview, and is not worth a pack that does not install. No GPU."""
+    started = time.monotonic()
+    try:
+        brush = load_brush()
+        exe = brush.install(say=lambda line: print(line, file=sys.stderr))
+        size = exe.stat().st_size
+    except Exception as error:
+        print(
+            f"brush: not fetched, scans keep their point preview until it is ({type(error).__name__}: {error})",
+            file=sys.stderr,
+        )
+        return
+    print(f"brush {brush.VERSION}: ready ({time.monotonic() - started:.1f} s, {size / 1e6:.0f} MB, {exe})", flush=True)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--fetch"]:
         fetch()
         fetch_people()
+        fetch_brush()
     elif sys.argv[1:2] == ["--serve"]:
         parser = argparse.ArgumentParser(prog="poses.py --serve")
         parser.add_argument("folder", type=Path)

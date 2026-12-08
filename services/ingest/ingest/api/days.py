@@ -36,13 +36,17 @@ MEDIA_TYPES = {
     ".bin": "application/octet-stream",  # imagined/points.bin (``ingest.imagined.lift``)
     ".f16": "application/octet-stream",  # track/<key>.f16 and .u8 (``videoscan.track``): bytes the viewer decodes itself
     ".u8": "application/octet-stream",
-    ".json": "application/json",  # only a track's index (``TRACK_INDEX``)
+    ".json": "application/json",  # only a track's index and its objects (``TRACK_INDEX``)
 }
 MESH_FRAMES = 120  # frames of a mesh's index sent with the moment at most (``splat.frames.MOST`` are written)
 SAFE_ID = re.compile(r"[A-Za-z0-9_-]+")
 SAFE_FILE = re.compile(r"[A-Za-z0-9_-]+\.json")
 TRACK_FRAMES = "track/frames.json"  # ``videoscan.trackjob.FRAMES``, which loads numpy: the API's start does not (a test holds them equal)
-TRACK_INDEX = re.compile(rf"moments/{SAFE_ID.pattern}/{re.escape(TRACK_FRAMES)}")  # the one .json file the route serves
+TRACK_OBJECTS = (
+    "track/objects.json"  # ``videoscan.objects.FILE_OBJECTS`` in the track's folder (a test holds them equal, too)
+)
+# The two .json files the route serves: the track's index and the things in it (the viewer reads them; the others are records)
+TRACK_INDEX = re.compile(rf"moments/{SAFE_ID.pattern}/(?:{re.escape(TRACK_FRAMES)}|{re.escape(TRACK_OBJECTS)})")
 
 
 class EventsRequest(RequestModel):
@@ -157,8 +161,9 @@ def track(path: Path, scene: Any) -> Record | None:
     """The moment's track (``videoscan.trackjob``) as the viewer takes it: the name of its index in the moment's folder
     (``frames``; the client makes it the URL of ``asset``, as for ``imagined``), its ``fps``, ``count`` of frames,
     ``movers_share``, ``seconds`` it took and ``device``, and ``video``: the name of the dropped video kept beside it
-    (``videoscan.original``), which the viewer plays as the track's clock, or None when that file is gone. None for a
-    moment with no track, one whose index does not parse or does not hold ``count`` frames."""
+    (``videoscan.original``), which the viewer plays as the track's clock, or None when that file is gone; and, where the
+    track has its things (``track/objects.json``, ``videoscan.objects``), how many ``objects`` and how many of them ``people``.
+    None for a moment with no track, one whose index does not parse or does not hold ``count`` frames."""
     entry = scene.get("track") if isinstance(scene, dict) else None
     with suppress(ValueError, KeyError, TypeError, OSError, AttributeError):
         if entry["frames"] != TRACK_FRAMES:
@@ -171,7 +176,7 @@ def track(path: Path, scene: Any) -> Record | None:
             "frames": entry["frames"], "fps": entry["fps"], "count": entry["count"], "movers_share": entry.get("movers_share"),
             "seconds": entry.get("seconds"), "device": entry.get("device"),
             "video": kept.name if kept is not None and kept.name == entry.get("video") else None,
-        }  # fmt: skip
+        } | {k: entry[k] for k in ("objects", "people") if isinstance(entry.get(k), int)}  # fmt: skip
     return None
 
 
@@ -185,8 +190,17 @@ def track_possible(path: Path) -> bool:
     return trackjob.wanted(path)
 
 
+def splat_possible(vault: Any, depth: Any, date: str, moment_id: str) -> bool:
+    """Whether the scan can be trained now, as ``POST /moment/{id}/splat`` would accept it: exactly where ``splat_blocked`` says
+    nothing. It reads the depth models' present state (``Depth.status``) and starts or loads nothing, so models that are not
+    loaded read as no GPU; a few stats, two small JSON reads and a look for the trainer's file."""
+    from . import videos  # the training's code loads with the first moment asked, not with the API's start
+
+    return videos.splat_blocked(vault, depth, date, moment_id) is None
+
+
 @router.get("/moment/{moment_id}")
-def moment(moment_id: str, vault: TheVault, date: str = Query(...)) -> Record:
+def moment(moment_id: str, vault: TheVault, depth: TheDepth, date: str = Query(...)) -> Record:
     if not SAFE_ID.fullmatch(moment_id):
         raise ValueError("Invalid moment id")
     path = vault.day_path(date) / "moments" / moment_id
@@ -216,6 +230,9 @@ def moment(moment_id: str, vault: TheVault, date: str = Query(...)) -> Record:
     # Whether a track can be made for the scan, now or again (a depth model's capture and its kept video): the viewer then offers to
     # make it where there is none and no job of the API's memory says why (it has restarted). A few stats and one small JSON read.
     out["track_possible"] = track_possible(path)
+    # Whether the scan can be trained now (``POST /moment/{id}/splat``): the viewer offers the training where it is true and the
+    # moment is not trained, as the API's jobs are in its memory and nothing queues the training again at a start.
+    out["splat_possible"] = splat_possible(vault, depth, date, moment_id)
     # A recording's speech (services/speech): per turn its emotion and fillers, sound events,
     # and whose voice each speaker is.
     if (path / "speech.json").is_file():

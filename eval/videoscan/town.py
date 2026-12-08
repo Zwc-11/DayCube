@@ -7,7 +7,7 @@ video a phone would record, and what a camera behind and above that phone would 
 with every camera's exact pose and the true depth of every picture. It is the answer key for ``behind.py``, which
 scores how a video scan (``daycube scan-video``, docs/splat.md) looks from there.
 
-    uv run --script eval/videoscan/town.py OUT [--only phone|behind|above] [--frames A:B] [--samples N]
+    uv run --script eval/videoscan/town.py OUT [--only phone|behind|above] [--frames A:B] [--samples N] [--empty]
 
 The script declares its own dependencies (Blender as a Python module, OpenEXR), so nothing is added to the
 project's environments; ``ffmpeg`` must be on the PATH. The square, the walk and the cameras are fixed (one seed,
@@ -20,14 +20,22 @@ one set of sizes and times), so every run draws the same pictures. It writes:
 - ``NNNN.npy`` beside each picture: its depth, float32 metres along the camera's forward, 0 where there is
   only sky.
 - ``OUT/poses.json``: every camera's position, forward and up (metres, +z up) and its horizontal field of view.
+- ``OUT/walkers.json``: the answer key for ``objects.py`` (``walkers.py``): at each of the phone's 100 moments, the phone's camera, its
+  holder's foot and heading, and every figure's true foot, height, heading and speed.
+
+Five people and two parked cars are in the square (``walkers.py``): one walks just ahead of the phone, two cross its path, one goes round
+in an arc, one stands still. They are built of boxes (the proportions of an adult; they swing legs and arms as they walk) and move
+between pictures. ``--empty`` leaves them out, the square the numbers of docs/splat.md were measured on.
 
 ``--only`` renders one of the three sets, ``--frames A:B`` a slice of a set's frames (``--only phone --frames
 0:1 --samples 2`` is a smoke test of a few seconds), ``--samples N`` sets the path tracer's samples a pixel
 (16, then denoised). A picture whose ``.png`` exists is not rendered again, so an interrupted run resumes.
 
-On 2 processor cores, at the default 16 samples, a phone picture takes 7.5 s and a view 12.7 s: the whole walk, about 30 minutes. Blender
-writes each picture as one EXR file with a part for every pass (the picture, its depth, the picture before
-denoising); ``convert`` reads the first two and removes the file.
+On 2 processor cores, at the default 16 samples, a phone picture takes 7.5 s and a view 12.7 s: the whole walk, about 30 minutes. The
+figures cost almost nothing: three phone pictures (frames 40 to 42) took 6.8 s each with them and 6.5 s each
+with ``--empty``, two views (frames 20 and 21) 12.2 s, so the walk with them is about 27 minutes (100 x 6.8 s + 76 x 12.2 s). Blender writes each
+picture as one EXR file with a part for every pass (the picture, its depth, the picture before denoising); ``convert`` reads the
+first two and removes the file.
 """
 
 from __future__ import annotations
@@ -52,10 +60,9 @@ from mathutils import Matrix, Vector
 import numpy as np
 import OpenEXR
 from PIL import Image
+from walkers import CARS, PHONE_HFOV_DEG, PHONE_SIZE, RATE, SECONDS, WALKERS, parts, phone, snapshot, walk
 
 SEED = 7  # of the shake in the tree crowns, the only randomness in the scene
-SECONDS, RATE = 20.0, 5  # a 20 s walk filmed at 5 frames a second
-SPEED, EYE = 1.2, 1.5  # metres a second, and how high the phone is held
 VIEW_TIMES = [1.0 + 0.5 * k for k in range(38)]  # when the cameras behind and above look, seconds into the walk
 
 Point = Sequence[float] | np.ndarray
@@ -68,7 +75,7 @@ class Lens(NamedTuple):
     hfov: float  # horizontal field of view, radians
 
 
-PHONE = Lens((640, 360), math.radians(69.4))
+PHONE = Lens(PHONE_SIZE, math.radians(PHONE_HFOV_DEG))
 VIEW = Lens((832, 480), 2 * math.atan(math.tan(math.radians(60.0) / 2) * 832 / 480))  # 60 degrees vertically
 
 
@@ -348,15 +355,19 @@ def furniture(m: Palette, rng: np.random.Generator) -> None:
         box(f"plants{k}", (x, y, 0.72), (1.5, 0.6, 0.25), m["leaf"])
 
 
-def build_scene() -> None:
+def build_scene(figures: bool = True) -> Figures | None:
     """The square (paving, road, six buildings, a truck, a car and street furniture), a sun for shadows and a
-    plain sky."""
+    plain sky; and, unless ``figures`` is false, two parked cars and the people (returned: ``Figures.pose`` moves them)."""
     m = palette()
     streets(m)
     houses(m)
     truck(m)
     car(m)
     furniture(m, np.random.default_rng(SEED))
+    walking = None
+    if figures:
+        parked(m)
+        walking = Figures()
     scene = bpy.context.scene
     scene.world = bpy.data.worlds.new("sky")
     scene.world.use_nodes = True
@@ -368,36 +379,67 @@ def build_scene() -> None:
     sun.data.angle = math.radians(1.5)
     sun.rotation_euler = (math.radians(52), 0, math.radians(-38))
     scene.collection.objects.link(sun)
+    return walking
+
+
+# ---- the people and the parked cars (``walkers.py``) -------------------------------------------------------------
+
+
+def linear(colour: Sequence[int]) -> tuple[float, float, float]:
+    """An sRGB colour (0 to 255) as the linear light a Blender shader takes."""
+    c = np.asarray(colour, float) / 255
+    low = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    return (float(low[0]), float(low[1]), float(low[2]))
+
+
+def unit_box(name: str, surface: bpy.types.Material) -> bpy.types.Object:
+    """A cube of side 1 around the origin: ``Figures.pose`` scales it to a body part's size and moves it."""
+    shape = bmesh.new()
+    bmesh.ops.create_cube(shape, size=1.0)
+    return solid(name, shape, surface)
+
+
+class Figures:
+    """The walkers: each one a set of boxes (``walkers.parts``) that ``pose`` moves to where they are at a second of the walk."""
+
+    def __init__(self) -> None:
+        shades: dict[tuple[int, int, int], bpy.types.Material] = {}
+        self.bodies = []
+        for walker in WALKERS:
+            boxes = []
+            for k, (_, _, colour) in enumerate(parts(walker, 0.0)):
+                if colour not in shades:
+                    shades[colour] = material(f"shade{len(shades)}", linear(colour), speckle=0.06)
+                boxes.append(unit_box(f"{walker.name}{k}", shades[colour]))
+            self.bodies.append((walker, boxes))
+
+    def pose(self, t: float) -> None:
+        for walker, boxes in self.bodies:
+            heading = walker.at(t)["heading"]
+            turn = math.atan2(heading[1], heading[0])  # type: ignore[index]
+            for (centre, size, _), box in zip(parts(walker, t), boxes, strict=True):
+                box.location, box.scale, box.rotation_euler = Vector(centre), Vector(size), (0.0, 0.0, turn)
+
+
+def parked(m: Palette) -> None:
+    """``walkers.CARS``: a body, a cabin and four wheels each, as ``tests/walker_town.py`` casts rays at them."""
+    for car in CARS:
+        paint = material(f"{car.name}paint", linear(car.colour), rough=0.4)
+        turn = math.atan2(car.heading[1], car.heading[0])
+        base = np.array([*car.centre, 0.0])
+        h = np.array([math.cos(turn), math.sin(turn), 0.0])
+        left = np.array([-h[1], h[0], 0.0])
+        roof = car.height - 0.94  # the cabin stands on a body whose top is 0.94 m up
+        box(f"{car.name}body", base + (0, 0, 0.62), (car.length, car.width, 0.64), paint, turn)
+        box(f"{car.name}cabin", base - h * 0.05 * car.length + (0, 0, 0.94 + roof / 2),
+            (car.length * 0.5, car.width * 0.85, roof), m["glass"], turn)  # fmt: skip
+        for a in (-1, 1):
+            for b in (-1, 1):
+                at = base + h * a * car.length * 0.3 + left * b * (car.width / 2 - 0.125) + (0, 0, 0.3)
+                box(f"{car.name}wheel{a}{b}", at, (0.62, 0.25, 0.6), m["dark"], turn)
 
 
 # ---- the walk and the cameras -----------------------------------------------------------------------------------
-
-
-def walk(t: float) -> tuple[np.ndarray, np.ndarray]:
-    """Where the walker is and is heading at time ``t``, without the hand's shake: +x across the square, a slow
-    S-curve, a turn at the end. The point is the phone's height above the ground; the heading is a unit vector."""
-    x = -4 + SPEED * t
-    y = -0.6 + 1.1 * math.sin(2 * math.pi * t / 17.0) + 0.04 * max(0.0, t - 14) ** 2
-    dy = 1.1 * 2 * math.pi / 17.0 * math.cos(2 * math.pi * t / 17.0) + 0.08 * max(0.0, t - 14)
-    heading = np.array([SPEED, dy, 0.0])
-    return np.array([x, y, EYE]), heading / np.linalg.norm(heading)
-
-
-def phone(t: float) -> tuple[np.ndarray, np.ndarray]:
-    """The phone itself: the walk with step bounce, sway and the hand's tremor, looking a little down and toward
-    things."""
-    p, h = walk(t)
-    side = np.array([-h[1], h[0], 0.0])
-    p = p + np.array([0, 0, 0.02 * math.sin(2 * math.pi * 1.9 * t)]) + side * 0.02 * math.sin(2 * math.pi * 0.95 * t)
-    yaw = math.radians(
-        10 * math.sin(2 * math.pi * t / 9.0)
-        + 0.6 * math.sin(2 * math.pi * 3.1 * t)
-        + 0.3 * math.sin(2 * math.pi * 7.3 * t + 1)
-    )
-    pitch = math.radians(-7 + 0.4 * math.sin(2 * math.pi * 2.7 * t + 2))
-    f = math.cos(yaw) * h + math.sin(yaw) * side
-    f = math.cos(pitch) * f + math.sin(pitch) * np.array([0, 0, 1.0])
-    return p, f / np.linalg.norm(f)
 
 
 def behind(t: float) -> tuple[np.ndarray, np.ndarray]:
@@ -454,6 +496,17 @@ def write_poses(scene: bpy.types.Scene, out: Path) -> None:
         sets[name] = {"size": lens.size, "hfov": lens.hfov, "frames": frames}
     note = "metres; cameras look along forward; depth in the files is distance along forward"
     (out / "poses.json").write_text(json.dumps({"up": [0, 0, 1], "note": note, **sets}))
+
+
+def write_walkers(out: Path) -> None:
+    """``walkers.json``: the answer key for ``objects.py`` at each of the phone's moments."""
+    note = (
+        "metres, +z up; each thing's foot is on the ground under its middle; heading is a unit vector along the ground"
+    )
+    times = SETS["phone"][2]
+    (out / "walkers.json").write_text(
+        json.dumps({"up": [0, 0, 1], "note": note, "hfov_deg": PHONE_HFOV_DEG, "frames": [snapshot(t) for t in times]})
+    )
 
 
 # ---- rendering ----------------------------------------------------------------------------------------------------
@@ -532,6 +585,7 @@ def main() -> None:
     parser.add_argument("--only", choices=list(SETS), help="render this set alone")
     parser.add_argument("--frames", help="A:B, a slice of each set's frames")
     parser.add_argument("--samples", type=int, default=16, help="path tracer samples a pixel")
+    parser.add_argument("--empty", action="store_true", help="leave out the people and the parked cars")
     args = parser.parse_args()
     chosen = [args.only] if args.only else list(SETS)
     if "phone" in chosen and not shutil.which("ffmpeg"):
@@ -539,10 +593,12 @@ def main() -> None:
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
-    build_scene()
+    figures = build_scene(not args.empty)
     film(scene, args.samples)
     args.out.mkdir(parents=True, exist_ok=True)
     write_poses(scene, args.out)
+    if figures:
+        write_walkers(args.out)
     for name in chosen:
         where, lens, times = SETS[name]
         (args.out / name).mkdir(exist_ok=True)
@@ -551,6 +607,8 @@ def main() -> None:
             if target.with_suffix(".png").exists():
                 continue
             began = time.perf_counter()
+            if figures:
+                figures.pose(times[k])
             aim(scene, *where(times[k]), lens)
             render(scene, target.with_suffix(".exr"))
             convert(target.with_suffix(".exr"))

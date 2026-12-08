@@ -1,6 +1,6 @@
 """Jobs: bring a day's search records up to date, scan a dropped video (``api.videos``), make its video play in its 3D
-(``ingest.videoscan.trackjob``), or paint what the video never saw (``ingest.imagined``), in the background; and follow
-one."""
+(``ingest.videoscan.trackjob``), train its world as a photographic splat (``ingest.splat.run``), or paint what the video
+never saw (``ingest.imagined``), in the background; and follow one."""
 
 from __future__ import annotations
 
@@ -34,17 +34,21 @@ router = APIRouter()
 MAX_JOBS = 100
 ACTIVE, FINISHED = {"queued", "running"}, {"complete", "failed"}
 Step = Callable[[str, int, int], None]  # ``step(name, done, total)``: which step a scan is at; 0 total, no count
-Work = Callable[[str, Step], Record]  # ``work(job_id, step)``: a scan, a track or a painting, telling its steps
+Work = Callable[
+    [str, Step], Record
+]  # ``work(job_id, step)``: a scan, a track, a training or a painting, telling its steps
 # ``imagine(step, stopped, preempted)``: a painting (``ingest.imagined.job``), which asks ``stopped()`` as it goes. A track
-# (``ingest.videoscan.trackjob``) is the same call.
+# (``ingest.videoscan.trackjob``) and a training (``ingest.splat.run.train_video``) are the same call.
 Imagine = Callable[[Step, Callable[[], bool], int], Record]
-# What waiting work is ranked by, the lower first: every scan goes before any track, and every track before any painting.
-# A track needs the depth models, which a painting takes off the card (``imagined.job``).
-VIDEO, TRACK, IMAGINE = 0, 1, 2
-RANK = {"video": VIDEO, "track": TRACK, "imagine": IMAGINE}
+# What waiting work is ranked by, the lower first: every scan goes before any track, every track before any training and every
+# training before any painting. A track needs the depth models, which a painting takes off the card (``imagined.job``); a
+# training needs the card, and the painting's 9.4 GB of its 12 do not fit beside Brush's.
+VIDEO, TRACK, SPLAT, IMAGINE = 0, 1, 2, 3
+RANK = {"video": VIDEO, "track": TRACK, "splat": SPLAT, "imagine": IMAGINE}
 WORDS = {  # what the log says and what the job says (a failure that is not meant for people) when work fails
     "video": ("Video scan failed", "The video could not be scanned"),
     "track": ("Track failed", "The video could not be made to play with its 3D"),
+    "splat": ("Splat training failed", "The photographic 3D could not be trained"),
     "imagine": ("Imagining failed", "What the video did not see could not be imagined"),
 }
 WAITING = "Waiting for the video that was dropped"  # a painting that gave way
@@ -159,38 +163,37 @@ class Jobs:
             self.work.put((VIDEO, next(self.order), job_id, scan))
         return job_id
 
-    def admit_imagine(self, date: str, moment: str, imagine: Imagine) -> str:
-        """The painting of what the scan ``moment`` of ``date`` never saw: the job already queued or running for the
-        moment, else a new one, which waits behind every scan. ``imagine(step, stopped, preempted)`` is the work;
-        ``stopped()`` turns true while a video waits, and the work then raises ``Preempted``: the job is queued
-        again, behind that scan, with its ``preempted`` one more. Its ``result`` is what ``imagine`` returns."""
+    def admit_moment(self, kind: str, date: str, moment: str, work: Imagine) -> str:
+        """The job of ``kind`` (``imagine``, ``track`` or ``splat``) for the scan ``moment`` of ``date``: the one already queued
+        or running for the moment, else a new one, ranked as ``RANK`` says. ``work(step, stopped, preempted)`` is the work;
+        ``stopped()`` turns true while a video waits, and the work then raises ``Preempted``: the job is queued again, behind
+        that scan, with its ``preempted`` one more. Its ``result`` is what ``work`` returns."""
         with self.lock:
             for key, job in self.jobs.items():
-                if job["kind"] == "imagine" and job["moment"] == moment and job["status"] in ACTIVE:
+                if job["kind"] == kind and job["moment"] == moment and job["status"] in ACTIVE:
                     return key
-            job_id = self.register("imagine", date, moment=moment, preempted=0)
+            job_id = self.register(kind, date, moment=moment, preempted=0)
             self.start()
         self.work.put(
-            (IMAGINE, next(self.order), job_id, lambda key, step: imagine(step, self.dropped, self.preempted(key)))
+            (RANK[kind], next(self.order), job_id, lambda key, step: work(step, self.dropped, self.preempted(key)))
         )
         return job_id
 
+    def admit_imagine(self, date: str, moment: str, imagine: Imagine) -> str:
+        """The painting of what the scan ``moment`` of ``date`` never saw (``admit_moment``): it waits behind every scan, track
+        and training."""
+        return self.admit_moment("imagine", date, moment, imagine)
+
     def admit_track(self, date: str, moment: str, track: Imagine) -> str:
-        """The track of the scan ``moment`` of ``date`` (its video playing in its 3D): the job already queued or running
-        for the moment, else a new one, which waits behind every scan and before every painting. ``track(step, stopped,
-        preempted)`` is the work, as ``admit_imagine``'s: ``stopped()`` turns true while a video waits, and the work then
-        raises ``Preempted``: the job is queued again, behind that scan, with its ``preempted`` one more. Its ``result``
-        is what ``track`` returns."""
-        with self.lock:
-            for key, job in self.jobs.items():
-                if job["kind"] == "track" and job["moment"] == moment and job["status"] in ACTIVE:
-                    return key
-            job_id = self.register("track", date, moment=moment, preempted=0)
-            self.start()
-        self.work.put(
-            (TRACK, next(self.order), job_id, lambda key, step: track(step, self.dropped, self.preempted(key)))
-        )
-        return job_id
+        """The track of the scan ``moment`` of ``date`` (its video playing in its 3D; ``admit_moment``): it waits behind every
+        scan and goes before every training and painting."""
+        return self.admit_moment("track", date, moment, track)
+
+    def admit_splat(self, date: str, moment: str, train: Imagine) -> str:
+        """The training of the scan ``moment`` of ``date`` as a photographic splat (``admit_moment``): it waits behind every scan
+        and track and goes before every painting. A training that gives way to a video begins again after it: Brush has
+        nothing to go on from."""
+        return self.admit_moment("splat", date, moment, train)
 
     def start(self) -> None:
         """The thread that does the work, one at a time, begun once (``self.lock`` held)."""
@@ -234,7 +237,7 @@ class Jobs:
                 )  # the marks count from the POST: a scan's own times are theirs less this
 
     def dropped(self) -> bool:
-        """Whether a video waits to be scanned: a painting gives way to it. One that waits for its pack does not: it is
+        """Whether a video waits to be scanned: a track, a training or a painting gives way to it. One that waits for its pack does not: it is
         not for the worker until the pack is there, and a painting that gave way to it would only start again."""
         with self.lock:
             return any(
@@ -243,12 +246,12 @@ class Jobs:
             )
 
     def preempted(self, job_id: str) -> int:
-        """How many times the track or painting ``job_id`` gave way to a video."""
+        """How many times the track, training or painting ``job_id`` gave way to a video."""
         with self.lock:
             return int(self.jobs[job_id]["preempted"])
 
     def latest(self, kind: str, moment: str) -> Record | None:
-        """The newest job of this ``kind`` for the scan ``moment`` (tracks and paintings carry one), or None."""
+        """The newest job of this ``kind`` for the scan ``moment`` (tracks, trainings and paintings carry one), or None."""
         with self.lock:
             found = next(
                 (
@@ -296,8 +299,9 @@ class Jobs:
             self.update(job_id, message=name, total=0)
 
     def run_work(self, job_id: str, work: Work) -> None:
-        """A scan, a track or a painting, to its end. A track or a painting that gives way to a video is queued again. A job that was
-        cancelled while it waited its turn (``cancel``) is not run, whether or not the registry has let it go since."""
+        """A scan, a track, a training or a painting, to its end. A track, training or painting that gives way to a video is queued
+        again. A job that was cancelled while it waited its turn (``cancel``) is not run, whether or not the registry has let it go
+        since."""
         with self.lock:
             job = self.jobs.get(job_id)
             if job is None or job["status"] != "queued":
@@ -388,7 +392,7 @@ def cancel_job(job_id: str, jobs: TheJobs) -> Record:
 
 @router.get("/jobs", response_model=None)
 def latest(kind: str, moment: str, jobs: TheJobs) -> Record | None:
-    """The newest job of this ``kind`` for the scan ``moment`` (an ``imagine`` job carries one), or null."""
+    """The newest job of this ``kind`` for the scan ``moment`` (a ``track``, ``splat`` or ``imagine`` job carries one), or null."""
     return jobs.latest(kind, moment)
 
 

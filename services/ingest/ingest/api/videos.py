@@ -2,7 +2,9 @@
 removed. The scan is a job (``api.jobs``), followed at ``GET /jobs/{id}``; what it has seen so far is at
 ``/jobs/{id}/live`` (``api.live``). Each scan leaves a line in ``vault/logs/scans.jsonl``: its timeline. The video is
 copied into its moment first (``videoscan.original``: the moment keeps it as it was recorded), and a second job, the
-track (``videoscan.trackjob``), makes it play in the world's 3D; its line in the log is its own."""
+track (``videoscan.trackjob``), makes it play in the world's 3D; its line in the log is its own. Where the depth models run on
+a GPU and the trainer is installed, a third trains the world as a photographic splat (``splat.run.train_video``), after the track
+and before any painting; its line is its own too (``kind: "splat"``)."""
 
 from __future__ import annotations
 
@@ -38,7 +40,12 @@ MAX_BYTES = 8 * 1024**3  # the most the phone receiver takes of one file
 NAME_MAX = 128  # and of a file's name
 UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 LIVE = "live"  # the folder in the copy's own that holds the scan's live view (``videoscan.live``)
-NO_MOMENT = "No such moment"  # what ``make_track`` says of a moment, or a day, that is not in the vault
+NO_MOMENT = "No such moment"  # what ``find_moment`` says of a moment, or a day, that is not in the vault
+# Why a scan is not trained (``splat_blocked``): said in the log when the scan is done, and answered by ``POST /moment/{id}/splat``.
+NO_WORLD = "This scan has no video world to train"
+TRAINED = "The photographic 3D is already trained"
+NO_GPU = "There is no GPU to train it on: the depth models do not run on one, and training on a processor is not useful"
+NO_TRAINER = "The trainer is not installed on this PC: the 3D from video pack installs it"
 SCANS = Path("logs") / "scans.jsonl"  # a line a scan: its timeline (docs/splat.md); ``api.live`` adds the viewer's
 
 
@@ -130,6 +137,7 @@ def tracked(vault: Vault, depth: Depth | None, day: str, moment: str, step: Step
         result = trackjob.make(vault, depth, day, moment, step, stopped, preempted)
         line |= {"status": "complete", "frames": result["count"], "fps": result["fps"], "seconds": result["seconds"],
                  "device": result["device"], "movers_share": result["movers_share"]}  # fmt: skip
+        line |= {k: result[k] for k in ("objects", "people") if k in result}  # the things in it, where they were made
         return result
     except Preempted:
         line = {}
@@ -140,6 +148,69 @@ def tracked(vault: Vault, depth: Depth | None, day: str, moment: str, step: Step
                 vault.append_lines(vault.root / SCANS, [line])
             except OSError:
                 log.exception("Writing %s failed", SCANS)  # the log never stops a track
+
+
+def gpu_of(depth: Depth | None) -> str | None:
+    """The card the API's depth models run on (``Depth.status``), or None for a processor, or models that are not loaded."""
+    device = depth.status()["device"] if depth is not None else None
+    return None if device in (None, "cpu") else str(device)
+
+
+def splat_blocked(vault: Vault, depth: Depth | None, day: str, moment: str) -> str | None:
+    """Why the scan ``moment`` of ``day`` is not trained now, in words for a person; None where it can be: its world is a depth
+    model's with its preview made, it is not trained yet, the depth models run on a GPU (training on a processor is not useful)
+    and the trainer is installed (``splat.brush.allowed``: a scan never downloads it)."""
+    from ..splat import brush, run  # the training's code loads with the first video, not with the API's start
+
+    folder = vault.day_path(day) / "moments" / moment
+    if not run.wanted(folder):
+        return NO_WORLD
+    if run.has_trained(folder):
+        return TRAINED
+    if gpu_of(depth) is None:
+        return NO_GPU
+    return None if brush.allowed() else NO_TRAINER
+
+
+def splat_later(vault: Vault, jobs: Jobs, depth: Depth | None, day: str, moment: str) -> str | None:
+    """Queue the training of the world ``moment`` of ``day`` as a photographic splat (``splat.run.train_video``): behind every
+    scan and track waiting and before any painting; the job already queued or running for it, if there is one. Returns the job's
+    id, or None, with one line in the log saying why (``splat_blocked``, or a registry with too many active jobs). A scan is done
+    whatever this does; ``POST /moment/{id}/splat`` asks for it again, as a training that failed is never queued again until it is
+    asked."""
+    why = splat_blocked(vault, depth, day, moment)
+    if why is not None:
+        log.info("%s is not trained: %s", moment, why)
+        return None
+    try:
+        return jobs.admit_splat(day, moment, partial(trained, vault, gpu_of(depth), day, moment))
+    except HTTPException:
+        log.warning("%s is not trained: the registry holds too many active jobs", moment)
+        return None
+
+
+def trained(vault: Vault, device: str | None, day: str, moment: str, step: Step, stopped: Callable[[], bool],
+            preempted: int) -> Record:  # fmt: skip
+    """The training job's work (``splat.run.train_video``) with its line written to ``SCANS`` whichever way it ends, except by
+    giving way to a dropped video (``Preempted``: it is queued again, and its line is the run that ends). ``device`` is the card
+    the depth models ran on when it was queued: Brush uses the card the PC has, and that one is it."""
+    from ..splat import run
+
+    line: Record = {"at": datetime.now(UTC).isoformat(), "moment": moment, "kind": "splat", "status": "failed",
+                    "preempted": preempted, "device": device}  # fmt: skip
+    try:
+        result = run.train_video(vault, day, moment, step=step, stopped=stopped, say=log_line)
+        line |= {"status": "complete"} | {k: result[k] for k in ("psnr_db", "seconds", "splats", "steps")}
+        return result | {"device": device}
+    except Preempted:
+        line = {}
+        raise
+    finally:
+        if line:
+            try:
+                vault.append_lines(vault.root / SCANS, [line])
+            except OSError:
+                log.exception("Writing %s failed", SCANS)  # the log never stops a training
 
 
 def paint_later(vault: Vault, jobs: Jobs, depth: Depth | None, day: str, moment: str) -> None:
@@ -163,6 +234,8 @@ def timed(vault: Vault, store: LifeStore, jobs: Jobs, depth: Depth | None, job_i
         capture = done["capture"]
         jobs.stamp(job_id, "complete_ms")
         track_later(vault, jobs, depth, done["day"], done["moment"])  # before the painting: it needs the models
+        # after the track, before the painting: it needs the card
+        splat_later(vault, jobs, depth, done["day"], done["moment"])
         paint_later(vault, jobs, depth, done["day"], done["moment"])
         return {"day": done["day"], "moment": done["moment"]}
     finally:
@@ -218,6 +291,20 @@ async def drop_video(
     return {"job_id": job_id}
 
 
+def find_moment(vault: Vault, date: str, moment_id: str) -> Path:
+    """The folder of the moment ``moment_id`` of ``date``, found as ``GET /moment/{id}`` does. ValueError (400) for an id that
+    is not a name in the day's folder, 404 for no such moment or day."""
+    if not SAFE_ID.fullmatch(moment_id):
+        raise ValueError("Invalid moment id")
+    try:
+        folder = vault.day_path(date) / "moments" / moment_id
+    except FileNotFoundError:
+        raise HTTPException(404, NO_MOMENT) from None
+    if not (folder / "scene.json").is_file():
+        raise HTTPException(404, NO_MOMENT)
+    return folder
+
+
 @router.post("/moment/{moment_id}/track", dependencies=AUTHORIZED, status_code=202)
 def make_track(
     moment_id: str, vault: TheVault, jobs: TheJobs, depths: TheDepths, date: Annotated[str, Query()]
@@ -230,19 +317,33 @@ def make_track(
     ``job_id``, which ``GET /jobs/{id}`` follows."""
     from ..videoscan import trackjob
 
-    if not SAFE_ID.fullmatch(moment_id):
-        raise ValueError("Invalid moment id")
-    try:
-        folder = vault.day_path(date) / "moments" / moment_id
-    except FileNotFoundError:
-        raise HTTPException(404, NO_MOMENT) from None
-    if not (folder / "scene.json").is_file():
-        raise HTTPException(404, NO_MOMENT)
+    folder = find_moment(vault, date, moment_id)
     if not trackjob.wanted(folder):
         raise HTTPException(409, "This scan has no video to play with")
     if trackjob.has_track(folder):
         raise HTTPException(409, "The track is already made")
     job_id = track_later(vault, jobs, depths.ensure(), date, moment_id)
+    if job_id is None:
+        raise HTTPException(429, "Too many active jobs")
+    return {"job_id": job_id}
+
+
+@router.post("/moment/{moment_id}/splat", dependencies=AUTHORIZED, status_code=202)
+def make_splat(
+    moment_id: str, vault: TheVault, jobs: TheJobs, depths: TheDepths, date: Annotated[str, Query()]
+) -> Record:
+    """Queue the training of a scan's photographic splat again (``splat_later``), as the track's ``POST /moment/{id}/track`` does:
+    the job already queued or running for it, if there is one, so that two askers follow one job. The moment is found as
+    ``GET /moment/{id}`` does, by its ``date``. A training that failed, or was not queued (no trainer then), is not queued
+    again by a start or by a failure: it would spend the card at each start where Brush cannot run. 404 for no such moment, 409
+    with the reason (``splat_blocked``) for a scan that is not a video's world, one that is trained, a PC with no GPU for the depth
+    models and one without the trainer. Answers the ``job_id``, which ``GET /jobs/{id}`` follows."""
+    find_moment(vault, date, moment_id)
+    depth = depths.ensure()
+    why = splat_blocked(vault, depth, date, moment_id)
+    if why is not None:
+        raise HTTPException(409, why)
+    job_id = splat_later(vault, jobs, depth, date, moment_id)
     if job_id is None:
         raise HTTPException(429, "Too many active jobs")
     return {"job_id": job_id}

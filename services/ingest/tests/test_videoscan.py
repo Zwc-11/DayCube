@@ -734,7 +734,7 @@ def test_the_pose_child_is_told_which_model_to_load(monkeypatch: pytest.MonkeyPa
     assert [(c[1], c[3]) for c in started] == [(child, models.POSES), (child, "depth-anything/DA3METRIC-LARGE")]
 
 
-def run_fetch(monkeypatch: pytest.MonkeyPatch, loaded: list[str], fails: str | None = None) -> None:
+def run_fetch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, loaded: list[str], fails: str | None = None) -> None:
     """``python poses.py --fetch`` with a stand-in for the Depth Anything 3 package (never the real one):
     the models it was asked to load go into ``loaded``, in order; the one named in ``fails`` cannot be loaded."""
 
@@ -751,6 +751,9 @@ def run_fetch(monkeypatch: pytest.MonkeyPatch, loaded: list[str], fails: str | N
     )
     monkeypatch.setitem(sys.modules, "depth_anything_3.api", sys.modules["depth_anything_3"].api)
     monkeypatch.setattr(sys, "argv", ["poses.py", "--fetch"])
+    stand_in = tmp_path / "brush_app"  # Brush is found, so ``--fetch`` downloads nothing (never the real release, here)
+    stand_in.write_bytes(b"x" * 10)
+    monkeypatch.setenv("DAYCUBE_BRUSH", str(stand_in))
     runpy.run_path(poses.__file__, run_name="__main__")
 
 
@@ -764,22 +767,25 @@ def test_every_model_the_app_runs_is_listed_once_in_the_file_that_runs_them() ->
 
 
 def test_fetch_loads_each_model_once_in_order_and_says_so(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     loaded: list[str] = []
-    run_fetch(monkeypatch, loaded)
+    run_fetch(monkeypatch, tmp_path, loaded)
     assert loaded == list(poses.MODELS)
-    lines = capsys.readouterr().out.splitlines()
+    *lines, trainer = capsys.readouterr().out.splitlines()
     assert [re.fullmatch(r"(\S+): ready \(\d+\.\d s\)", line) is not None for line in lines] == [True] * 3
     assert [line.split(":")[0] for line in lines] == list(poses.MODELS)
+    assert re.fullmatch(
+        r"brush \d+\.\d+\.\d+: ready \(\d+\.\d s, \d+ MB, .*brush_app\)", trainer
+    )  # the trainer, after them
 
 
 def test_fetch_stops_at_the_first_model_that_cannot_be_loaded_and_names_it(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     loaded: list[str] = []
     with pytest.raises(SystemExit) as stopped:
-        run_fetch(monkeypatch, loaded, fails=poses.VIDEO_MODEL)
+        run_fetch(monkeypatch, tmp_path, loaded, fails=poses.VIDEO_MODEL)
     assert stopped.value.code == 1
     assert loaded == [poses.MODEL, poses.VIDEO_MODEL]  # the third is never asked for
     seen = capsys.readouterr()

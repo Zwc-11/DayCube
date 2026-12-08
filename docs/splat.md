@@ -164,6 +164,40 @@ On 2026-10-24 (165 m, a forest track, RTX 5070, 30,000 steps, 4 M splats):
 Its log goes to `vault/derived/splat/<date>/<moment>/brush.log`. Progress is printed every few
 seconds, with steps, splats, minutes and PSNR.
 
+### A dropped video's splat, trained in the background
+
+After a scan of a dropped video, where the depth models run on a GPU and Brush is installed (`brush.allowed()`: a scan never
+downloads it; the "3D from video" pack's `poses.py --fetch` does, with its SHA-256 check), the API queues a `kind: "splat"` job for
+the moment (`api/videos.py: splat_later`, `splat/run.py: train_video`). It waits behind every scan and every track and goes before
+any painting, so the order is scan, track (with its things), splat, painting. On a processor no job is queued and one log line
+says why; `POST /moment/{id}/splat?date=` queues it again (404 no such moment, 409 with the reason for a scan that is not a video's
+world, one already trained, no GPU or no trainer, and the same job id while one is queued or running). A failed training is never
+queued again by itself.
+
+- **Steps.** The job's message is "Preparing the pictures for training", then "Training the photographic 3D, step k of N" with
+  Brush's steps. A video that is dropped ends Brush (`brush.Stopped`), and the job starts again after that scan, from the frames:
+  Brush 0.3.0's `--start-iter` only offsets the step counter, so there is nothing to go on from. The Training page shows the stopped
+  run as failed.
+- **Settings** (`splat/run.py`, each a named constant with its reason there; flags are Brush 0.3.0's own, listed in `brush.py`):
+
+  | Setting | LiDAR scan | Video scan | Why |
+  | --- | --- | --- | --- |
+  | `--total-steps` | 30,000 | 15,000 | 125 to 260 passes over 57 to 120 keyframes, as the 3DGS reference scenes get; the forest run's held-out PSNR peaked at step 9,000 |
+  | `--growth-stop-iter` | 15,000 (default) | 7,500 | the same half of the run |
+  | `--max-resolution` | 1440 | 960 | a portrait phone video's long side; 0.44 of the pixels |
+  | `--sh-degree` | 3 | 1 | the `.splat` keeps the base colour only; 57 views fit little more |
+  | `--max-splats` | 4 M | 2 M | about 0.75 GB at degree 1, inside the 9 GB the depth models leave of 12; 20 to 40 pixels a splat |
+  | `--eval-split-every` | 25 | `max(5, keyframes // 5)` | 57 keyframes: every 11th, 6 held out (the first among them); 120: every 24th, 5 |
+
+  These are not measured on a video scan; the first run on the PC measures them (held-out PSNR every 1,500 steps in `brush.log`).
+- **Time (estimate).** 15,000 steps take 730 s at the 20.5 steps a second of the forest run's first 1,800 steps, and 1,119 s at its
+  13.4 average (36 to 38 min for 30,000). The test script waits `SPLAT_WAIT_S` = 1,500 s.
+- **Result.** `scene.json`'s `splat` gets `trained`, `splats`, `psnr_db` (the held-out frames' mean at the last step), `seconds`
+  (of Brush's run) and `training` (trainer, steps, minutes, ssim, `held_out_frames`, `eval_every`, resolution, SH degree, splat cap);
+  `logs/scans.jsonl` gets a second line, `kind: "splat"`, with `status`, `preempted`, `device`, `psnr_db`, `seconds`, `splats`,
+  `steps`. The viewer reads `splat.trained` and `splat.training.minutes/psnr_db`, so a video scan opens on the trained splat as soon
+  as it is there.
+
 ## A plain video as a scan
 
     uv run daycube scan-video walk.mp4                   # the capture, its point preview and its mesh
@@ -282,7 +316,7 @@ what makes the difference (`dataset.read_source`):
   ground is what the plane is for; a box standing on the ground puts its own, nearer depth where the
   plane would be and is not paved over. A cell takes its colour from the vouching frame that looks at it most steeply, a corner
   the mean of its cells'. The plane is a prior, not a measurement: `mesh.ground` in `scene.json`
-  (`height`, `cells`, `area_m2`; null when nothing was added) says what it is, and a scanner's mesh,
+  (`height`, `cells`, `area_m2`, `texture`; null when nothing was added) says what it is, and a scanner's mesh,
   whose ground is measured, gets none. On a simulated walk with true views from behind and above (38
   each; `eval/videoscan/town.py` renders it and `eval/videoscan/behind.py` scores it) it took the
   drawn share of the picture from 44.3% to 59.7% behind and from 36.4% to 59.6% above, with PSNR on
@@ -291,6 +325,50 @@ what makes the difference (`dataset.read_source`):
   78.8% of the plane's pixels were ground, at 0.05 83.3%, at 0.15 98.3% for 8.6 points of picture where
   0.1 gave 15.5). On two real video scans with held-out frames at their recorded poses nothing got
   worse: the same PSNR, 1 to 2% more drawn.
+- **The ground's texture** (`ingest/splat/groundtex.py`, numpy and Pillow). The plane's cells are coloured one frame a
+  cell; the frames saw more. After `ground` adds its plane, every texel of it (one picture pixel across at the median ground
+  distance, weighted by area: 1.6 cm on a real walk's capture, 2.3 cm on the simulated walk; at most 4,096 a side) is projected into
+  every fused keyframe. A frame vouches when the texel is inside its picture (not within `ground.EDGE` of the edge), within
+  `reach_m`, looked at at a sine of at least `ground.GROUND_GRAZE`, the pixel is not a mover (`capture/movers/`) and not on a
+  depth edge (`join.EDGE`), the frame's pixel resolves the texel (`MAX_STRETCH` 16 texels along the look), and the frame's own
+  depth there is within the source's depth bound of the plane's distance (a wall or a person in front does not paint the floor).
+  The colour is the mean, in linear light, of the best 8 frames weighted `sine / distance**2` (the picture pixels the frame
+  spends on the texel; `WEIGHT_POWER` 1). With 4 or more frames, a frame farther than `AGREE_TOLERANCE` (0.5) from the per-channel median, in the
+  square root of linear light, is left out (S19f's rule for the viewer's mesh colours; the nearest to the median always
+  stays). A texel no frame vouches for is transparent: nothing is filled in. Written to `mesh/ground.jpg` (colour, 4:4:4,
+  quality 90, padded 8 texels past the seen ground under alpha 0) and `mesh/ground_alpha.png`, 8-bit grey: a confidence, the
+  evidence (the weights of the frames that count, summed, so few frames, far frames and a long look along the plane all lower
+  it) over `FULL_VIEWS` (4) frames' worth at the median distance and a 30 degree look (`REFERENCE_SINE` 0.5), at most 255; 0
+  where no frame saw. The viewer multiplies the quad's opacity by alpha / 255.
+  `mesh.ground.texture` in `scene.json`: `colour`, `alpha` (paths from the moment), `origin` (world metres: the near corner
+  of texel (0, 0), on the plane, in the frame of `splat/cameras.json`, +Y up), `u` = [1, 0, 0] and `v` = [0, 0, 1] (unit
+  steps along a row's columns and the rows), `texel_m`, `width`, `height`. Texel (c, r) is the square at
+  `origin + c * texel_m * u + r * texel_m * v`; row 0 is the picture's top, and seen from above (+X right) +Z is down, so it
+  is not mirrored. The quad's corners are `origin`, `+ width * texel_m * u`, `+ height * texel_m * v`. Only when `ground` added a
+  plane; a failed texture leaves the mesh and no `texture` key.
+  - **Measured** (`eval/videoscan/groundtex.py`). Simulated walk, 16 keyframes (13 fused), true views from behind and above
+    (38 each), the texture's quad drawn 2 cm over the plane, ground pixels from the truth: the share covered goes from 67.7%
+    to 72.5% behind and 62.7% to 68.8% above; dB on the drawn ground pixels 19.30 to 20.16 and 19.18 to 20.07; the texture's
+    own pixels 21.84 and 21.68 dB; 2.2% and 1.5% of its pixels are not ground in the truth (it shows through a hole in
+    something). The alpha as a confidence (a pixel counts as drawn at 50% opacity or more; the numbers above are the old
+    0/255 alpha's): `FULL_VIEWS` 4 gives 71.4%/67.3% covered, 20.14/20.06 dB on the drawn ground, the texture's own pixels
+    21.87/21.74 dB, and 1.6%/1.2% of its pixels off the ground (0.017/0.012 of its opacity); 8 gives 20.08/19.98 dB and
+    1.4%/0.9%; 16 gives 20.03/19.92 dB and 0.5%/0.4%; 0.5 to 2 change nothing. Sweep (behind dB; detail = the render's image
+    gradient over the truth's): power of the weight 0.5/1/2/4/8/best frame alone: 20.19/20.16/20.08/19.98/19.91/19.89 dB, detail
+    0.33/0.36/0.43/0.50/0.55/0.57 (the dB rewards blur; 1 kept); nearest instead of bilinear 20.08; 4 or 16 slots 20.16; median
+    off 20.17, tolerance 0.1/0.3/0.5/0.7: 20.13/20.14/20.16/20.17; stretch 2/4/8/16 limit: 19.50/19.70/19.99/20.16 (coverage
+    68.4/69.4/70.6/72.5%); the same to 0.1 dB for any texel 1 to 4 cm.
+  - **A real walk's capture** (46 fused of 57 keyframes, 26% of pixels movers): 184 m2 seen of the 1,011 x 1,365 picture at 1.6 cm; 170 kB
+    JPEG and 14 kB PNG. Where walkers stood in some frame (61.5 m2), the mesh has ground at 61% and the texture sees 70%; of the
+    24.0 m2 where the mesh has none, the texture paints 28%: most of the walkers' holes stay open, no other frame saw that
+    ground. Alpha there: 68% of the seen texels are fully opaque, 16% under half. A top-down picture of it
+    shows the radial streaks as ramps that fade out along the look, with flat steps where one frame
+    alone saw a strip and hard edges where a frame's picture ends (alpha does not fall toward a picture's border). The median against walkers the masks miss (masks not given; walker-hidden texels that
+    differ by 16 levels or more from the masked texture): median off 4.2%, tolerance 1.0 4.2%, 0.7 3.5%, 0.5 3.0%, 0.3 3.1%, 0.2
+    4.1%; it drops 0.24% of the frames where the masks are right at 0.5 (0.3: 2.3%, 0.1: 24%).
+  - **Cost**: 2.0 s for the real walk's 46 keyframes (of 57; texture only, 0.4 s more for the files), alone on the box (load under 1), where
+    it was 2.4 s before: each frame is sampled only in the 128-texel blocks that hold ground it saw (`BLOCK`), not in its box.
+    More than the 1 s target.
 - **The cameras.** `cameras.json` keeps every keyframe's camera; a capture of 10 frames a second or
   more keeps every third.
 - **The entries.** `splat` and `mesh` in `scene.json` carry `"depth_by": "model"`, which the viewer
@@ -509,6 +587,11 @@ The capture receiver (`.\capture`) makes the 3D itself, as two jobs:
   no keyboard or mouse input for 10 minutes, or between 01:00 and 07:00.
   - Training waits until Brush is installed (the first `daycube splat` installs it) or
     `DAYCUBE_SPLAT_TRAIN=1` is set. The receiver never downloads a trainer on its own.
+  - A depth model's scan (a dropped video: `splat.run.wanted`) is not queued here: the API's job
+    ([below](#a-dropped-videos-splat-trained-in-the-background)) trains it with the video's settings and gives
+    way to a new drop, which this scheduler cannot. Its mesh, items and preview stages run as for any scan. Any other
+    caller of `splat_moment` (`daycube scan-video --train`, `daycube splat`) trains a depth model's capture with the same
+    settings when it gives none; a LiDAR capture keeps `steps` and Brush's defaults.
   - A failed training is tried once more, then waits for `daycube jobs retry --stage splat_train`.
     The reason is in the moment's `scene.json` and in doctor.
 

@@ -184,6 +184,9 @@ export interface SceneSplat {
   cameras: string;
   points: number;
   splats?: number;
+  /** The trained splat's held-out picture quality (dB) and the seconds the training took, as the job wrote them. */
+  psnr_db?: number;
+  seconds?: number;
   bounds: { min: [number, number, number]; max: [number, number, number] } | null;
   training?: { trainer: string; steps: number; minutes: number; psnr_db: number | null; ssim: number | null };
   error?: string;
@@ -207,6 +210,23 @@ export interface SceneMeshGround {
   /** Square cells in the plane, two triangles each. */
   cells: number;
   area_m2: number;
+  /** The ground as the cameras' own pixels, laid on the plane (``splat/groundtex.py``); absent where none was made. */
+  texture?: SceneMeshGroundTexture | null;
+}
+
+/** The ground texture of a scan: ``colour`` (a JPEG) and ``alpha`` (a PNG, 255 where a frame saw the ground, 0 where none did), paths from the
+ *  moment's folder. Texel (column c, row r) is the square whose near corner is ``origin + c * texel_m * u + r * texel_m * v``, in the scan's
+ *  world (metres, y up); row 0 is the picture's top. ``u`` and ``v`` are unit vectors along the plane. */
+export interface SceneMeshGroundTexture {
+  colour: string;
+  alpha: string;
+  origin: [number, number, number];
+  u: [number, number, number];
+  v: [number, number, number];
+  texel_m: number;
+  /** The pictures' width and height in texels. */
+  width: number;
+  height: number;
 }
 
 /** A scan's surfaces as a mesh (scene.json ``mesh``): the scan's depth fused at its camera poses
@@ -310,6 +330,11 @@ export interface MomentTrack {
    *  track. The moment's own video (``scene.video``, ``scene.preview``) of a dropped scan is its keyframes alone (``rgb.mp4``), whose time is
    *  not the track's. Absent from a track made before the moment kept it. */
   video?: string;
+  /** How many things (people, vehicles, ...) the track found in the video, and how many of them are people (the camera holder
+   *  included): the counts of ``objects.json`` (``ObjectsFile``). Absent from a track made before objects. The file's own name is
+   *  ``TrackIndex.objects``. */
+  objects?: number;
+  people?: number;
 }
 
 /** A file of a track frame: its ``file`` name in the track's folder (a live frame's is ``name``) and its size in samples
@@ -342,6 +367,58 @@ export interface TrackIndex {
   /** How much past the viewer may show with the frame at the video's time, seconds. */
   history_s: number;
   frames: TrackFrame[];
+  /** The name of the track's objects file, beside this one (``ObjectsFile``); absent when the track has none (made before objects). */
+  objects?: string;
+}
+
+/** What an object found in the video is: ``person``, the vehicles, ``animal`` (COCO's animals) or ``other`` (any other class the
+ *  person model reports). */
+export type ObjectKind = 'person' | 'car' | 'bicycle' | 'motorcycle' | 'bus' | 'truck' | 'animal' | 'other';
+
+/** One sighting or prediction of an object: ``t`` is a track frame's time. ``foot`` is on the ground plane and ``heading`` is a unit
+ *  vector in it, both in the world of ``TrackFrame.c2w``. ``seen`` is false where the object was not found and the place is the
+ *  tracker's prediction. */
+export interface ObjectSample {
+  t: number;
+  foot: [number, number, number];
+  heading: [number, number, number];
+  /** Metres a second, along the ground. */
+  speed: number;
+  seen: boolean;
+  /** The detector's score for the sighting, from 0 to 1; absent for a prediction. */
+  score?: number | null;
+  /** Where the foot's height came from (the ground plane, the depth under it...), as the server says; the viewer does not read it. */
+  foot_from?: string;
+}
+
+/** An object of ``track/objects.json``: one thing, followed from its first sighting to its last. Sizes are medians over its seen samples,
+ *  metres. Figures stand in for it; they are not reconstructions of it. */
+export interface TrackObject {
+  id: number;
+  kind: ObjectKind;
+  /** The detector's own class name (``person``, ``suitcase``, ...). */
+  class: string;
+  /** The camera holder: one object, a ``person``, standing where the camera was. */
+  ego: boolean;
+  height_m: number;
+  width_m: number;
+  /** A vehicle's length along its heading; null for a person. */
+  length_m: number | null;
+  /** The median colour (sRGB, 0-255) of its upper and lower halves; a vehicle has ``upper`` only. Null where none was measured. */
+  colours: { upper: [number, number, number] | null; lower: [number, number, number] | null } | null;
+  samples: ObjectSample[];
+}
+
+/** ``track/objects.json`` (``TrackIndex.objects``), written by the track job: the things found in the video, as places on the
+ *  ground in the frame of ``track/frames.json``'s ``c2w`` (the scan's world, metres). ``up`` is a unit vector pointing away from the
+ *  ground in that frame; ``ground`` is the plane the feet are on. */
+export interface ObjectsFile {
+  version: number;
+  stage: 'objects';
+  fps: number;
+  up: [number, number, number];
+  ground: { point: [number, number, number]; normal: [number, number, number] };
+  objects: TrackObject[];
 }
 
 /** Where a scan's camera was every few frames (world metres, y up), for following the walk in 3D. */
@@ -593,6 +670,9 @@ export class DaycubeClient {
       /** Whether a track can be made for the scan (``track_possible``: a depth model's capture and its kept video), made or not. False from an API
        *  that does not say, so that an older one shows nothing of it. */
       trackPossible: data.track_possible === true,
+      /** Whether the scan's photographic splat can be trained now (``splat_possible``: a depth model's world, not trained, the depth models on a GPU, the trainer installed), trained or not
+       *  made. False from an API that does not say, so that an older one shows nothing of it. */
+      splatPossible: data.splat_possible === true,
       speech: (data.speech ?? null) as MomentSpeech | null,
     };
   }
@@ -660,6 +740,11 @@ export class DaycubeClient {
    *  scan has no video to make it from, or that its track is made. Needs the vault token. */
   retryTrack(momentId: string, date: string) {
     return this.request(`/moment/${encodeURIComponent(momentId)}/track?${new URLSearchParams({ date })}`, { method: 'POST' }) as Promise<{ job_id: string }>;
+  }
+  /** Queue the training of a scan's photographic splat (`POST /moment/{id}/splat?date=`), or answer the job already queued or running for it. A 409's `detail` says in words why it cannot be
+   *  trained (already trained, no GPU, no trainer, not a video's world), a 429 that the API's registry is full. Needs the vault token. */
+  retrySplat(momentId: string, date: string) {
+    return this.request(`/moment/${encodeURIComponent(momentId)}/splat?${new URLSearchParams({ date })}`, { method: 'POST' }) as Promise<{ job_id: string }>;
   }
   /** Poll a job to its end: `onUpdate` gets each snapshot, and the last one (complete or failed) is returned. */
   async followJob(id: string, onUpdate: (job: Job) => void, signal?: AbortSignal): Promise<Job> {

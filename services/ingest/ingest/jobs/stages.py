@@ -235,6 +235,7 @@ def discover(vault: Vault, jobs: Jobs) -> list[int]:
     preview and then its training; for a recording of sound, its speech. Ids of the jobs that are
     new; a stage already run on an input (done or failed) is not queued again."""
     from ..splat.run import find_capture
+    from ..splat.run import wanted as run_wanted
 
     new = []
     for inputs, splat in scan_inputs(vault.root):
@@ -253,6 +254,10 @@ def discover(vault: Vault, jobs: Jobs) -> list[int]:
                 continue
             name = "splat_preview"
         elif splat.get("status") in ("lidar", "training"):
+            # A depth model's scan (a dropped video) is trained by the API's job (``splat.run.train_video``), which gives way to a
+            # new drop and uses the video's settings; this scheduler would train it with a LiDAR scan's (30,000 steps, full size).
+            if run_wanted(moment):
+                continue
             name = "splat_train"
         else:
             continue
