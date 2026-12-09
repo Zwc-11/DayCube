@@ -12,13 +12,14 @@ import subprocess
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
+from unittest import mock
 
 import moving_room as hall
 import numpy as np
 import pytest
 import walker_town as wt
 from ingest.config import PROJECT_ROOT
-from ingest.videoscan import objects, run, track
+from ingest.videoscan import keyframes, objects, run, track
 
 sys.path.insert(0, str(PROJECT_ROOT / "eval/videoscan"))
 
@@ -55,13 +56,30 @@ class Crowd:
     truth: list  # (t, the town's things at t), for every frame of the track
 
 
-def crowd_walk(folder: Path, fps: int) -> Crowd:
+def crowd_walk(folder: Path, fps: int, keyframes_s: list[float] | None = None) -> Crowd:
     close = wt.walkers.Walker("close", 1.72, wt.close_by(), (90, 90, 160), (40, 40, 40))
     with wt.scene(people=[*wt.crowd(), close], cars=[]):
         town = wt.make_town(SECONDS)
         hall.encode(town.frames, folder / "walk.mp4")
         models = hall.Models(town)
-        run.convert(folder / "walk.mp4", folder / "capture", see=models.see, metric=models.metric, say=lambda _: None)
+        with mock.patch.object(
+            keyframes,
+            "pick",
+            wraps=keyframes.pick,
+            **(
+                {"side_effect": lambda *_: np.array([round(t * run.SCAN_FPS) for t in keyframes_s])}
+                if keyframes_s
+                else {}
+            ),
+        ):
+            run.convert(
+                folder / "walk.mp4", folder / "capture", see=models.see, metric=models.metric, say=lambda _: None
+            )
+        if keyframes_s:  # the scan really had the keyframes that were asked for
+            seconds = [
+                float(row.split(",")[0]) for row in (folder / "capture/odometry.csv").read_text().splitlines()[1:]
+            ]
+            assert seconds == pytest.approx(keyframes_s)
         track.build(
             folder / "capture", folder / "walk.mp4", folder / "track", see=models.see, fps=fps, say=lambda _: None
         )
@@ -162,9 +180,17 @@ def require(ok: bool, c: Crowd, label: str) -> None:
         pytest.fail(diagnosis(c, label), pytrace=False)
 
 
-@pytest.fixture(scope="module")
-def fast(tmp_path_factory: pytest.TempPathFactory) -> Crowd:
-    return crowd_walk(tmp_path_factory.mktemp("crowd10"), 10)
+# The keyframes (seconds) that a CI runner with FFmpeg 8.0.1 picked for this walk's video (this box's FFmpeg 6.1.1 picks 0.2, 0.9, 2.0,
+# 3.2, 3.8, 4.6, 5.8, 6.4, 8.0, 8.7, 9.8, 10.6, 11.7): the colour conversion differs a little, and so do the keyframes, and with them
+# the scan's windows and the depth of every picture between them. With these the last windows' depth is 1.6 and 2.3 times too small.
+RUNNER_KEYFRAMES_S = [0.2, 0.9, 2.0, 3.4, 4.2, 5.0, 5.8, 6.6, 8.1, 9.1, 10.1, 10.9, 11.7]
+
+
+@pytest.fixture(scope="module", params=["this box's keyframes", "a CI runner's keyframes"])
+def fast(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Crowd:
+    return crowd_walk(
+        tmp_path_factory.mktemp("crowd10"), 10, RUNNER_KEYFRAMES_S if request.param.startswith("a CI") else None
+    )
 
 
 @pytest.fixture(scope="module")

@@ -458,8 +458,11 @@ a chi-square on the estimates less one degrees of freedom), the one furthest fro
 
 **The depth's scale, per frame** (`depth_scale`). A depth model's metric scale is a guess for each picture: on a real walk the ratio of the floor's
 depth the plane and the camera's height give to what the depth map holds at the floor pixels went from 0.94 to 1.42 between frames (standard
-deviation 0.15). It is read from the floor pixels that no mask covers, as a median, and used when it lies in `SCALE_RATIO` (0.5 to 2) and at
-least `FLOOR_SHARE` (20%) of the cells the plane says are floor are such pixels. Where it cannot be read the depth keeps `DEPTH_RAW_SD`.
+deviation 0.15). It is read from the floor pixels that no mask covers: the scale that the densest stretch of their ratios (`OCC_REL` wide) agrees
+on, used when at least `FLOOR_SHARE` (20%) of the cells the plane says are floor agree on it. **No range of scales is assumed**: an earlier
+version accepted only 0.5 to 2, and a stand-in scan whose last windows were laid on the world with the wrong depth scale (the ratio was 1.0,
+1.5, 1.64 and 2.2 to 2.35 in turn) had its last second left uncorrected, and every person there was placed 1.2 to 1.8 m short, at a claimed
+error of 0.2 to 0.4 m. Where it cannot be read the depth keeps `DEPTH_RAW_SD`.
 
 **Births** (`as_place`, `follow.Tracker`). A place starts a track only when its mask is whole and its fused `range_sd` is at most
 `BIRTH_SD_M` (a person's shoulder width, about 0.44 m). A cut instance may *continue* a track (it is matched like any other) but never starts one:
@@ -527,7 +530,7 @@ figure is the camera's height over what holding it at the eyes would mean.
 | `CONSISTENCY_CHI2` | 10.83, 13.82 | the 99.9th percentile of a chi-square on 1 and 2 degrees of freedom |
 | `OCC_BAND_FRAC`, `OCC_SHARE`, `OCC_REL` | 0.01, 0.25, 3 x `DEPTH_REL_SD` (0.15) | chosen on a real walk's contact sheets and the simulated crowd; `OCC_REL` is three of the depth's relative deviations |
 | `COLOUR_SD`, `APPEARANCE_CAP` | 20, `CHI2_GATE` | the longest track of a real walk (25 sightings of one man): 24.8 upper, 17.7 lower, 15.8 whole mask per channel, rounded to 20; on the simulated crowd at 2 a second this took the id switches from 7 to 1 |
-| `SCALE_RATIO`, `FLOOR_SHARE`, `DEPTH_RAW_SD` | (0.5, 2.0), 0.2, 0.15 | the frame-to-frame depth scale of a real walk ran from 0.94 to 1.42 (sd 0.15); the other two are chosen |
+| `FLOOR_SHARE`, `DEPTH_RAW_SD` | 0.2, 0.15 | the frame-to-frame depth scale of a real walk ran from 0.94 to 1.42 (sd 0.15): `DEPTH_RAW_SD`; the share is chosen |
 | `MIN_DEPTH_CELLS`, `DEPTH_SAMPLE` | 3, 2000 | chosen: a mask's depth is read only where it has cells of its own (at a cell's edge the depth is a nearer thing's) |
 | `WALKING_MPS` | 0.4 m/s | Perry et al. 1995 |
 | `EYE_TO_STATURE`, `SHOULDER_OVER_STATURE` | 0.936, 0.259 | Drillis and Contini 1966, as Winter 2009 draws them |
@@ -558,7 +561,7 @@ phone's pictures and the holder's own. `--empty` renders the square without them
 
 - the scan's cameras are put onto the true phone path by one similarity (`tum.align`: a scale, a turn, a shift), with a point a metre above each
   camera to fix the roll about a nearly straight path;
-- each seen sample is matched, one to one in each frame, to the nearest figure of its kind within `GATE_M` (1.5 m for people, 3.0 m for
+- each seen sample is matched, one to one in each frame, to the nearest figure of its kind within `GATE_M`, and a pairing once made is kept while the two stay within `GATE_M` (`keep_frame`: identity is judged over a track's life, and a crowd all displaced the same way is a localisation error, which the foot error by range (`RANGE_BANDS_M`, 5 and 10 m) shows, and not an exchange of ids) (1.5 m for people, 3.0 m for
   vehicles); a track belongs to the figure most of its matched samples are matched to, and is **false** when fewer than `FALSE_SHARE` (0.5)
   of its seen samples are matched;
 - **foot** (cm, median and 90th percentile, people and vehicles apart), **height** (% of the figure's, one for each track), **heading**
@@ -605,11 +608,12 @@ off. Measured on 2026-12-07 with this version's code:
 
 | | n | median | 90th percentile |
 | --- | --- | --- | --- |
-| People, foot (cm) | 77 samples | 32.7 | 63.6 |
+| People, foot (cm) | 77 samples | 32.0 | 63.8 |
 | People, height (% of the true) | 5 tracks | 4.1 | |
 | People, heading while walking (degrees) | 71 samples | 2.4 | 66.9 |
-| People, speed error (m/s) | | 0.13 | 1.24 |
-| Cars, foot (cm; the middle of the car) | 15 samples | 50.2 | 132.2 |
+| People, speed error (m/s) | | 0.13 | 1.15 |
+| Cars, foot (cm; the middle of the car) | 15 samples | 50.3 | 131.9 |
+| People, foot by the figure's range: under 5 m / 5 to 10 m / over 10 m (cm) | 51 / 18 / 8 | 30.2 / 32.0 / 57.8 | 52.5 / 58.4 / 91.4 |
 | Camera holder, foot (cm) | | 21.6 | |
 
 No identity switch, no false track and none missed over 6 tracks. Recall by figure (the share of its frames in view that it is matched in):
@@ -635,7 +639,18 @@ person model run once and cached). Measured on 2026-12-07 with this version's co
 
 There is no truth for a real walk: these are counts of what is implausible, not errors.
 
+**The runner's keyframes.** On a CI runner (FFmpeg 8.0.1 against this box's 6.1.1) the colour conversion differs a little and the scan picks
+other keyframes for the same video (0.2, 0.9, 2.0, 3.4, 4.2, 5.0, 5.8, 6.6, 8.1, 9.1, 10.1, 10.9, 11.7 s against 0.2, 0.9, 2.0, 3.2, 3.8, 4.6,
+5.8, 6.4, 8.0, 8.7, 9.8, 10.6, 11.7). Forced here (`test_objects_crowd.py`, both keyframe sets are run), the last windows' depth is 1.6 and 2.3
+times too small, and the stand-in's `depth_scale` refused the 2.3; the people at 3 to 4 m lagged 1.2 to 1.8 m, the nearest two swapped ids by the
+scorer's per-frame nearest match (not by the tracker, whose ids never changed), and speed p90 was 0.39 m/s and foot p90 31.7 cm. With the scale
+read, 0 switches, speed p90 0.09 m/s, foot p90 15.8 cm. The scorer now keeps a pairing while it is valid.
+
 ### Known limits
+
+- Where the floor cannot be read (a close-up, a wall) the depth keeps a scale error that a stand-in scan showed to be a factor of 1.6 to 2.3,
+  and a depth-only place then claims an error (`DEPTH_RAW_SD`, 15%) a factor of several short of it. A real depth model's scale error between
+  windows has not been measured on video with cars or crowds beyond the two real scans used.
 
 - After a head filled the frame for about 2 s on the real walk, the person walking ahead had no figure for the next three frames and then continued
   under another track's id: one identity switch, and that track's figure glides between the two places.

@@ -153,11 +153,11 @@ APPEARANCE_CAP = (
 # A frame's depth has a scale of its own (a depth model's metric scale is a guess for each picture): on the real walk the ratio of
 # the floor's depth, as the ground plane and the camera's height say it must be, to what the depth map holds at the floor pixels runs
 # from 0.94 to 1.42 from frame to frame (median of each frame; their standard deviation 0.15). ``depth_scale`` reads it from the
-# floor pixels the masks do not cover (a ratio between ``SCALE_RATIO``, the same on the real walk's 4 of 5 frames) and puts the depth
-# right by it, where at least ``FLOOR_SHARE`` of the picture's depth cells that the plane says are floor are such pixels; the
-# residual is then ``DEPTH_REL_SD``. Where the floor cannot be read (a close-up, a wall) the depth keeps its frame-to-frame error:
+# floor pixels the masks do not cover and puts the depth right by it, where at least ``FLOOR_SHARE`` of the picture's depth cells
+# that the plane says are floor agree on one scale (to within ``OCC_REL``); the residual is then ``DEPTH_REL_SD``. On a stand-in scan
+# whose last windows were laid on the world with the wrong depth scale the ratio was 1.0, 1.5, 1.64 and 2.2 to 2.35 in turn, so no
+# range of scales is assumed. Where the floor cannot be read (a close-up, a wall) the depth keeps its frame-to-frame error:
 # ``DEPTH_RAW_SD``.
-SCALE_RATIO = (0.5, 2.0)
 FLOOR_SHARE = 0.2
 DEPTH_RAW_SD = 0.15
 DEPTH_SAMPLE = 2000  # at most this many of a mask's pixels are read for their depth
@@ -544,8 +544,10 @@ def row_shift_m(view: View, plane: Plane, u: float, v: float, dir_: np.ndarray, 
 def depth_scale(view: View, plane: Plane, depth: np.ndarray | None, covered: Mask | None) -> float | None:
     """What the frame's depth must be multiplied by to put it in the plane's metres: the median, over the depth cells that the
     plane says are floor and that no instance's mask (``covered``, the union at the picture's size) covers, of the floor's depth
-    (from the camera's height above the plane and the cell's ray) over the cell's depth, where it lies between ``SCALE_RATIO`` and
-    there are at least ``FLOOR_SHARE`` of the floor cells of that kind. None where there are not."""
+    (from the camera's height above the plane and the cell's ray) over the cell's depth: the scale most of those cells agree on (the
+    densest stretch of their ratios, ``OCC_REL`` wide each way), where at least ``FLOOR_SHARE`` of the floor cells of that kind do.
+    None where they do not. No range of scales is assumed: a model's scale for a picture of a window laid on the world can be
+    anything (a scan's last keyframes were 2.3 times too small on a stand-in), and a wall or a crowd does not agree on one."""
     if depth is None:
         return None
     dh, dw = depth.shape
@@ -563,11 +565,16 @@ def depth_scale(view: View, plane: Plane, depth: np.ndarray | None, covered: Mas
             np.minimum(((ys.ravel() + 0.5) * h / dh).astype(int), h - 1),
             np.minimum(((xs.ravel() + 0.5) * w / dw).astype(int), w - 1),
         ]
-    ratio = np.where((z > 0) & on, floor / np.where(z > 0, z, 1.0), 0.0)
-    ok = on & clear & (ratio > SCALE_RATIO[0]) & (ratio < SCALE_RATIO[1])
-    if on.sum() == 0 or ok.sum() < FLOOR_SHARE * (on & clear).sum() or ok.sum() < MIN_DEPTH_PX:
+    cells = on & clear & (z > 0)
+    if cells.sum() < MIN_DEPTH_PX:
         return None
-    return float(np.median(ratio[ok]))
+    logs = np.sort(np.log(floor[cells] / z[cells]))
+    width = np.log1p(OCC_REL)  # cells within three relative deviations of the depth (``OCC_REL``) agree on one scale
+    held = np.searchsorted(logs, logs + width, side="right") - np.arange(len(logs))
+    best = int(np.argmax(held))
+    if held[best] < FLOOR_SHARE * (on & clear).sum() or held[best] < MIN_DEPTH_PX:
+        return None
+    return float(np.exp(np.median(logs[best : best + int(held[best])])))
 
 
 def place(

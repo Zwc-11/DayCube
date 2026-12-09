@@ -13,12 +13,17 @@ a metre above the true one, because a walk's positions lie nearly in a plane, wh
 is then measured in true metres in the square's own world (+z up).
 
 Each sample of a thing that the scan *saw* (``seen``: there was a mask for it that frame) is matched to the figure of its kind nearest
-it (a person to a person, a car, truck or bus to a car, a thing of another kind to none), one to one in each frame, within ``GATE_M``. A track belongs to the figure
+it (a person to a person, a car, truck or bus to a car, a thing of another kind to none), one to one in each frame, within ``GATE_M``; a pairing that was made is **kept** while the two stay within ``GATE_M`` of each other (a
+correspondence is kept from frame to frame while it is valid, and identity is judged over a track's life, as the tracking scores do: when
+every track of a crowd is displaced the same way by more than the people's spacing, "the nearest figure in this frame" would call that a
+switch, and it is a localisation error, which ``foot_by_range_cm`` shows). A track belongs to the figure
 most of its matched samples are matched to; it is false when fewer than ``FALSE_SHARE`` of its seen samples are matched at all.
 
 - ``foot_cm``: the distance on the ground between a matched sample's foot and the figure's, median and 90th percentile (and ``n``),
   for people and for vehicles, split by where the foot was read (``ground``: the ray through the lowest pixels met the plane;
   ``depth``: the mask touched the picture's bottom). A vehicle's foot is its middle.
+- ``foot_by_range_cm``: the same errors for people, by how far the figure was from the phone (``RANGE_BANDS_M``), so that an error
+  that grows with range shows in the far band.
 - ``height_pct``: a track's height against its figure's, in percent, one value for each track (median and 90th percentile); only for
   tracks whose height was measured from a whole mask (``height_from``), not the prior's.
 - ``heading_deg``: the angle between a person's heading and the figure's, over the samples where the figure was walking
@@ -64,6 +69,10 @@ EXPECT_RANGE_M = (
     20.0  # a figure is expected to be found within this far of the camera: a person 20 m away is 39 px tall at 640 px
 )
 EXPECT_FRAMES = 10  # and when it is in view this many frames (a second at the track's rate): a short pass is not a miss
+RANGE_BANDS_M = (
+    5.0,
+    10.0,
+)  # people's foot error is also given for figures nearer than the first, to the second, and farther (chosen: the crowd stand-in is 3 to 14 m away)
 FALSE_SHARE = 0.5  # a track is false when fewer than this share of its seen samples match a figure
 
 Fit = tuple[float, np.ndarray, np.ndarray]
@@ -188,6 +197,35 @@ def match_frame(
     }
 
 
+def keep_frame(
+    samples: list[tuple[int, str, np.ndarray]], things: list[dict[str, Any]], holds: dict[int, str]
+) -> dict[int, tuple[str, float]]:
+    """``match_frame`` that keeps what was matched before: a track ``holds`` the figure it was last matched to (``holds`` is
+    updated) while that figure is still within ``GATE_M`` of the track's sample and no nearer track of the frame holds it too; the
+    rest are matched to the figures left, as ``match_frame`` does."""
+    by_name = {str(t["name"]): t for t in things}
+    kept: dict[int, tuple[str, float]] = {}
+    for i, kind, foot in sorted(samples, key=lambda s: s[0]):
+        name = holds.get(i)
+        thing = by_name.get(name) if name is not None else None
+        if thing is None or group(kind) != group(str(thing["kind"])):
+            continue
+        d = float(np.linalg.norm(np.asarray(foot)[:2] - np.asarray(thing["foot"])[:2]))
+        if d > GATE_M[group(kind)]:
+            continue
+        rival = next((j for j, (n, dj) in kept.items() if n == name), None)
+        if rival is None:
+            kept[i] = (str(name), d)
+        elif d < kept[rival][1]:
+            del kept[rival]
+            kept[i] = (str(name), d)
+    left = [s for s in samples if s[0] not in kept]
+    taken = {n for n, _ in kept.values()}
+    kept.update(match_frame(left, [t for t in things if str(t["name"]) not in taken]))
+    holds.update({i: n for i, (n, _) in kept.items()})
+    return kept
+
+
 def score(doc: dict[str, Any], frames: dict[str, Any], truth: Truth) -> dict[str, Any]:
     """Everything in the module's docstring, from a scan's ``objects.json`` (``doc``) and ``frames.json`` and the answer key."""
     fit = fit_world(frames, truth)
@@ -203,6 +241,7 @@ def score(doc: dict[str, Any], frames: dict[str, Any], truth: Truth) -> dict[str
 
     matched: dict[int, list[tuple[str, float, dict[str, Any], dict[str, Any]]]] = defaultdict(list)
     sequence: dict[str, list[int]] = defaultdict(list)
+    holds: dict[int, str] = {}
     expected: Counter[str] = Counter()
     found: Counter[str] = Counter()
     for t in times:
@@ -210,11 +249,13 @@ def score(doc: dict[str, Any], frames: dict[str, Any], truth: Truth) -> dict[str
         things = list(now["things"])
         eye, forward = np.array(now["phone"]["eye"]), np.array(now["phone"]["forward"])
         seen = [(i, k, p) for i, k, p, s in by_time.get(t, []) if s["seen"]]
-        pairs = match_frame(seen, things)
+        pairs = keep_frame(seen, things, holds)
         samples = {i: s for i, _, _, s in by_time.get(t, [])}
         for i, (name, d) in pairs.items():
             thing = next(x for x in things if x["name"] == name)
-            matched[i].append((name, d, samples[i], thing))
+            matched[i].append(
+                (name, d, samples[i], thing, float(np.linalg.norm(np.array(thing["foot"])[:2] - eye[:2])))
+            )
             sequence[name].append(i)
             found[name] += 1
         for thing in things:
@@ -235,6 +276,7 @@ def score(doc: dict[str, Any], frames: dict[str, Any], truth: Truth) -> dict[str
         if len(matched[i]) < FALSE_SHARE * max(1, seen_n):
             false.append(i)
     errors: dict[str, dict[str, list[float]]] = {g: defaultdict(list) for g in ("person", "vehicle")}
+    bands: list[list[float]] = [[] for _ in range(len(RANGE_BANDS_M) + 1)]
     headings: list[float] = []
     speeds: list[float] = []
     for o in objects:
@@ -244,11 +286,13 @@ def score(doc: dict[str, Any], frames: dict[str, Any], truth: Truth) -> dict[str
             for s in o["samples"]:
                 mine = next(x for x in truth.at(float(s["t"]))["things"] if x["name"] == owner[i])
                 speeds.append(abs(float(s["speed"]) * fit[0] - float(mine["speed"])))
-        for name, d, s, thing in matched[i]:
+        for name, d, s, thing, far in matched[i]:
             if name != owner.get(i):
                 continue
             errors[g]["all"].append(100 * d)
             errors[g][str(s.get("foot_from", "ground"))].append(100 * d)
+            if g == "person":
+                bands[sum(far >= edge for edge in RANGE_BANDS_M)].append(100 * d)
             if g == "person" and float(thing["speed"]) > WALKING_MPS:
                 headings.append(angle_deg(turn(fit, np.array(s["heading"])), np.array(thing["heading"])))
     heights: dict[str, list[float]] = {"person": [], "vehicle": []}
@@ -274,7 +318,8 @@ def score(doc: dict[str, Any], frames: dict[str, Any], truth: Truth) -> dict[str
     missed = [n for n in names if expected[n] >= EXPECT_FRAMES and not found[n]]
     out: dict[str, Any] = {
         "frames": len(times), "fps": fps, "scale": round(fit[0], 4), "ground_cm": round(100 * abs(ground_z), 1),
-        "people": {"foot_cm": {k: spread(v) for k, v in errors["person"].items()}, "height_pct": spread(heights["person"]),
+        "people": {"foot_cm": {k: spread(v) for k, v in errors["person"].items()},
+                   "foot_by_range_cm": {label: spread(v) for label, v in zip(band_labels(), bands, strict=True)}, "height_pct": spread(heights["person"]),
                    "heading_deg": spread(headings), "speed_ms": spread(speeds)},
         "vehicles": {"foot_cm": {k: spread(v) for k, v in errors["vehicle"].items()}, "height_pct": spread(heights["vehicle"])},
         "ids": {"switches": sum(switches.values()), "tracks": len([o for o in objects]), "false_tracks": len(false)},
@@ -283,6 +328,12 @@ def score(doc: dict[str, Any], frames: dict[str, Any], truth: Truth) -> dict[str
     if holder is not None:
         out["ego"] = score_holder(holder, fit, truth)
     return out
+
+
+def band_labels() -> list[str]:
+    """The names of ``RANGE_BANDS_M``'s bands: "<5 m", "5-10 m", ">=10 m"."""
+    edges = [f"{e:g}" for e in RANGE_BANDS_M]
+    return [f"<{edges[0]} m", *(f"{a}-{b} m" for a, b in zip(edges, edges[1:], strict=False)), f">={edges[-1]} m"]
 
 
 def score_holder(holder: dict[str, Any], fit: Fit, truth: Truth) -> dict[str, Any]:
@@ -304,6 +355,7 @@ def report(result: dict[str, Any]) -> str:
     lines = [
         f"{result['frames']} frames at {result['fps']:g}/s; scale {result['scale']}; the ground {result['ground_cm']} cm off",
         f"people   foot cm {p['foot_cm'].get('all')}  height % {p['height_pct']}  heading deg {p['heading_deg']}  speed m/s {p['speed_ms']}",
+        f"people foot cm by range {p['foot_by_range_cm']}",
         f"vehicles foot cm {v['foot_cm'].get('all')}  height % {v['height_pct']}",
         f"ids: {ids['switches']} switches over {ids['tracks']} tracks, {ids['false_tracks']} false; missed {result['missed']}",
     ]

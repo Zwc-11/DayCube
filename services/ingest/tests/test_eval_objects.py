@@ -371,3 +371,55 @@ def test_the_true_masks_answer_in_the_workers_arrays_for_the_pictures_in_order(t
     answer = model(np.zeros((2, 90, 160, 3), np.uint8))
     assert answer["masks"].shape == (2, 90, 160) and set(np.unique(answer["inst_class"])) <= {"person", "car"}
     assert answer["inst_picture"].max() <= 1 and len(answer["inst_picture"]) > 0 and model.at == 2
+
+
+def holds_over(frames: list[dict[int, float]], spacing_m: float) -> dict[str, list[int]]:
+    """Which track holds each of two people (``a`` at 0 and ``b`` at ``spacing_m``, standing) in each of the frames, as
+    ``scoring.keep_frame`` pairs them: ``frames`` give each track's x in each."""
+    things = [
+        {"name": "a", "kind": "person", "foot": [0.0, 0.0, 0.0]},
+        {"name": "b", "kind": "person", "foot": [spacing_m, 0.0, 0.0]},
+    ]
+    holds: dict[int, str] = {}
+    held: dict[str, list[int]] = {"a": [], "b": []}
+    for at in frames:
+        got = scoring.keep_frame([(i, "person", np.array([x, 0.0, 0.0])) for i, x in at.items()], things, holds)
+        for track, (name, _) in got.items():
+            held[name].append(track)
+    return held
+
+
+def changes(seq: list[int]) -> int:
+    return sum(1 for a, b in zip(seq, seq[1:], strict=False) if a != b)
+
+
+def test_tracks_that_are_all_displaced_the_same_way_by_more_than_the_spacing_do_not_switch() -> None:
+    """The crowd a stand-in scan put 1.2 and 1.5 m short of two people 1.2 m apart (the far second one more): the track on the
+    first is then nearer the first person than the second's track is, and the nearest-figure match of the frame gives the first
+    person to the second's track."""
+    spacing = 1.2
+    true = {7: 0.0, 8: spacing}
+    short = {7: -1.16, 8: spacing - 1.54}
+    held = holds_over([true, true, short, short, short], spacing)
+    assert set(held["a"]) == {7} and set(held["b"]) <= {8} and changes(held["a"]) == 0 and changes(held["b"]) == 0
+    alone = scoring.match_frame([(i, "person", np.array([x, 0.0, 0.0])) for i, x in short.items()], things_of(spacing))
+    assert alone[8][0] == "a" and 7 not in alone  # each frame alone: the second track has the first person
+
+
+def things_of(spacing: float) -> list[dict]:
+    return [
+        {"name": "a", "kind": "person", "foot": [0.0, 0.0, 0.0]},
+        {"name": "b", "kind": "person", "foot": [spacing, 0.0, 0.0]},
+    ]
+
+
+def test_two_tracks_that_really_trade_two_people_are_two_switches() -> None:
+    spacing = 3.0  # farther apart than the gate: a track that goes to the other person has left the one it held
+    true = {7: 0.0, 8: spacing}
+    traded = {7: spacing, 8: 0.0}
+    held = holds_over([true, true, traded, traded], spacing)
+    assert held["a"] == [7, 7, 8, 8] and held["b"] == [8, 8, 7, 7]
+    assert changes(held["a"]) + changes(held["b"]) == 2
+    # a track that dies and another that takes over is one switch for the person
+    handover = holds_over([{7: 0.0}, {7: 0.0}, {9: 0.0}, {9: 0.0}], spacing)
+    assert handover["a"] == [7, 7, 9, 9] and changes(handover["a"]) == 1
