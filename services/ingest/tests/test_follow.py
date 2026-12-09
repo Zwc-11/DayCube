@@ -168,3 +168,28 @@ def test_the_smoothed_velocity_has_its_own_standard_deviation_that_shrinks_with_
     short = run([[Place("person", p, np.eye(2) * SD**2, 0.35)] for _, p in walker((0, 0), (1, 0), 0.3, rng)])
     long = run([[Place("person", p, np.eye(2) * SD**2, 0.35)] for _, p in walker((0, 0), (1, 0), 2.0, rng)])
     assert short and long and short[0].vel_sd[len(short[0].vel_sd) // 2] > long[0].vel_sd[len(long[0].vel_sd) // 2]
+
+
+def test_a_track_whose_own_place_is_just_past_the_gate_is_left_unmatched_and_not_given_the_other_ones() -> None:
+    """Two walkers 0.4 m apart, told apart by how they look. In one frame the second's place is a little past its gate (the
+    gate is a hard edge, and a place a hair on either side of it is the same thing). Matching the most pairs there are takes
+    each track the other's place (a swap); a pair that costs more than leaving both unmatched must not be taken."""
+    apart = 0.4
+
+    def look(track: follow.Track, found: Place) -> float:
+        return 0.0 if track.steps[-1].place.payload == found.payload else follow.CHI2_GATE  # type: ignore[union-attr]
+
+    def pair(second_at: float) -> list[Place]:
+        return [
+            Place("person", np.array([0.0, 0.0]), COV, 1.0, "a"),
+            Place("person", np.array([second_at, 0.0]), COV, 1.0, "b"),
+        ]
+
+    for shift in (0.5, 0.55, 0.6):  # how far inwards of its prediction the second's own place lands
+        tracker = Tracker(FPS, like=look)
+        for n in range(30):
+            tracker.step(n, pair(apart))
+        a, b = tracker.live
+        tracker.step(30, pair(apart - shift))
+        assert a.steps[-1].place is not None and a.steps[-1].place.payload == "a", shift
+        assert b.steps[-1].place is None, shift

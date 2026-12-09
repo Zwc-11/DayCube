@@ -479,7 +479,9 @@ distance between the track's last sighting and the instance (upper and lower hal
 over `COLOUR_SD` squared, at most `APPEARANCE_CAP` (the gate), so that the look of a thing is a hint and not a veto. Height is not in the cost
 (see `looks_like`); a pair is not a pair when its distance is past `CHI2_GATE`
 (13.82: the 99.9th percentile of a chi-square on 2 degrees of freedom) or when the two are of different groups (a person and a car;
-a car, a truck and a bus are one group, since the model takes one for another). A track that was not matched goes on as its
+a car, a truck and a bus are one group, since the model takes one for another). Leaving a track or a place unmatched costs `UNMATCHED_COST`
+(the gate): a pair is taken only if it costs less than leaving both unmatched. Without that the assignment takes the most pairs there are, and
+a track whose own place is a hair past its gate was given another track's place instead of none (an id swap). A track that was not matched goes on as its
 prediction, and ends after `TRACK_KEEP_S` (2.0 s) unseen; a place that was not matched starts one only if it may be born (above; speed deviation `INIT_SPEED_SD`,
 1.5 m/s). At the end each track is smoothed backward (Rauch, Tung and Striebel), cut at its first and last sighting, and dropped if it was
 seen in fewer than `TRACK_MIN_SEEN` (3) frames.
@@ -582,8 +584,17 @@ on the person model), a person's mask is cut by the frame at an arm's length (`c
 
 The crowd (`test_objects_crowd.py`; people at `ahead(lead, aside)`, 12 s, at 10 and at 2 a second): the speed's absolute error is 0.03 m/s median
 and 0.21 at the 90th percentile at 10 a second (428 samples; bound 0.1 and 0.4), 0.08 and 1.2 at 2 a second (83 samples, short tracks; the median is
-held to 0.25), heights 0.8% at the 90th percentile at 10 a second (bound 5), id switches 0 at both rates (bound 2). The people's foot error at the 90th percentile and the vehicle's are worse than the first version's measured on the plainer stand-in (13.5 and 89 cm);
+held to 0.25), heights 0.8% at the 90th percentile at 10 a second with the first noise seed (bound 15: see below), id switches 0 at both rates (bound 2). The people's foot error at the 90th percentile and the vehicle's are worse than the first version's measured on the plainer stand-in (13.5 and 89 cm);
 the stand-in is harder, and the cause was not isolated.
+
+**What was fragile, and how it is held.** On another machine (another processor and FFmpeg: another noise from the stand-in depth model) the
+two nearest people of the crowd swapped ids in one frame. Over 102 runs of the whole pipeline with the depth model's noise seeded differently, that
+happened once (people's speed 90th percentile 0.34 m/s, against 0.06 to 0.21 in the other 101); the cause was the assignment taking the most pairs
+there are (above), now fixed with `UNMATCHED_COST`. After: 53 such runs, no swap, no false or missed track, speed median 0.02 to 0.05 and 90th
+percentile 0.06 to 0.22 m/s (bound 0.1 and 0.4). Heights are the other spread: the 90th percentile of the tracks' height error ran from 0.8% to
+12.0% over all 155 runs (26 of the first 102 above 5%: a far figure's range is known to 0.1 to 0.4 m), so its bound is 15. The unit test
+`test_a_track_whose_own_place_is_just_past_the_gate...` (`test_follow.py`) fails without the change; the crowd's own test with other mask-bottom seeds
+(3 passes of `objects.build`, 13 s) holds the ids but did not itself reproduce the swap.
 
 These are the numbers of **perfect masks and exact depth** (but for the shaken mask bottoms): what the geometry and the tracker give, and no
 more. The camera holder's rows and the scan's ground against the true one were not re-measured for this version.
@@ -598,7 +609,7 @@ off. Measured on 2026-12-07 with this version's code:
 | People, height (% of the true) | 5 tracks | 4.1 | |
 | People, heading while walking (degrees) | 71 samples | 2.4 | 66.9 |
 | People, speed error (m/s) | | 0.13 | 1.24 |
-| Cars, foot (cm; the middle of the car) | 15 samples | 50.0 | 144.9 |
+| Cars, foot (cm; the middle of the car) | 15 samples | 50.2 | 132.2 |
 | Camera holder, foot (cm) | | 21.6 | |
 
 No identity switch, no false track and none missed over 6 tracks. Recall by figure (the share of its frames in view that it is matched in):
@@ -616,7 +627,7 @@ person model run once and cached). Measured on 2026-12-07 with this version's co
 
 | | before | now |
 | --- | --- | --- |
-| People followed | 23 | 21 (242 samples) |
+| People followed | 23 | 21 (230 samples) |
 | Samples that are predicted | 39% | 24% |
 | Tracks whose median speed is above 2 m/s | up to 7.37 m/s | none (the highest 1.51) |
 | Heights outside 1.4 to 1.9 m | 0.96 to 2.33 m | none |

@@ -9,7 +9,8 @@ followed through the frames. Per frame:
    squared Mahalanobis distance of the place from the prediction (the filter's own error and the place's added), plus
    ``OVERLAP_WEIGHT`` times what the place's mask lacks of lying where the track says it should be (the caller's ``overlap``),
    plus what the difference in how the two look adds (the caller's ``like``); a pair whose distance is past ``CHI2_GATE`` is not
-   a pair, and neither is one of two different groups (a person and a car);
+   a pair, and neither is one of two different groups (a person and a car). Leaving a track or a place unmatched costs
+   ``UNMATCHED_COST``, so a pair that costs more than leaving both is not taken;
 3. a matched track is **updated**; one that was not matched goes on as its prediction (an unseen frame) and ends when it has
    been unseen for more than ``TRACK_KEEP_S``; a place that was not matched starts a track only if the caller says it may
    (``Place.start``: a place whose mask is cut, or whose range is poorly known, may continue a track but not begin one).
@@ -51,6 +52,12 @@ OVERLAP_WEIGHT = 4.0
 # as ``movers.MOVER_GAP_S`` takes it), is within one deviation of rest at 1.5.
 INIT_SPEED_SD = 1.5
 BIG = 1e9  # a pair that is not one (``assign`` wants numbers)
+# What leaving a track or a place unmatched costs in the assignment: the gate. A pair whose whole cost (position, overlap and
+# appearance) is more than two of these is a worse explanation than "the track was not seen and the place is another thing"; and
+# without it the assignment takes the most pairs there are, so that when one track's own place is just past the gate, two bad pairs
+# (each track the other's place) are preferred to one good pair and one gated-out. Found on a simulated crowd where two walkers
+# a stride apart swapped ids in one frame on one machine and not on another.
+UNMATCHED_COST = CHI2_GATE
 
 Overlap = Callable[["Track", np.ndarray, "Place"], float]  # a track, where it is predicted, a place -> 0 to 1
 Like = Callable[
@@ -193,7 +200,16 @@ class Tracker:
                 if m2 <= CHI2_GATE:
                     lack = 0.0 if self.overlap is None else 1.0 - self.overlap(track, x[:2], place)
                     cost[i, j] = m2 + OVERLAP_WEIGHT * lack + (0.0 if self.like is None else self.like(track, place))
-        return [(i, j) for i, j in assign(cost) if cost[i, j] < BIG]
+        n, m = cost.shape
+        if not n or not m:
+            return []
+        # the matrix with a way out for every track and every place: the cheapest total of pairs and of things left unmatched
+        wide = np.full((n + m, m + n), BIG)
+        wide[:n, :m] = cost
+        wide[np.arange(n), m + np.arange(n)] = UNMATCHED_COST
+        wide[n + np.arange(m), np.arange(m)] = UNMATCHED_COST
+        wide[n:, m:] = 0.0
+        return [(i, j) for i, j in assign(wide) if i < n and j < m and cost[i, j] < BIG]
 
     def step(self, n: int, places: list[Place]) -> None:
         """Frame ``n`` (they come in order, none skipped) shows ``places``."""
