@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import moving_room as hall
+import numpy as np
 import pytest
 import walker_town as wt
 from ingest.config import PROJECT_ROOT
@@ -49,6 +51,8 @@ class Crowd:
     scored: dict
     folder: Path
     town: wt.Town
+    fit: object  # the scorer's alignment of the scan's world to the town's
+    truth: list  # (t, the town's things at t), for every frame of the track
 
 
 def crowd_walk(folder: Path, fps: int) -> Crowd:
@@ -70,7 +74,92 @@ def crowd_walk(folder: Path, fps: int) -> Crowd:
         )
         doc = json.loads((folder / "track/objects.json").read_text())
         index = json.loads((folder / "track/frames.json").read_text())
-        return Crowd(doc, index, scoring.score(doc, index, scoring.Truth.module()), folder, town)
+        truth = scoring.Truth.module()
+        times = [round(float(f["t"]), 6) for f in index["frames"]]
+        return Crowd(
+            doc,
+            index,
+            scoring.score(doc, index, truth),
+            folder,
+            town,
+            scoring.fit_world(index, truth),
+            [(t, list(truth.at(t)["things"])) for t in times],
+        )
+
+
+AROUND = 8  # frames either side of an id change that the failure message lists
+MOST_CHANGES = 3  # id changes of crowd_0 the failure message shows the frames around
+NEAR_M = 1.5  # ... for the tracks within this of where the figure was
+
+
+def diagnosis(c: Crowd, label: str) -> str:
+    """Everything a failed id test needs to be reproduced from its log, as one line of JSON (built only on failure)."""
+    frames = c.index["frames"]
+    odometry = (c.folder / "capture/odometry.csv").read_text().splitlines()[1:]
+    keys = [[float(row.split(",")[0]), int(row.split(",")[1])] for row in odometry if row.strip()]
+    who = {o["id"]: o for o in c.doc["objects"] if not o["ego"]}
+    first = {i: next(n for n, f in enumerate(frames) if f["t"] == o["samples"][0]["t"]) for i, o in who.items()}
+    per_frame: list[dict[int, str]] = []  # frame -> {track id: the figure it is matched to}
+    for k, (_, things) in enumerate(c.truth):
+        seen = [
+            (i, str(o["kind"]), scoring.carry(c.fit, np.array(o["samples"][j]["foot"])))
+            for i, o in who.items()
+            for j in [k - first[i]]
+            if 0 <= j < len(o["samples"]) and o["samples"][j]["seen"]
+        ]
+        per_frame.append({i: name for i, (name, _) in scoring.match_frame(seen, things).items()})
+    spans: dict[str, dict[int, list[int]]] = {}
+    for k, row in enumerate(per_frame):
+        for i, name in row.items():
+            span = spans.setdefault(name, {}).setdefault(i, [k, k])
+            span[1] = k
+    changes = []
+    last: int | None = None
+    for k, row in enumerate(per_frame):
+        now = next((i for i, name in row.items() if name == "crowd_0"), None)
+        if now is not None and last is not None and now != last:
+            changes.append(k)
+        last = now if now is not None else last
+    windows = []
+    for k0 in changes[:MOST_CHANGES]:
+        rows = []
+        for k in range(max(0, k0 - AROUND), min(len(frames), k0 + AROUND + 1)):
+            things = {t["name"]: t for t in c.truth[k][1]}
+            here = np.array(things["crowd_0"]["foot"])[:2]
+            for i, o in who.items():
+                j = k - first[i]
+                if not 0 <= j < len(o["samples"]):
+                    continue
+                s = o["samples"][j]
+                foot = scoring.carry(c.fit, np.array(s["foot"]))[:2]
+                if float(np.linalg.norm(foot - here)) <= NEAR_M:
+                    rows.append(
+                        [k, i, s["seen"], s["cut"], s["foot_from"], s["range_sd"], [round(float(x), 2) for x in foot]]
+                    )
+            rows.append(
+                [k, "truth"]
+                + [[n, [round(float(x), 2) for x in things[n]["foot"][:2]]] for n in ("crowd_0", "crowd_1", "close")]
+            )
+        windows.append({"change_at_frame": k0, "rows": rows})
+    return json.dumps(
+        {
+            "run": label,
+            "ffmpeg": subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout.splitlines()[0],
+            "scan_keyframes_seconds_and_frame": keys,
+            "track_frames": [[f["index"], f["t"], f["keyframe"]] for f in frames],
+            "figures": c.scored["figures"],
+            "tracks_per_figure_first_last_frame": spans,
+            "id_changes_of_crowd_0": windows,
+        },
+        default=str,
+        separators=(",", ":"),
+    )
+
+
+def require(ok: bool, c: Crowd, label: str) -> None:
+    """Fail with ``diagnosis`` unless ``ok`` (the message is built only on failure)."""
+    if not ok:
+        pytest.fail(diagnosis(c, label), pytrace=False)
 
 
 @pytest.fixture(scope="module")
@@ -90,9 +179,9 @@ def test_no_track_is_born_from_a_cut_instance(fast: Crowd, slow: Crowd) -> None:
 
 
 def test_the_man_just_ahead_keeps_one_id_while_a_person_passes_at_an_arms_length(fast: Crowd, slow: Crowd) -> None:
-    for c in (fast, slow):
+    for label, c in (("fast", fast), ("slow", slow)):
         ahead = c.scored["figures"]["crowd_0"]
-        assert len(ahead["tracks"]) == 1 and ahead["switches"] == 0 and ahead["recall"] > 0.8, ahead
+        require(len(ahead["tracks"]) == 1 and ahead["switches"] == 0 and ahead["recall"] > 0.8, c, label)
         assert c.scored["ids"]["switches"] <= SWITCHES and c.scored["false"] == [] and c.scored["missed"] == []
     near = fast.scored["figures"]["close"]
     assert near["recall"] is not None and near["recall"] > 0.5  # he is in the picture
@@ -142,7 +231,10 @@ def test_the_man_just_ahead_keeps_his_id_when_the_mask_bottoms_are_shaken_anothe
             doc = json.loads((fast.folder / "track/objects.json").read_text())
             index = json.loads((fast.folder / "track/frames.json").read_text())
             scored = scoring.score(doc, index, scoring.Truth.module())
+            again = replace(fast, doc=doc, index=index, scored=scored)
             for name in ("crowd_0", "crowd_1"):
                 figure = scored["figures"][name]
-                assert len(figure["tracks"]) == 1 and figure["switches"] == 0, (seed, name, figure)
+                require(
+                    len(figure["tracks"]) == 1 and figure["switches"] == 0, again, f"fast, mask bottoms seed {seed}"
+                )
             assert scored["people"]["speed_ms"]["p90"] <= SPEED_10[1], (seed, scored["people"]["speed_ms"])
