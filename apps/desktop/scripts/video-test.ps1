@@ -1052,7 +1052,7 @@ try {
   # track and before any painting; it is followed to its end, up to $splatWaitS s. Not a failure: no job (no GPU, as on CI, or no
   # trainer), and a job still running at the limit (said in the result). A job that fails is.
   $splat = [ordered]@{ queued = $false; status = 'none'; seconds = $null; psnr_db = $null; splats = $null; steps = $null; device = $null
-    waited_s = 0; wait_limit_s = $splatWaitS; reason = $null }
+    masked = $null; masked_share = $null; waited_s = 0; wait_limit_s = $splatWaitS; reason = $null }
   $splatJob = Get-JsonOrNull ("/api/jobs?kind=splat&moment=" + [uri]::EscapeDataString($world.Moment))
   if (-not $splatJob) {
     foreach ($logName in @('desktop-api.log', 'desktop.log')) {
@@ -1089,6 +1089,15 @@ try {
       $splat['device'] = $splatJob.result.device
       $trainedFile = Join-Path $world.Folder 'splat\scene.splat'
       if (Test-Path -LiteralPath $trainedFile) { $splat['trained_bytes'] = (Get-Item -LiteralPath $trainedFile).Length }
+      # Whether the movers were masked out of the training, and the share of the pictures' pixels that were (scene.json's
+      # splat.training: masked, masked_share; docs/splat.md). Null where scene.json cannot be read or says neither.
+      try {
+        $trainedScene = Get-Content -LiteralPath (Join-Path $world.Folder 'scene.json') -Raw | ConvertFrom-Json
+        if ($trainedScene.splat.training) {
+          $splat['masked'] = $trainedScene.splat.training.masked
+          $splat['masked_share'] = $trainedScene.splat.training.masked_share
+        }
+      } catch { }
     } elseif ($splatJob.status -eq 'failed') {
       $splat['message'] = [string]$splatJob.message
     } else {

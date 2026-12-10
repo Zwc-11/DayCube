@@ -66,18 +66,17 @@ def true_camera(pose: dict[str, Any]) -> np.ndarray:
 
 
 def frames_of(track: Path, frames: dict[str, Any], sim: Path) -> list[int]:
-    """For each frame of the track, the render frame whose picture it is: of the two nearest its time, the one whose picture is
-    closer (mean absolute difference) to the track's."""
+    """For each frame of the track, the render frame whose picture it is: of those within one of the track's intervals of its
+    time, the one whose picture is closest (mean absolute difference) to the track's. A track's picture is the frame on screen at
+    its time (``keyframes.at_rate``), so at or just before it; a track made before that fix holds the one up to half an interval
+    after it (from the 5 fps render at 2 a second: 0.1 or 0.2 s after), which the two frames nearest its time do not always hold."""
     out = []
     count = len(json.loads((sim / "poses.json").read_text())["phone"]["frames"])
+    interval = 1.0 / float(frames["fps"])
     for f in frames["frames"]:
         mine = np.asarray(Image.open(track / f["image"]["file"]).convert("RGB"), np.float32)
-        near = sorted(
-            {
-                min(count - 1, max(0, int(np.floor(f["t"] * FRAME_FPS)))),
-                min(count - 1, int(np.ceil(f["t"] * FRAME_FPS))),
-            }
-        )
+        first = max(0, int(np.floor((f["t"] - interval) * FRAME_FPS)))
+        near = list(range(first, min(count - 1, int(np.ceil((f["t"] + interval) * FRAME_FPS))) + 1))
         diffs = []
         for i in near:
             pic = Image.open(sim / "phone" / f"{i:04d}.png").convert("RGB").resize(mine.shape[1::-1])

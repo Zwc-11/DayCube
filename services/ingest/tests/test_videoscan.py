@@ -20,6 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
 
+import moving_room as hall
 import numpy as np
 import pytest
 from ingest import contracts
@@ -608,6 +609,50 @@ def test_the_keyframe_video_has_no_sound(tmp_path: Path) -> None:
     info = keyframes.describe(tmp_path / "walk.mp4")
     capture.keyframe_video(tmp_path / "walk.mp4", tmp_path / "rgb.mp4", FPS, np.array([0, 5, 10, 15]), info, 1920)
     assert streams(tmp_path / "rgb.mp4") == ["video"]
+
+
+def numbered_video(path: Path, rate: int, *, starts_s: float = 0.0, frames: int = 60) -> None:
+    """A video at ``rate`` frames a second whose frame ``k`` carries ``k`` (``moving_room.number``); with ``starts_s``, its picture
+    starts that long after the file does, which a silent sound track starts (as a phone's can)."""
+    pictures = np.stack([hall.number(np.full((96, 128, 3), 90, np.uint8), k) for k in range(frames)])
+    plain = path.with_name(f"plain-{path.name}")
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "128x96", "-r", str(rate),
+         "-i", "pipe:0", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "12", str(plain)],
+        input=pictures.tobytes(), check=True,
+    )  # fmt: skip
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-itsoffset", str(starts_s), "-i", str(plain), "-f", "lavfi", "-t",
+         str(frames / rate + starts_s), "-i", "anullsrc=r=48000:cl=mono", "-map", "0:v", "-map", "1:a", "-c:v", "copy",
+         "-c:a", "aac", str(path)],
+        check=True,
+    )  # fmt: skip
+
+
+def test_a_picture_taken_at_a_rate_is_the_frame_on_screen_at_its_time_and_the_keyframes_are_too(tmp_path: Path) -> None:
+    """FFmpeg's ``fps`` filter on its own keeps the last frame within half an interval after each time: at 2 a second from a 30 fps
+    video, frames 7, 22, 37 (0.233 s late), at 10 a second frames 1, 4, 7 (one frame late). ``keyframes.at_rate`` takes the frame on
+    screen at the time, so a track frame's ``t`` and a keyframe's are the times of the pictures they hold."""
+    numbered_video(tmp_path / "v30.mp4", 30)
+    info = keyframes.describe(tmp_path / "v30.mp4")
+    taken = lambda fps: hall.read_number(np.stack(list(keyframes.frames(tmp_path / "v30.mp4", fps, 128, 96))))  # noqa: E731
+    assert list(taken(2)) == [0, 15, 30, 45]  # the track's rate on a processor: n / 2 s is frame 15 n
+    assert list(taken(10)) == list(range(0, 60, 3))  # on a GPU, and the scan's own rate (``run.SCAN_FPS``)
+    picks = np.array([0, 4, 9, 13])  # keyframes, counted at the scan's rate
+    assert list(hall.read_number(keyframes.grab(tmp_path / "v30.mp4", 10, info, picks, 128))) == list(3 * picks)
+    capture.keyframe_video(tmp_path / "v30.mp4", tmp_path / "rgb.mp4", 10, picks, info, 1920)
+    kept = np.stack(list(keyframes.frames(tmp_path / "rgb.mp4", 30, 128, 96)))  # each keyframe as long as it is shown
+    assert set(hall.read_number(kept)) == set(
+        3 * picks
+    )  # the capture's video holds the pictures its depth was made from
+    numbered_video(
+        tmp_path / "v5.mp4", 5
+    )  # a rate the track's does not divide: the frame shown at the time, never one after it
+    late5 = hall.read_number(np.stack(list(keyframes.frames(tmp_path / "v5.mp4", 2, 128, 96))))
+    assert list(late5[:6]) == [0, 2, 5, 7, 10, 12]  # 0, 0.4, 1.0, 1.4, 2.0, 2.4 s for 0, 0.5, 1.0, 1.5, 2.0, 2.5
+    numbered_video(tmp_path / "late.mp4", 30, starts_s=0.3)  # the picture starts 0.3 s after the file
+    late = hall.read_number(np.stack(list(keyframes.frames(tmp_path / "late.mp4", 2, 128, 96))))
+    assert list(late[:4]) == [0, 6, 21, 36]  # before it starts, its first frame; then the frame on screen, 0.3 s in
 
 
 def test_the_share_of_sky_is_the_median_over_the_frames_the_metric_model_looked_at() -> None:

@@ -137,15 +137,16 @@ video; `cameras.json`'s `t` is from the first keyframe, so the two differ by tha
 
 - `fNNNNNN.jpg`: the picture, `keyframes.SIDE` px on the long side; `fNNNNNN.f16`: depth in metres along the camera's z,
   little-endian float16, row-major, thinned by `live.thin` to at most `LIVE_DEPTH_W` columns, 0 where unknown;
-  `fNNNNNN.u8`: one byte a pixel at the depth's size, 1 = mover.
+  `fNNNNNN.u8`: one byte a pixel at the depth's size, 1 = mover; `fNNNNNN.id8`, where the frame shows a followed thing: one
+  byte a pixel at the mask's size, the thing's `id` in `objects.json` ([Object ids](#object-ids)), written with the objects.
 - `frames.json`: `{"version": 1, "stage": "track", "fps", "history_s", "frames": [{"key", "index", "t", "keyframe", "K", "c2w"
-  (4 x 4, OpenCV axes), "image": {"file", "w", "h"}, "depth": {...}, "mask": {...}}]}`, every number finite, in time order,
-  written after every window.
+  (4 x 4, OpenCV axes), "image": {"file", "w", "h"}, "depth": {...}, "mask": {...}, "ids": {...}}]}` (`ids` only on a frame
+  with its `.id8`), every number finite, in time order, written after every window.
 - `scene.json` has `"track": {"frames": "track/frames.json", "fps", "count", "movers_share", "seconds", "device", "video"}`;
   `video` is the dropped video, kept as `original.<ext>` (`ingest/videoscan/original.py`, copied as it was, not encoded
   again, because the copy in the inbox goes when the scan ends; `video.mp4` is the keyframes alone). `GET /moment/{id}`
   returns the same as `track` (null without one, or when the index does not parse or holds another count; `video` null if the
-  file is gone), and `GET /vault/{date}/...` serves the index (the only `.json` it serves), `.f16` and `.u8` as
+  file is gone), and `GET /vault/{date}/...` serves the index (the only `.json` it serves), `.f16`, `.u8` and `.id8` as
   `application/octet-stream` and the video with its media type and byte ranges. Deleting a span that holds the recording
   removes its folder whole, the video and the track with it (`forget.py`).
 
@@ -402,8 +403,9 @@ who goes ahead of the camera; the world's origin is the first camera and the wal
 | `colours` | The median sRGB colour (0 to 255) of the mask's upper and lower half, read 2 px in from its edge, over the seen samples. A vehicle has `upper` only. The camera holder's are `null` (they are not in the picture). |
 | `samples` | One for each frame of the track from the thing's first to its last sighting, gaps included, in `t`'s order. `t`: the frame's time (seconds). `foot`: where its nearest contact with the ground to the middle of its body is, on the plane (a vehicle's: the middle of the vehicle). `heading`: a unit vector in the plane. `speed`: m/s. `seen`: false where it was not found in that frame and the place is the filter's. `score`: the model's, 0 where not seen. `foot_from`: which range estimates the place was fused from (below), joined by `+` in the order `ground`, `depth`, `stature` (`ground` alone, `ground+depth`, `depth+stature`, ...), or `predicted` (not seen), or `camera` (the holder's). `cut`: how the mask was cut, `""` for a whole mask, else any of `bottom`, `top`, `side` joined by `+` (the holder's is `""`). `range_sd`: the standard deviation, in metres, of the fused range from the camera (`null` for the holder and for a predicted sample). |
 
-`id`s are 0 and up, in the order the things first appeared, the camera holder last. A thing that goes out of view for longer than
-`TRACK_KEEP_S` and comes back has a new id: the file does not say it is the same person.
+`id`s are 1 and up (`objects.FIRST_ID`: a frame's ids file holds an id as its own byte, 0 being none, [Object ids](#object-ids)), in the
+order the things first appeared, the camera holder last. A thing that goes out of view for longer than `TRACK_KEEP_S` and comes back has
+a new id: the file does not say it is the same person. (A file made before request 78 counts from 0, and its track has no ids files.)
 
 ### How it is made
 
@@ -624,7 +626,9 @@ the figures' *true* masks (the ray caster's, at the true camera of each frame ma
 in front: `VISIBLE_M` 0.15 m) through the same `objects.build`, writes `objects_truemask.json` beside the track and scores it with the scorer above.
 So it measures the placement (the range estimates, the depth scale, the fusion, the tracker) under a real depth model's errors. It does not
 measure the person model: no detection, no mask-edge noise, no missed or false instances. The track's frames are at 2 a second and the render's at
-5, so each track frame is matched to the nearer of the two render frames around its time by the picture's mean absolute difference.
+5, so each track frame is matched to the render frame whose picture is nearest it by the mean absolute difference, of those within a track interval
+of its time (until request 78's second round, of the two around its time, which a track made before [A frame's time](#a-frames-time) did not always
+hold: the numbers above are that version's).
 
 **A real walk** (a 23.5 s walk through a concourse, 47 track frames at 2 a second; the person model's instances and the depth model's depth, the
 person model run once and cached). Measured on 2026-12-07 with this version's code against the version before:
@@ -670,6 +674,199 @@ of about 30 minutes stands).
 beyond the two scans used; vehicles on a real video with cars; children's heights (a child's whole mask is measured, but no walk had one). A vehicle's
 heading is its track's velocity or the last one, not the axis of its contour, so a parked car reads the heading the rule gives it, which is
 not where it points, and the eval does not score it. A real car's length is its class's typical one, not read from the depth.
+
+## A frame's time
+
+A track frame at `t` holds the video's picture on screen at `t`, and so does a keyframe (`keyframes.at_rate`: FFmpeg's `fps` filter with
+`round=up` and `start_time=0`, used by `keyframes.frames`, `grab` and the capture's `rgb.mp4`, `capture.keyframe_video`). Until request 78's
+second round they took FFmpeg's default, which keeps the last frame that rounds to each time, half an interval *after* it
+(`ingest/videoscan/keyframes.py`, the `-vf fps=` of `frames` and of `capture.keyframe_video`): from a 30 fps video the frame 0.233 s (7
+frames) after `t` at 2 a second, 0.033 s (1 frame) after it at 10, and every picture shifted by the start of a video stream that starts after
+the file's sound. `tests/test_videoscan.py::test_a_picture_taken_at_a_rate_is_the_frame_on_screen_at_its_time_and_the_keyframes_are_too`
+decodes a video whose frames carry their own number: frames 0, 15, 30, 45 at 2 a second (FFmpeg's default gave 7, 22, 37, 52), every third
+at 10 (it gave 1, 4, 7, ...), the keyframes at the scan's 10 a second and the capture's `rgb.mp4` the same frames, and a video that starts
+0.3 s late shown from its first frame. Where the track's rate divides the video's (2 and 10 of 30 or 60) the picture is the frame at `t`;
+otherwise it is the one shown at `t`, taken up to one of the video's frame intervals before it.
+
+**Tracks and captures made before.** Each of their frames is one picture throughout (its picture, depth, camera, mask, things and ids were
+all made from it), labelled up to half a track interval early: from a 30 fps video, 0.233 s at 2 a second (a track made on a processor) and
+0.033 s at 10 (on a GPU). Played, the frame and the figures lead the inset video by that much (a walker at 1.4 m/s, 0.33 m at 2 a second),
+and the frame at a keyframe's time joins its picture to the keyframe's depth and camera, which are from a picture 0.2 s earlier, so a moving
+person's pixels sit on another depth there. A capture's keyframes were one frame of a 30 fps video late (0.033 s): too little to matter. **A
+track made at 2 a second should be made again; one at 10 a second need not be.** A made track is not made again by asking (`POST
+/moment/{id}/track` answers 409 while `scene.json` has its `track`): take the moment's `track` entry out of `scene.json` (or its `track/`
+folder away) and ask, or the viewer's "Make it".
+
+**What it changed on the simulated walk** (its video at 5 a second, the track at 2, the things placed from the true masks; no model run). The
+saved track's pictures were 0.2 s after their `t` at whole seconds and 0.1 s after it at half seconds; `place_true.py` matched the 20 at half
+seconds right and the 20 at whole seconds to the picture 0.2 s early, and cast their masks and read their truth there. People's feet:
+
+| | n | median | 90th percentile |
+| --- | --- | --- | --- |
+| before: masks and truth at the old times | 77 | 32.0 cm | 63.8 cm |
+| the same places, the truth at the pictures' times | 77 | 31.0 cm | 65.0 cm |
+| after: masks and truth at the pictures' times | 83 | 33.2 cm | 74.0 cm |
+
+By figure (median / p90, cm), before and after: the two who cross the view 42.7 / 88.4 and 36.0 / 49.5 against 36.7 / 54.8 and 23.3 / 46.1;
+the one ahead 25.1 / 45.3 against 25.6 / 41.0; the far one who walks a curve and the one who stands are found in more frames (9 against 14, 6
+against 8 samples) and add far samples (37 / 84 against 55 / 108, 45 / 82 against 52 / 115); 0 against 3 id switches (6 against 8 tracks), the
+speed's error 0.13 / 1.15 against 0.11 / 1.16 m/s. **So on the simulated walk the foot error is not the timing:** the people who cross the view gain, the
+far ones now found add error, and the median stays at 32 to 33 cm. The walk's frames were at most 0.2 s off, and half of them were already
+matched right; a real 30 fps walk's track at 2 a second was off by 0.233 s in every frame, which nothing scored.
+
+    ffmpeg -framerate 2 -i TRACK/f%06d.jpg -pix_fmt yuv420p -c:v libx264 -crf 12 PICTURES.mp4
+    uv run python eval/videoscan/place_true.py TRACK SIM --video PICTURES.mp4
+
+(The track's own pictures as the video, so that the things are placed from the pictures the track holds: a track made before decodes, with
+the fixed filter, to other pictures than its own.)
+
+## Object ids
+
+Which followed thing each pixel of a track frame shows, for a viewer that moves a thing's pixels by its velocity between two frames
+([Present splats](#present-splats)). Code: `ingest/videoscan/ids.py`, written by the placing step (`objects.build`).
+
+- **The file.** `track/<key>.id8` beside `<key>.jpg`, `.f16` and `.u8`: one byte a pixel, row-major, the same width and height as the
+  frame's mask. `0`: no object; `v` from 1 to 254: the object of `track/objects.json` whose `id` is `v`; `255`: a pixel of the frame's
+  mask that belongs to no followed object (a mover the person model did not find, an instance that was never followed, or one whose id
+  is past 254). `255` is never outside the mask.
+- **The index.** A frame that has the file gains `"ids": {"file": "<key>.id8", "w": W, "h": H}` in `frames.json`, whose `version` stays 1.
+  A frame in which no followed thing is seen has no file, and neither has any frame of a track made before request 78: the viewer then
+  moves nothing. A thing's velocity is not stored again: the viewer reads it from `objects.json`.
+- **A thing's pixels.** Its instance's mask (the person model's, at the picture's size) on the track's grid (`people.fit`: a cell is set
+  where half the pixels it covers are), grown as the people of the frame's mask are (`people.PEOPLE_GROW` at 256 columns, `movers.band`)
+  but only into that mask, so that the rim where the depth is a blend of the person and what is behind goes with them. Where two things
+  overlap, the nearer one's (by the distance of its place from the camera). A followed thing that is no mover (a parked car) has its id
+  outside the mask too.
+- **When.** Ids are final only when every frame is followed (`follow.Tracker.finish`), so the step keeps a map a frame of the instances
+  placed in it, numbered in that frame (`ids.paint`), and writes the files with the final ids at its end (`ids.final`), then
+  `objects.json` and the index. An instance's mask at the picture's size is kept only until its frame is followed. Peak, for a 60 s
+  clip at 10 frames a second: 600 maps of 252 x 140 (a 16:9 video's depth, 21 MB) or 189 x 252 (a 3:4 portrait one's, 29 MB), beside
+  one batch's instance masks (6 pictures, a byte a pixel: 0.3 MB an instance at 640 x 480), which the step held before.
+- **Removed with the objects.** A track made again, and an objects step that was stopped or failed, have no ids files and no `ids`
+  lines (`objects.remove`).
+- **Served** by `GET /vault/{date}/moments/<id>/track/<key>.id8` as `application/octet-stream`, as the depths and masks are.
+
+**The motion it gives** (`eval/videoscan/present.py`, from files only, on the simulated walk with walkers: its track at 2 frames a
+second, the things placed from the true masks, `objects_truemask.json`, as `place_true.py` writes it, each frame at the time of the
+picture it holds: [A frame's time](#a-frames-time)). A followed thing's place at `t_k + dt` told as `p_k + v_k dt`, with the viewer's
+velocity (the central difference of the track's samples, 0 where its speed is 0), for `dt` of a quarter and half an interval either side
+of the frame (up to 0.25 s), against the truth's place then: 105 matched seen samples, each at the four `dt` (420):
+
+| | Held at `p_k` | Moved by `v_k dt` |
+| --- | --- | --- |
+| The step alone (the truth's own step from the frame's time), median / p90 | 15.6 / 31.3 cm | 1.9 / 27.5 cm |
+| ... of people walking then (304) | 21.2 / 31.7 cm | 3.1 / 27.5 cm |
+| The place, median / p90 | 41.1 / 103.9 cm | 35.8 / 103.9 cm |
+
+The velocity takes nine tenths of the motion between frames away. What the place was off by at the frame's own time stays (moved, the
+place's median is 34.2 to 38.0 cm at every `dt`): moving a place does not make it more right, so the place's numbers move less, and for
+`dt` after the frame's time, where the simulated walk's places happen to lie ahead of the truth, the held place is the nearer by a few cm
+(31.3 against 35.8 cm at +0.125 s). That lead is not the frames' timing: it is the same with each frame at its picture's own time. Not
+measured: a real walk (no truth), a track at 10 frames a second (half an interval is 0.05 s there, and the step to take away five times
+smaller), and what the viewer draws. (Measured before the frames' times were right: 15.6 / 31.3 against 1.8 / 16.8 cm for the step, 42.6 /
+92.0 against 36.0 / 88.6 cm for the place.)
+
+    uv run python eval/videoscan/present.py MOMENT SIM --objects objects_truemask.json
+
+## A people-free place
+
+The place a replay draws behind the present is the scan's trained splat, and it is trained with the movers masked out of what Brush
+learns from: each training picture's `capture/movers/` mask (the free-space test's joined with the person model's, [People are
+movers](#people-are-movers)), grown by `dataset.MASK_GROW` (6 px at 256 columns, about a shoe at 3 m: the masks miss lower legs and
+shoes), becomes `train/masks/<stem>.png`, which Brush 0.3.0 reads by its own rule (docs/splat.md, "Masks"). `scene.json`'s
+`splat.training` says `masked` and `masked_share`. A splat trained before this whose capture has movers is trained again by the API
+on its own, once, behind every other job, the old one shown until the new one is written; `GET /moment/{id}` says `splat_stale` meanwhile.
+
+**What the masks leave** (`eval/videoscan/present.py`, the 16 keyframes of the simulated walk with walkers at 640 x 360, against the
+figures cast at the render's true cameras):
+
+| `MASK_GROW` | Walking people's pixels left in | The standing person's left in | Other pixels thrown out |
+| --- | --- | --- | --- |
+| 0 | 56.5% | 96.7% | 1.1% |
+| 2 | 51.2% | 93.6% | 2.4% |
+| 4 | 47.1% | 90.5% | 3.8% |
+| **6** | **44.0%** | **88.5%** | **5.3%** |
+| 8 | 41.2% | 86.2% | 6.8% |
+| 12 | 35.8% | 78.9% | 10.1% |
+
+These are the free-space test's masks alone: the person model does not see the walk's box figures, so its masks, which a real video's
+capture has, are not in them. What leaks is mostly whole people that test cannot see: the walker the camera follows (every view that
+could look through him has him in the way) and the one who stands, which on a real walk are what the person model finds (request 75:
+the free-space test alone missed them there too). A pixel of the place thrown out of one picture is seen by the pictures before and
+after it; a person's pixel left in is a ghost. Each pixel of growth up to 6 takes about 2 points off the leak for 0.7 of waste, and
+less beyond.
+
+    uv run python eval/videoscan/present.py MOMENT SIM --grow 0 2 4 6 8 12
+
+## Present splats
+
+At video time `t` the replay draws the place, and what moves where it is at `t`: nothing from another time (request 78). In a scan's
+**Splat view** (the trained splat) Live draws the track frame alive at `t` as splats (`components/live/PresentLayer.tsx`); the Points and Mesh
+views draw it as sheets (`TrackLayer`), and so does the Splat view when frames keep failing to build (below). `SplatView` decides, once
+(`present && !sheetsOnly`), and `window.__present.mode` says `splats` or `sheet`. Either way the present is drawn **over the place**, in the
+view's overlay pass after the place and the ground's picture with the depth cleared, as the figures are: the overlay has a Spark renderer of
+its own, which sorts the present's splats among themselves, and the place keeps its splat tree and budget to itself.
+
+**Why over, and no carve.** Drawn in the place's own Spark pass, sorted with the place's splats, the present was hidden from the Live stand (8 m
+behind and above the phone) by the place between the viewer and the frame (a real walk: seen at 3 s, hidden at 9, 15 and 21 s), and the
+ground's picture, drawn after the place's splats (which write no depth), covered its people. A carve that hid the place's splats nearer the
+frame's camera than the frame's depth only cleared what that camera saw through, not what stands between the stand and the frame. Drawn over
+the place, the present is seen at all four times, and the carve became a test of what the present covers anyway: from the Live stand, with the
+carve and without it, 0 of the picture's pixels differed at 9, 15 and 21 s and 0.5 % at 3 s (a strip where the place shows between the frame's
+surfels seen at a slant), and from the frame's own camera none; while it made Spark make every splat of the place again at each new frame,
+ten times a second over up to 2 M splats. It was taken out.
+
+**Which frame is alive** (`lib/lifetime.ts`, `scripts/lifetime.test.mjs`). History is 0 until the person moves the slider
+(`DEFAULT_HISTORY_S`); the slider still reaches the track's `history_s`. At history 0 the alive frame is the nearest to `t`, the later one from
+the midpoint between two frames on, and a frame is never alive farther than `MAX_HOLD` (1) frame interval from its own time: one missing frame
+is covered by its two neighbours, a longer gap shows the place alone, and before the first frame or after the last by more than an interval
+nothing of the track is drawn. With a history `h > 0`, the frames of `(t − h, t]` as before (and the frame at `t` while it is within the hold);
+the earlier ones draw their still pixels only, as the sheets do.
+
+**A frame not built yet, or not to be had.** Only a built frame is drawn. While the frame alive is being built, the one on show stays, up to
+`LATE_HOLD_S` (0.5 s) past its hold (`heldFrame`), so the place does not blink between two frames; a frame stays on show at most its hold and
+that from the video's time, and none is held outside the track. A frame that fails is tried again `LOAD_TRIES` (3) times, `RETRY_AFTER_MS`
+(500 ms) times the tries apart (`TrackFrames`, the sheets' loader too), and then skipped: the frame before it stays within the same limit. Only
+when `FAILED_FRAMES_TO_SHEETS` (3) frames have failed every try does the Splat view draw the track as sheets. On the day's stage the first
+frames are built while the playhead is before the scan (`warm`), so the scan's Live begins with a frame: on a real walk played through the
+day, 75 of 75 samples inside the span had exactly one frame on show (3 of 96 had none before, all while the first frame was built).
+
+**A frame as splats** (`lib/presentSplats.ts`, `scripts/present-splats.test.mjs`). One surfel a depth sample, up to `PRESENT_SPLATS` (65,536)
+a frame, thinned by `presentStride` beyond it (the server's 256 x 192 maps are whole): its centre the sample's pixel unprojected at its depth
+into the scan's world (the frame's `c2w` as it is), its width across the ray `SURFEL_SIGMA` (0.8, Spark's own `imageSplats` default) of the
+pixel's footprint at that depth, its depth along the ray `SURFEL_THIN` (0.1) of its width, its z axis on the ray: a disc facing the camera that
+took it. Its colour is the picture's, resampled to the depth's size by a box filter (`boxResample`: the mean of the pixels the sample covers; a
+smoother kernel bleeds a moving thing's colour into the samples round its silhouette, which then stay behind when it moves). A sample with no
+depth has no splat; nothing is made up. The splats are in runs by object id (`ids`, [Object ids](#object-ids)) and by mover (the mask).
+
+**What moves.** A run of a followed object (id 1 to 254) is its own Spark `SplatMesh`, moved as a whole by its place: its velocity at the
+frame on show times `t − t_k`, at most the time a frame is on show. The velocity is the central difference of the object's places in
+`objects.json` around the frame's sample (one-sided at its first and last), 0 where it has no sample at that time or the tracker says its
+speed is 0. At the midpoint the two frames' predictions of a thing at constant velocity are the same place (the unit test checks it at 2 and 10
+frames a second). A mesh a run rather than a `dyno` modifier with a per-splat id: Spark 2.3.1 makes every splat of a renderer's meshes again
+whenever any of them changes (`SplatAccumulator.prepareGenerate`), so the two cost the same pass, and a mesh needs no id on the GPU; in the
+overlay's own renderer that pass is the present's splats alone. With Figures on, the movers' runs are not drawn: the figure stands in for them.
+
+**Built, kept and fetched ahead.** Frames are built as the sheets are fetched (`TrackFrames` in `lib/trackSheets.ts`, `LOADS_AT_ONCE` at once),
+kept in a cache of `MAX_SHEETS`, and the second after `t` is built before it is needed (`presentWanted`). A 256 x 192 frame is 49,152 splats,
+16 bytes each on the GPU (0.8 MB): 38 MB at most for the cache. Measured on the 2-core cloud box in Chromium (software rendering, medians of 6,
+a 640 x 480 picture): the box filter 8.4 ms, the surfels 9.7 ms, Spark's packing 12.7 ms, 31 ms of the page's thread a frame; at 10 frames a
+second that is a third of this machine's thread while the video plays. New frames compile no new shader: 2 programs after the first frame and
+after the sixth. The cost on a GPU has not been measured (none here).
+
+**Freeing the view.** A Spark renderer sorts in a worker and reads the splats back from the GPU first; freed with that in flight it rejected
+the work where nothing caught it (the page errors "Worker terminate" and "No target" on switching Splat to Mesh, seen before this change too:
+1 in 18 switches on a real walk, from `SparkRenderer.dispose`). `SplatView` frees its two renderers, and then the WebGL renderer, once neither
+has work in flight, waiting at most `SPARK_IDLE_MS` (3 s); the canvas goes at once. Since, no page error in 26 switches (a rare race: the
+counts say little alone; the wait removes its cause).
+
+**The day plays the scan.** On the day's stage (`components/diorama/ScanStage.tsx`), while the playhead is inside the scan's span and the scan
+has a track, the stage is the scan's Live at the same seconds into the video, through the same views: the camera at the Live stand, no history,
+no figures, and no phone marker or path walked on the mesh. Outside the span it is the place, as before. The stage's `data-live` and the badge
+"Live · depth estimate" say which. The point preview is never the stage while a mesh or a splat exists (`bestScene`).
+
+`window.__present` (development and test builds): `{mode, t, alive, splats, offsets}`, the frames on show (their keys), the present splats
+drawn, and each followed object's offset from where its frame saw it (metres, by id).
 
 ## Where it lives
 

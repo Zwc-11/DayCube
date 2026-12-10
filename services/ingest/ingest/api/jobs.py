@@ -42,8 +42,10 @@ Work = Callable[
 Imagine = Callable[[Step, Callable[[], bool], int], Record]
 # What waiting work is ranked by, the lower first: every scan goes before any track, every track before any training and every
 # training before any painting. A track needs the depth models, which a painting takes off the card (``imagined.job``); a
-# training needs the card, and the painting's 9.4 GB of its 12 do not fit beside Brush's.
-VIDEO, TRACK, SPLAT, IMAGINE = 0, 1, 2, 3
+# training needs the card, and the painting's 9.4 GB of its 12 do not fit beside Brush's. A splat trained again because it was
+# trained with its people in it (``api.videos.retrain_later``) is a training too, but waits behind every other job: what a new
+# video makes is wanted first.
+VIDEO, TRACK, SPLAT, IMAGINE, AGAIN = 0, 1, 2, 3, 4
 RANK = {"video": VIDEO, "track": TRACK, "splat": SPLAT, "imagine": IMAGINE}
 WORDS = {  # what the log says and what the job says (a failure that is not meant for people) when work fails
     "video": ("Video scan failed", "The video could not be scanned"),
@@ -163,9 +165,10 @@ class Jobs:
             self.work.put((VIDEO, next(self.order), job_id, scan))
         return job_id
 
-    def admit_moment(self, kind: str, date: str, moment: str, work: Imagine) -> str:
+    def admit_moment(self, kind: str, date: str, moment: str, work: Imagine, rank: int | None = None) -> str:
         """The job of ``kind`` (``imagine``, ``track`` or ``splat``) for the scan ``moment`` of ``date``: the one already queued
-        or running for the moment, else a new one, ranked as ``RANK`` says. ``work(step, stopped, preempted)`` is the work;
+        or running for the moment, else a new one, ranked as ``RANK`` says (or as ``rank``). ``work(step, stopped, preempted)``
+        is the work;
         ``stopped()`` turns true while a video waits, and the work then raises ``Preempted``: the job is queued again, behind
         that scan, with its ``preempted`` one more. Its ``result`` is what ``work`` returns."""
         with self.lock:
@@ -175,7 +178,12 @@ class Jobs:
             job_id = self.register(kind, date, moment=moment, preempted=0)
             self.start()
         self.work.put(
-            (RANK[kind], next(self.order), job_id, lambda key, step: work(step, self.dropped, self.preempted(key)))
+            (
+                RANK[kind] if rank is None else rank,
+                next(self.order),
+                job_id,
+                lambda key, step: work(step, self.dropped, self.preempted(key)),
+            )
         )
         return job_id
 
@@ -189,11 +197,11 @@ class Jobs:
         scan and goes before every training and painting."""
         return self.admit_moment("track", date, moment, track)
 
-    def admit_splat(self, date: str, moment: str, train: Imagine) -> str:
+    def admit_splat(self, date: str, moment: str, train: Imagine, *, again: bool = False) -> str:
         """The training of the scan ``moment`` of ``date`` as a photographic splat (``admit_moment``): it waits behind every scan
-        and track and goes before every painting. A training that gives way to a video begins again after it: Brush has
-        nothing to go on from."""
-        return self.admit_moment("splat", date, moment, train)
+        and track and goes before every painting; ``again`` (a splat trained again, ``AGAIN``), behind every job. A training that
+        gives way to a video begins again after it: Brush has nothing to go on from."""
+        return self.admit_moment("splat", date, moment, train, AGAIN if again else None)
 
     def start(self) -> None:
         """The thread that does the work, one at a time, begun once (``self.lock`` held)."""
@@ -286,8 +294,8 @@ class Jobs:
 
     def work_through(self) -> None:
         while True:
-            *_, job_id, work = self.work.get()
-            self.run_work(job_id, work)
+            rank, _, job_id, work = self.work.get()
+            self.run_work(job_id, work, rank)
 
     def tell(self, job_id: str, name: str, done: int, total: int) -> None:
         """A step of a scan: its ``name`` is the message, with how far it is when it has a count (``total``
@@ -298,10 +306,10 @@ class Jobs:
         else:
             self.update(job_id, message=name, total=0)
 
-    def run_work(self, job_id: str, work: Work) -> None:
+    def run_work(self, job_id: str, work: Work, rank: int) -> None:
         """A scan, a track, a training or a painting, to its end. A track, training or painting that gives way to a video is queued
-        again. A job that was cancelled while it waited its turn (``cancel``) is not run, whether or not the registry has let it go
-        since."""
+        again at the ``rank`` it was queued at (a training again, ``AGAIN``, stays behind every other job). A job that was cancelled
+        while it waited its turn (``cancel``) is not run, whether or not the registry has let it go since."""
         with self.lock:
             job = self.jobs.get(job_id)
             if job is None or job["status"] != "queued":
@@ -314,7 +322,7 @@ class Jobs:
             with self.lock:
                 job = self.jobs[job_id]
                 job.update(status="queued", message=WAITING, pct=0, total=0, preempted=job["preempted"] + 1)
-            self.work.put((RANK[job["kind"]], next(self.order), job_id, work))
+            self.work.put((rank, next(self.order), job_id, work))
         except (RuntimeError, ValueError) as error:  # worded for a person (``videoscan.run``, ``splat.run``)
             self.update(job_id, status="failed", message=str(error))
         except Exception:

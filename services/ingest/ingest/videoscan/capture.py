@@ -28,7 +28,7 @@ import numpy as np
 from ..moments.media import executable
 from . import movers
 from . import people as people_masks
-from .keyframes import Info
+from .keyframes import Info, at_rate
 
 LONG_SIDE = 1920  # the keyframe video is no larger than this, on its long side
 
@@ -53,8 +53,8 @@ def intrinsics(K: np.ndarray, video: tuple[int, int], maps: tuple[int, int]) -> 
 def keyframe_video(
     video: Path, target: Path, fps: float, idx: np.ndarray, info: Info, long_side: int
 ) -> tuple[int, int]:
-    """The keyframes alone as a video, each shown at its own time (variable frame rate), at the
-    source's size (capped at ``long_side``), stamped with the source's creation time (the importer
+    """The keyframes alone as a video, each shown at its own time (variable frame rate), the same pictures ``keyframes.grab``
+    takes (``keyframes.at_rate``), at the source's size (capped at ``long_side``), stamped with the source's creation time (the importer
     files a capture by it). It has no sound: a phone's audio would run on past the last keyframe, and a
     Stray Scanner capture has none. Returns its width and height."""
     k = min(1.0, long_side / max(info.w, info.h))
@@ -62,7 +62,7 @@ def keyframe_video(
     select = "+".join(f"eq(n\\,{i})" for i in idx)
     subprocess.run(
         [executable("ffmpeg"), "-nostdin", "-v", "error", "-y", "-i", str(video),
-         "-vf", f"fps={fps},select='{select}',scale={w}:{h}", "-fps_mode", "vfr", "-an",
+         "-vf", f"{at_rate(fps)},select='{select}',scale={w}:{h}", "-fps_mode", "vfr", "-an",
          "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p", "-metadata", f"creation_time={info.made}", str(target)],
         check=True,
     )  # fmt: skip

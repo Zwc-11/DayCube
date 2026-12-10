@@ -15,7 +15,7 @@ const { createVideoClock } = await load('videoClock');
 const { poseAt, createCameraPose } = await load('cameraPose');
 const { scanPlacement, threeFromOpenCV } = await load('liveSheet');
 const { standView, smoothedHeading, standUnit } = await load('meshStand');
-const { TIME_EPS_S, MAX_SHEETS, SPARE_SHEETS, MAX_FPS, PREFETCH_AHEAD_S, SheetCache, frameAt, historyAt, prefetchAt, shownAt, wantedAt, historyLimitS, trackPoseAt, trackHeadings, LIVE_STAND, siblingUrl, parseTrack } = player;
+const { TIME_EPS_S, MAX_SHEETS, SPARE_SHEETS, MAX_FPS, PREFETCH_AHEAD_S, SheetCache, frameAt, historyAt, prefetchAt, shownAt, wantedAt, historyLimitS, trackPoseAt, trackHeadings, LIVE_STAND, siblingUrl, parseTrack, idsOf } = player;
 
 /** Frames at 10 a second, ``count`` of them: t = 0, 0.1, ... */
 const frames = (count = 51, fps = 10) => Array.from({ length: count }, (_, k) => ({ key: `f${String(k).padStart(6, '0')}`, t: k / fps }));
@@ -206,6 +206,22 @@ test('parseTrack takes a whole track and says what is wrong with one that is not
   assert.throws(() => parseTrack(goodTrack({ frames: [{ ...goodFrame(0), mask: undefined }] })), /lacks a file/);
   assert.throws(() => parseTrack(goodTrack({ frames: [{ ...goodFrame(0), image: { file: 'a.jpg', w: 0, h: 4 } }] })), /lacks a file/);
   assert.throws(() => parseTrack(goodTrack({ frames: [{ ...goodFrame(0), mask: file('m.u8', 5, 3) }] })), /depth's size/);
+});
+
+test('idsOf: a frame\'s object ids where it lists a file of its mask\'s size; none for an older frame or one that does not hold', () => {
+  const frame = goodFrame(0);
+  assert.equal(idsOf(frame), null); // a track from before ids: nothing moves
+  const ids = file('f000000.id8', frame.mask.w, frame.mask.h);
+  assert.deepEqual(idsOf({ ...frame, ids }), ids);
+  const warn = console.warn;
+  console.warn = () => undefined;
+  try {
+    assert.equal(idsOf({ ...frame, ids: file('f000000.id8', frame.mask.w + 1, frame.mask.h) }), null);
+    assert.equal(idsOf({ ...frame, ids: { w: frame.mask.w, h: frame.mask.h } }), null);
+    assert.equal(idsOf({ ...frame, ids: null }), null);
+  } finally {
+    console.warn = warn;
+  }
 });
 
 test('the cache keeps the newest uses, evicts the oldest and says so, and a read is a use', () => {

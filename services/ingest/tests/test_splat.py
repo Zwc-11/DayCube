@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import stat
 import struct
 import subprocess
@@ -23,8 +24,10 @@ from ingest.splat import brush, dataset, export, mesh
 from ingest.splat import frames as mesh_frames
 from ingest.splat.run import SplatError, cameras, find_capture, mesh_moment, splat_moment
 from ingest.vault import Vault, read_json
+from ingest.videoscan import movers
+from ingest.videoscan.capture import write_maps
 
-pytestmark = pytest.mark.skipif(not __import__("shutil").which("ffmpeg"), reason="needs FFmpeg")
+pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs FFmpeg")
 
 W, H, F = 640, 480, 500.0  # video size and focal length
 GROUND_Y, WALL_X = -1.4, 2.0
@@ -239,6 +242,55 @@ def make_model_capture(
             "metres_per_unit": 1.0, "reach_m": MODEL_REACH_M, "seconds": 1.0}  # fmt: skip
     return make_capture(folder, frames=frames, video_size=(640, 360), maps_size=maps_size, fps=1.0,
                         depth_limit_m=9.0, depth_scales=depth_scales, info=info, **scene)  # fmt: skip
+
+
+def with_movers(capture: Path, boxes: dict[int, tuple[slice, slice]]) -> np.ndarray:
+    """``capture`` (a depth model's: ``make_model_capture``) with a ``movers/`` folder: in each keyframe of ``boxes`` (its number ->
+    rows, columns at the maps' size) a rectangle of movers, in the others none; its ``capture.json`` says their share, as
+    ``videoscan.capture.write`` does. Returns the masks (n, h, w)."""
+    info = json.loads((capture / "capture.json").read_text())
+    (mw, mh), n = info["depth"], info["keyframes"]
+    moving = np.zeros((n, mh, mw), bool)
+    for k, (rows, cols) in boxes.items():
+        moving[k, rows, cols] = True
+    write_maps(capture / "movers", moving.astype(np.uint8) * 255, "gray")
+    (capture / "capture.json").write_text(json.dumps(info | {"movers_share": round(float(moving.mean()), 4)}))
+    return moving
+
+
+def test_a_picture_with_movers_has_a_mask_brush_finds_by_its_stem_and_a_picture_without_has_none(
+    tmp_path: Path,
+) -> None:
+    capture = make_model_capture(tmp_path / "walk")
+    moving = with_movers(capture, {2: (slice(40, 120), slice(100, 140)), 5: (slice(0, 30), slice(0, 20))})
+    report = dataset.build(capture, tmp_path / "train", target=100, long_side=320, say=lambda _: None)
+    assert report["size"] == [320, 180]  # the maps' own size here: no resizing between them
+    folder = tmp_path / "train" / dataset.MASKS
+    pictures = [
+        Path(f["file_path"]) for f in json.loads((tmp_path / "train" / "transforms.json").read_text())["frames"]
+    ]
+    # Brush's lookup: the file with the picture's stem in <the pictures' folder>/../masks; only the two pictures with movers have one
+    assert {p.parent.name for p in pictures} == {"images"}
+    assert sorted(p.name for p in folder.iterdir()) == [f"{pictures[2].stem}.png", f"{pictures[5].stem}.png"]
+    got = dataset.read_maps([folder / f"{pictures[k].stem}.png" for k in (2, 5)], "gray", "u1")
+    assert got.shape == (2, 180, 320) and set(np.unique(got)) == {0, 255}  # Brush's polarity: 0 is not learned from
+    reach = movers.band(320, dataset.MASK_GROW)
+    for mask, k in zip(got, (2, 5), strict=True):
+        assert ((mask == 0) == movers.grow(moving[k], reach)).all()  # the movers grown by the named constant
+    share = float((got == 0).sum()) / (18 * 180 * 320)  # over every training picture, the ones without a mask too
+    assert report["masks"] == {"pictures": 2, "share": round(share, 4)} and 0 < share < 0.02
+    shutil.rmtree(capture / "movers")
+    again = dataset.build(capture, tmp_path / "again", target=100, long_side=320, say=lambda _: None)
+    assert again["masks"] is None and not (tmp_path / "again" / dataset.MASKS).exists()  # no movers, no masks
+
+
+def test_a_mask_is_a_png_of_its_pictures_own_size_that_ffmpeg_reads_back(tmp_path: Path) -> None:
+    left_out = np.zeros((7, 13), bool)  # an odd size: no row is padded
+    left_out[2:5, 3:11] = True
+    dataset.write_mask(tmp_path / "00003.png", left_out)
+    assert dataset.png_size(tmp_path / "00003.png") == (13, 7)
+    decoded = dataset.read_maps([tmp_path / "00003.png"], "gray", "u1")[0]
+    assert (decoded == np.where(left_out, 0, 255)).all()
 
 
 def test_a_depth_models_capture_is_trained_from_its_first_frame_to_its_reach(tmp_path: Path) -> None:

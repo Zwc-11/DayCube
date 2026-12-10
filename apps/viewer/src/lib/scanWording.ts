@@ -42,14 +42,18 @@ export function meshCaption(mesh: Pick<SceneMesh, 'frames' | 'triangles'>): stri
   return `mesh, ${mesh.triangles.toLocaleString()} triangles${framesPhrase(mesh)}`;
 }
 
+/** What a scan's 3D scene is, in a line: what is drawn (the trained splat, else the point preview), then a training that is going or failed. A
+ *  splat trained once stays drawn while it is trained again (the API does that on its own for one trained with its people: docs/splat.md), so
+ *  a training that fails then names the splat, not the points. */
 export function splatSummary(splat: SceneSplat): string {
-  if (splat.status === 'trained' && splat.training) {
-    const psnr = splat.training.psnr_db ? `, ${splat.training.psnr_db.toFixed(1)} dB on frames it never saw` : '';
-    return `${(splat.splats ?? 0).toLocaleString()} splats, trained in ${Math.round(splat.training.minutes)} min${psnr}`;
-  }
-  if (splat.status === 'training') return `${pointsName(splat, true)} now; training the splat on the GPU`;
-  if (splat.status === 'failed') return `${pointsName(splat, true)}; training failed (${(splat.error ?? '').split('\n')[0].slice(0, 80)})`;
-  return `${splat.points.toLocaleString()} ${pointsName(splat)}; not trained yet`;
+  const trained = splat.training && (splat.status === 'trained' || splat.trained) ? splat.training : null;
+  const drawn = trained
+    ? `${(splat.splats ?? 0).toLocaleString()} splats, trained in ${Math.round(trained.minutes)} min${trained.psnr_db ? `, ${trained.psnr_db.toFixed(1)} dB on frames it never saw` : ''}`
+    : null;
+  const reason = (splat.error ?? '').split('\n')[0].slice(0, 80);
+  if (splat.status === 'training') return drawn ? `${drawn}; training it again on the GPU` : `${pointsName(splat, true)} now; training the splat on the GPU`;
+  if (splat.status === 'failed') return drawn ? `${drawn}; training it again failed (${reason})` : `${pointsName(splat, true)}; training failed (${reason})`;
+  return drawn ?? `${splat.points.toLocaleString()} ${pointsName(splat)}; not trained yet`;
 }
 
 /** The Imagined badge: "Imagined 66%", the share of the view that a model painted (``painted_share``, 0 to 1). */

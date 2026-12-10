@@ -8,7 +8,8 @@ job, which is queued again behind that scan, and the frames written are kept; th
 runs at the same rate (``track.read_partial``), else starts over.
 
 When the frames are made and the person model runs, the job goes on to the things in them (``objects``: ``track/objects.json``,
-listed in the index): the people, cars and the like, each with a place, a size and a heading in every frame. They are one more
+listed in the index, and each frame's ``.id8``, which thing each pixel shows, ``ids``): the people, cars and the like, each with a
+place, a size and a heading in every frame. They are one more
 step of the same job, after the frames and with the same models; where they cannot be made (no person model, a failure) the track
 stands without them, and says so in the log. A track that is made again loses them until they are made again.
 """

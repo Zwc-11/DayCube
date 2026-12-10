@@ -1,4 +1,4 @@
-import type { TrackFrame, TrackIndex } from '@daycube/api-client';
+import type { TrackFile, TrackFrame, TrackIndex } from '@daycube/api-client';
 import type { CameraPose } from './cameraPose';
 import type { Vec3 } from './meshFrames';
 import type { Stand } from './meshStand';
@@ -178,6 +178,18 @@ export function parseTrack(json: unknown): TrackIndex {
     if (frame.mask.w !== frame.depth.w || frame.mask.h !== frame.depth.h) throw new Error(`${at} has a mask that is not its depth's size`);
   });
   return index as TrackIndex;
+}
+
+/**
+ * A frame's object ids file (``"ids": {"file", "w", "h"}``, a byte a depth sample): null for a frame without one, which is every frame of an
+ * older track, and for one that is not a plain file of the mask's size (``console.warn`` says so); the frame then moves nothing.
+ */
+export function idsOf(frame: TrackFrame): TrackFile | null {
+  const ids = (frame as TrackFrame & { ids?: unknown }).ids;
+  if (ids === undefined || ids === null) return null;
+  if (isFile(ids, 'file') && (ids as TrackFile).w === frame.mask.w && (ids as TrackFile).h === frame.mask.h) return ids as TrackFile;
+  console.warn(`The track's frame ${frame.key} has object ids that are not a file of its mask's size; it moves nothing.`);
+  return null;
 }
 
 /**

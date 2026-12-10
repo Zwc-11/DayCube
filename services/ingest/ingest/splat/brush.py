@@ -176,6 +176,15 @@ class Progress:
                 self.step, self.total = done, total
 
 
+class Failed(RuntimeError):
+    """Brush ended with an error, or without its splat: ``progress`` is how far it got (its steps, its held-out evaluations and
+    its last lines), for a caller that answers an early failure differently from a late one (``run``'s masks)."""
+
+    def __init__(self, message: str, progress: Progress) -> None:
+        super().__init__(message)
+        self.progress = progress
+
+
 def train(
     dataset: Path,
     export: Path,
@@ -193,7 +202,9 @@ def train(
 ) -> Progress:
     """Train on ``dataset`` (its transforms.json) and write ``export/splat.ply``. ``growth_stop_iter`` is the step after
     which splats stop growing (Brush's own, 15000 of its 30000, where None). ``stopped()`` is asked every ``STOP_POLL_S``
-    seconds from a thread of its own; once it says so Brush's process is ended and ``Stopped`` is raised (nothing is kept)."""
+    seconds from a thread of its own; once it says so Brush's process is ended and ``Stopped`` is raised (nothing is kept).
+    ``Failed`` where Brush exits with an error or without its splat. A ``masks/`` folder beside the dataset's pictures is Brush's
+    own to read (``dataset``'s docstring): nothing is passed for it."""
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError("Brush timeout must be finite and positive")
     exe = install()
@@ -293,5 +304,5 @@ def train(
     progress.seconds = time.monotonic() - started
     if code != 0 or not (export / "splat.ply").is_file():
         tail = "\n".join(progress.lines[-12:])
-        raise RuntimeError(f"Brush exited with {code} and no splat.ply:\n{tail}")
+        raise Failed(f"Brush exited with {code} and no splat.ply:\n{tail}", progress)
     return progress

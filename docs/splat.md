@@ -60,6 +60,23 @@ No structure from motion is run. ARKit already knows where the camera was for ev
   | Stray's poses read as already OpenGL | 23% | 41 | | 26 |
 
   The second reading fails both tests.
+- **Masks: a place without people.** A capture with movers (a depth model's, [What moves](#what-moves-ingestvideoscanmoverspy))
+  gives each training picture that has one a mask, `train/masks/<stem>.png` beside `train/images/<stem>.jpg`: its movers grown by
+  `MASK_GROW` (6 px at 256 columns: the masks miss lower legs and shoes; 0.10 m at 3 m with a phone's 69 degree lens) at the picture's
+  size, 0 where Brush is not to learn and 255 where it is (`dataset.training_mask`, `write_mask`, `write_masks`). The trained splat is
+  then the place with no person in it, at none of the places they stood. Brush 0.3.0's rule, read in its source at the tag `v0.3.0`
+  (file and line in `dataset.py`'s docstring):
+  - **Lookup.** The mask of `<dir>/<stem>.<ext>` is the file with that stem in `<dir>/../masks/` (`find_mask_path`), looked for frame by
+    frame: a picture without one is trained on whole, so a set may mix the two, and a picture with no mover has no mask file.
+  - **Polarity.** The mask's grey value becomes the picture's alpha, and the loss is multiplied by it: 0 is not learned from.
+    The mask is paired with the picture pixel by pixel, so it is written at the picture's own size.
+  - **The held-out score is not masked.** Brush's evaluation (`eval.rs`) compares every pixel's colour for the PSNR and the SSIM, so
+    the people in the held-out pictures count as error against a splat trained without them: a masked scan's held-out PSNR is lower
+    than the same scan's unmasked, and that drop is not the place getting worse. Nothing here scores the masked pixels apart.
+
+  `dataset.json` has `masks: {pictures, share}` (None without movers). On the simulated walk with walkers the masks leave in 44.0% of
+  the walking people's pixels and throw out 5.3% of the rest, with the free-space test's movers alone (the sweep and why:
+  [live.md, "A people-free place"](live.md#a-people-free-place)).
 
 ## The mesh (`ingest/splat/mesh.py`)
 
@@ -193,7 +210,9 @@ queued again by itself.
 - **Time (estimate).** 15,000 steps take 730 s at the 20.5 steps a second of the forest run's first 1,800 steps, and 1,119 s at its
   13.4 average (36 to 38 min for 30,000). The test script waits `SPLAT_WAIT_S` = 1,500 s.
 - **Result.** `scene.json`'s `splat` gets `trained`, `splats`, `psnr_db` (the held-out frames' mean at the last step), `seconds`
-  (of Brush's run) and `training` (trainer, steps, minutes, ssim, `held_out_frames`, `eval_every`, resolution, SH degree, splat cap);
+  (of Brush's run) and `training` (trainer, steps, minutes, ssim, `held_out_frames`, `eval_every`, resolution, SH degree, splat cap,
+  `masked` and `masked_share`: whether the movers were masked out and the mean share of the training pictures' pixels that were, `false`
+  and 0 without movers; absent on a splat trained before request 78);
   `logs/scans.jsonl` gets a second line, `kind: "splat"`, with `status`, `preempted`, `device`, `psnr_db`, `seconds`, `splats`,
   `steps`. The viewer reads `splat.trained` and `splat.training.minutes/psnr_db`, so a video scan opens on the trained splat as soon
   as it is there.
@@ -271,7 +290,9 @@ In the order `ingest/videoscan/run.py` does it:
    moment (by `import-phone`'s importer), given its point preview (`splat_moment`), its mesh when
    Open3D is installed (`mesh_moment`), and with `--train` its trained splat:
    - `rgb.mp4`: the keyframes alone, each shown at its own time (variable frame rate), at the
-     video's size (at most 1920 px on the long side), without sound.
+     video's size (at most 1920 px on the long side), without sound. A keyframe's picture, here and in what the models were
+     shown, is the frame on screen at its time (`keyframes.at_rate`; before request 78 the frame half a scan interval later,
+     one frame of a 30 fps video: [live.md, "A frame's time"](live.md#a-frames-time)).
    - `odometry.csv`: per keyframe, the time, the camera's position (metres, y up), its orientation
      (a quaternion, OpenCV axes) and its intrinsics at the video's size; `camera_matrix.csv` has
      their median.
@@ -452,8 +473,34 @@ how to make its video and run it.
   537.8 px (true 535.4); the conversion took 584 s. Truck: the focal length is 583.2 px (COLMAP's
   581.3); the depth trusted reaches 17.9 m; the share of sky is 0.0044; the conversion took 331 s.
 
+- **A masked set Brush cannot train.** Where Brush fails on a set with masks before its first held-out evaluation (by then it has
+  read every training picture with its mask; the first evaluation is at step 1,000 at the earliest), the masks are taken away and it
+  is trained once more without them: `masked: false`, a warning in the API's log and a line in the job's, and Brush's first log kept as
+  `brush-masked.log`. A scan is never left without a splat because of its masks. A failure after an evaluation, or of a set without
+  masks, is a failed training as before (`run.people_free`, `brush.Failed`).
+- **The old splat stays until the new one is complete.** Brush exports into `export.next/`, which takes the place of `export/` only when
+  it has finished, and `splat/scene.splat` (and `lidar.splat`) are written to a temporary file and renamed over the old one
+  (`export.swap`): a viewer reads the old splat or the new one, never a part. Windows refuses to rename over a file a viewer is
+  downloading (`PermissionError`), so the rename is tried again every `SWAP_POLL_S` (0.25 s) for up to `SWAP_WAIT_S` (60 s: a
+  `.splat` is at most 96 MB; chosen, not measured); a refusal past that is a failed training, the old splat kept. A training that fails leaves the last splat and
+  its PLY as they were; the scan's status is `failed`, and `trained` still names the file the viewer shows.
+- **Trained again: a place without its people.** At the API's start (`api/__init__.py`'s lifespan, a thread of its own), every depth
+  model's scan whose splat is trained (`status: trained`), has no `training.masked` and whose capture has movers (`capture.json`'s
+  `movers_share` over 0) is queued for training again (`api/videos.py: retrain_later`, `splat/run.py: train_again`). It is the same
+  `kind: "splat"` job: it gives way to a dropped video and starts again after it, it is the one job of its moment, and it waits behind
+  every other job, a new video's own training and paintings included (`jobs.AGAIN`). The start waits for the depth models to load (up
+  to 300 s) and queues nothing where they do not run on a GPU or the trainer is not installed (each said in the log, as for a first
+  training); where the API keeps no models it looks at nothing. Once: a training again that succeeds stamps `masked`, one that fails
+  leaves the scan `failed`, not trained, and neither is queued again at the next start (a person can still ask, `POST
+  /moment/{id}/splat`). That holds for a failure before anything is written too (the capture refused, the poses disagreeing with
+  the depth, another process at work on the scan: `Busy`): the try is recorded as `failed` with its reason, the last splat still
+  named and shown (`run.tried`). The receiver's scheduler still leaves depth models' scans alone. `GET /moment/{id}` says `splat_stale` (the
+  splat shown holds the people: trained, no `masked`, movers) for the viewer's words.
+
 Not measured: anything on a GPU, a trained splat from such a capture, a phone's video, and a video
-longer than 87 s.
+longer than 87 s. Nor, with the masks: Brush training on a masked set at all (no GPU here: the stand-in Brush only checks the files
+and the fallback), the held-out PSNR's drop from the people it no longer learns, a real walk's masked share, and whether 6 px is the
+right growth for the person model's masks (the eval has the free-space test's alone).
 
 ### What moves (`ingest/videoscan/movers.py`)
 
@@ -468,6 +515,7 @@ line. Where the folder is missing (a phone's scanner capture, a capture made bef
 - `dataset.py`: `lidar.ply`, `far.ply` and the pose check leave out mover pixels; `far.ply` (any capture's) also leaves out depth
   edges (`join.edges >= join.EDGE`), the flying pixels seen as dark streaks.
 - `mesh.py`: fusion and the ground's views leave out mover pixels, and so does the held-out check.
+- `dataset.py`: the training set masks them out of what Brush learns from (`train/masks/`, [Masks](#the-training-set-ingestsplatdatasetpy)).
 - `frames.py`: a picture of `mesh/frames` that saw a mover has `NNNNNN.mover.png` beside it (8-bit grey, 255 = mover, at the size of
   the capture's mover map) and `"mover": "NNNNNN.mover.png"` in its `index.json` entry, for the viewer to leave that frame's colour out
   where the mask is set. No mover pixel, or a capture without `movers/`: neither the file nor the field.
@@ -559,9 +607,10 @@ is written is a line of its own: `at`, `job`, `first_3d_ms`.
 
 | Path | What |
 | --- | --- |
-| `vault/derived/splat/<date>/<moment>/train/` | `transforms.json`, `init.ply`, `lidar.ply`, `far.ply`; frames removed after training |
-| `.../dataset.json` | frames, size, path length, extent, starting points, the check |
-| `.../export/splat.ply` | the trained splat, with view-dependent colour |
+| `vault/derived/splat/<date>/<moment>/train/` | `transforms.json`, `init.ply`, `lidar.ply`, `far.ply`, `masks/` (a capture with movers); frames removed after training |
+| `.../dataset.json` | frames, size, path length, extent, starting points, the check, `masks` |
+| `.../export/splat.ply` | the trained splat, with view-dependent colour; `export.next/` while Brush writes the next one |
+| `.../brush.log`, `brush-masked.log` | Brush's log; the first try's, where a masked set was trained again without its masks |
 | `moments/<id>/splat/lidar.splat` | the preview (32-byte `.splat` records, most visible first) |
 | `moments/<id>/splat/scene.splat` | the trained splat for the viewer (without the higher spherical harmonics, and without splats that reach the walked path: the phone passed through that space, and a renderer draws a splat around the camera across the whole view; 5,578 of 3 M on 2026-10-24) |
 | `moments/<id>/splat/cameras.json` | where the camera was every 3 frames, for following the walk |
@@ -587,8 +636,8 @@ The capture receiver (`.\capture`) makes the 3D itself, as two jobs:
   no keyboard or mouse input for 10 minutes, or between 01:00 and 07:00.
   - Training waits until Brush is installed (the first `daycube splat` installs it) or
     `DAYCUBE_SPLAT_TRAIN=1` is set. The receiver never downloads a trainer on its own.
-  - A depth model's scan (a dropped video: `splat.run.wanted`) is not queued here: the API's job
-    ([below](#a-dropped-videos-splat-trained-in-the-background)) trains it with the video's settings and gives
+  - A depth model's scan (a dropped video: `splat.run.wanted`) is not queued here, nor trained again when its splat holds its
+    people: the API's job ([below](#a-dropped-videos-splat-trained-in-the-background)) trains it with the video's settings and gives
     way to a new drop, which this scheduler cannot. Its mesh, items and preview stages run as for any scan. Any other
     caller of `splat_moment` (`daycube scan-video --train`, `daycube splat`) trains a depth model's capture with the same
     settings when it gives none; a LiDAR capture keeps `steps` and Brush's defaults.
@@ -778,6 +827,16 @@ floor.
   - the whole run on a moment with a stand-in for Brush (preview, then trained; survives
     re-import; a failed training keeps the preview and says why)
   - reading Brush's log
+  - the masks: a picture with movers has one, named by the picture's stem in `masks/`, the movers grown by `MASK_GROW`, 0 where they
+    are; a picture without has none, nor a capture without movers; the PNG reads back through FFmpeg
+- `services/ingest/tests/test_splat_job.py` (the API's training, Brush a stand-in script) also checks: the stamp (`masked`,
+  `masked_share`, the masks Brush was given); a stand-in that fails on a masked set before its first evaluation, trained again without
+  the masks (`masked: false`, the warning, `brush-masked.log`) and one that fails after it, not tried again; a training again that
+  fails leaves the last `scene.splat` and `export/splat.ply` byte for byte; at the start, only the stale scan is queued again, after the
+  models load, once, behind a painting and another scan's first training, and nothing without models or on a processor; `splat_stale`
+  on the moment; the lifespan starting it; a training again refused before it writes the scene (its capture, `Busy`) recorded as
+  failed, not queued at the next start and still possible to ask for; the swap tried again while a fake `os.replace` refuses it,
+  given up after its wait with the old file intact, and a training whose swap is refused throughout ending `failed`
 - `services/ingest/tests/test_ground.py` walks the same scene as a depth model's capture and checks
   the ground plane (`ingest/splat/ground.py`):
   - the level: a noisy floor's height, with a table above the lowest camera, a ceiling and a steep

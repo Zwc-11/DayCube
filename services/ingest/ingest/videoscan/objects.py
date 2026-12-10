@@ -22,8 +22,9 @@ class for every person, vehicle, animal or other thing it knows).
 - **The camera holder** (``ego``): whoever held the camera is in no picture: the camera's own track, dropped to the ground, with the
   stature its height implies.
 
-``build`` writes ``objects.json`` beside the track's ``frames.json`` and lists it there (``"objects": "objects.json"``); docs/live.md,
-"Things as objects", has the file. What is drawn from it is a model placed where a person or a car was, not a reconstruction of them.
+``build`` writes ``objects.json`` beside the track's ``frames.json`` and lists it there (``"objects": "objects.json"``), and each
+frame's ids file, which thing each pixel shows (``ids``); docs/live.md, "Things as objects" and "Object ids", has the files. What is
+drawn from it is a model placed where a person or a car was, not a reconstruction of them.
 Numpy only.
 """
 
@@ -42,7 +43,7 @@ import numpy as np
 from ..items.poses import OBJECT_SCORE, PEOPLE_SCORE
 from ..splat import ground
 from ..vault import atomic_text
-from . import follow, keyframes, movers, people
+from . import follow, ids, keyframes, movers, people
 from .follow import Place
 from .live import FILE
 from .people import BATCH, Instance
@@ -50,6 +51,9 @@ from .run import Step, no_step
 
 VERSION, STAGE = 1, "objects"
 FILE_OBJECTS = "objects.json"
+# The first thing's id. Not 0: a frame's ids file (``ids``) holds a thing's id in a byte where 0 is no thing, so the ids start at 1
+# and each one is its own value there.
+FIRST_ID = 1
 
 # The world's up: ``settle.level`` builds every depth model's scan with +y up and the first camera over the origin
 # (``splat/cameras.json``: "world metres, y up"), and a LiDAR phone's scan is gravity-aligned the same way. The file says it
@@ -357,6 +361,7 @@ class Seen:
     height_sd: float = 0.0  # the error of ``height`` (m)
     estimates: tuple[Estimate, ...] = ()  # every range estimate the cut left valid, before they were fused
     axis: np.ndarray | None = None  # (3,) the unit direction along the ground the ranges are measured in
+    number: int = 0  # its number in its frame's ids map (``ids.paint``) until the ids are final
 
     @property
     def whole(self) -> bool:
@@ -901,32 +906,42 @@ def ego(views: Sequence[View], plane: Plane, fps: float) -> dict[str, Any]:
 
 
 def document(fps: float, plane: Plane, things: list[dict[str, Any]], holder: dict[str, Any]) -> dict[str, Any]:
-    """The file: the followed things by when they first appeared, then the camera holder, each with its ``id``."""
+    """The file: the followed things by when they first appeared, then the camera holder, each with its ``id`` (``FIRST_ID`` and
+    up, in that order)."""
     things = sorted(things, key=lambda t: t["samples"][0]["t"])
-    listed = [{"id": k, **t} for k, t in enumerate([*things, holder])]
+    listed = [{"id": k, **t} for k, t in enumerate([*things, holder], start=FIRST_ID)]
     return {
         "version": VERSION, "stage": STAGE, "fps": float(fps), "up": rounded(plane.up, 6),
         "ground": {"point": rounded(plane.point, 4), "normal": rounded(plane.up, 6)}, "objects": listed,
     }  # fmt: skip
 
 
-def write(folder: Path, doc: dict[str, Any]) -> None:
-    """``objects.json`` into the track's ``folder``, and a line for it in the ``frames.json`` there (``"objects"``)."""
+def write(folder: Path, doc: dict[str, Any], ids_of: dict[str, dict[str, Any]] | None = None) -> None:
+    """``objects.json`` into the track's ``folder``, and a line for it in the ``frames.json`` there (``"objects"``), with each
+    frame's ids file (``ids_of``: a frame's key -> its ``ids`` line, ``ids.write``) on the frame's own line."""
     atomic_text(folder / FILE_OBJECTS, json.dumps(doc, allow_nan=False))
     listed = json.loads((folder / FILE).read_text(encoding="utf-8"))
     listed["objects"] = FILE_OBJECTS
+    known = ids_of or {}
+    for frame in listed["frames"]:
+        if frame.get("key") in known:
+            frame["ids"] = known[frame["key"]]
     atomic_text(folder / FILE, json.dumps(listed))
 
 
 def remove(folder: Path) -> None:
-    """The track's ``objects.json`` and its line in ``frames.json``, where there are any (a track that is made again has
-    none until its objects are)."""
+    """The track's ``objects.json``, its frames' ids files (``ids``) and their lines in ``frames.json``, where there are any (a
+    track that is made again has none until its objects are)."""
     (folder / FILE_OBJECTS).unlink(missing_ok=True)
     try:
         listed = json.loads((folder / FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        ids.remove(folder, {})
         return
-    if listed.pop("objects", None) is not None:
+    before = json.dumps(listed)
+    listed.pop("objects", None)
+    ids.remove(folder, listed)
+    if json.dumps(listed) != before:
         atomic_text(folder / FILE, json.dumps(listed))
 
 
@@ -952,7 +967,13 @@ def build(folder: Path, video: Path, *, look: people.Find, reach_m: float, recor
     ``stopped()`` is asked before each batch of them: when it says so, ``track.Stopped`` is raised and nothing is written.
     Returns ``{objects, people, seconds}`` (the camera holder not counted), or None where there is no ground to put anything on
     (it says so, and no file is left). Raises what ``look`` raises, and ValueError for a video that has fewer frames than the
-    track."""
+    track.
+
+    It also writes each frame's ids file (``ids``) once the ids are final. Until then it keeps, for each frame, the map of the
+    instances placed in it (``ids.paint``: a byte a pixel of the track's grid, at most ``live.LIVE_DEPTH_W`` columns), and an
+    instance's mask at the picture's size only until its frame is followed. For a 60 s clip at 10 frames a second that is 600 maps,
+    252 x 140 for a 16:9 video's depth (21 MB) and 189 x 252 for a 3:4 portrait one's (29 MB), beside one batch's instance masks
+    (``people.BATCH`` pictures, a byte a pixel: 0.3 MB an instance at 640 x 480), which the step held before."""
     from .track import Stopped
 
     started = time.monotonic()
@@ -971,6 +992,12 @@ def build(folder: Path, video: Path, *, look: people.Find, reach_m: float, recor
     tracker = follow.Tracker(fps, like=looks_like)
     pending: list[tuple[View, Picture]] = []
     done = 0
+    painted: dict[int, np.ndarray] = {}  # a frame's instances, numbered in it (``ids.paint``), until the ids are final
+
+    def moving(n: int) -> np.ndarray:
+        """The frame ``n``'s mask (bool, the track's grid)."""
+        part = listed["frames"][n]["mask"]
+        return np.frombuffer((folder / part["file"]).read_bytes(), np.uint8).reshape(part["h"], part["w"]) > 0
 
     def flush() -> None:
         nonlocal done
@@ -994,8 +1021,10 @@ def build(folder: Path, video: Path, *, look: people.Find, reach_m: float, recor
                     seens.append(s)
             tracker.overlap = lambda track, pos, other, view=view: box_overlap(view, plane, track, pos, other)  # type: ignore[misc]
             tracker.step(view.n, [as_place(s) for s in seens])
-            for s in seens:
-                s.mask = None
+            ranges = [float(np.linalg.norm(s.centre - view.eye)) for s in seens]
+            painted[view.n] = ids.paint([s.mask for s in seens], ranges, moving(view.n))
+            for number, s in enumerate(seens, start=1):
+                s.mask, s.number = None, number
         done += len(pending)
         pending.clear()
         step("frames", done, len(views))
@@ -1011,8 +1040,20 @@ def build(folder: Path, video: Path, *, look: people.Find, reach_m: float, recor
     flush()
     if count < len(views):
         raise ValueError(f"{video.name}: {count} pictures at {fps:g} a second for a track of {len(views)} frames")
-    things = [thing(f, plane, by_frame, fps) for f in tracker.finish()]
-    write(folder, document(fps, plane, things, ego(views, plane, fps)))
+    followed = tracker.finish()  # by first sighting: the order ``document`` numbers them in
+    things = [thing(f, plane, by_frame, fps) for f in followed]
+    # a frame -> an instance's number in it -> its thing's id
+    numbers: dict[int, dict[int, int]] = {n: {} for n in painted}
+    for k, f in enumerate(followed, start=FIRST_ID):
+        for p in f.places:
+            if p is not None:
+                numbers[p.payload.n][p.payload.number] = k
+    ids_of = {}
+    for n, numbered in numbers.items():
+        if numbered:  # a frame with no followed thing in it has no file
+            key = listed["frames"][n]["key"]
+            ids_of[key] = ids.write(folder, key, ids.final(painted.pop(n), numbered, moving(n)))
+    write(folder, document(fps, plane, things, ego(views, plane, fps)), ids_of)
     step("frames", len(views), len(views))
     kinds = Counter(t["kind"] for t in things)
     return {"objects": len(things), "people": kinds["person"], "seconds": round(time.monotonic() - started, 1)}

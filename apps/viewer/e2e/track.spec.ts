@@ -56,8 +56,8 @@ test('the inset plays the track\'s whole video, and playing, pausing and seeking
     await seek(dialog, t);
     await expect.poll(() => status(page), { message: `seeking to ${t} s`, timeout: 15000 }).toMatchObject({ frame: key(k) });
   }
-  expect((await status(page))!.drawnFrames).toBeGreaterThan(1); // the history came with it
-  expect((await status(page))!.drawnPoints).toBeGreaterThan(ALL_SAMPLES);
+  expect((await status(page))!.drawnFrames).toBe(1); // no history until it is asked for: the frame at the time alone, whole
+  expect((await status(page))!.drawnPoints).toBe(ALL_SAMPLES);
 
   // Playing: the frame follows the video as it runs, at each time one that the time is in (the clock is the picture on show: up to a video frame behind).
   await seek(dialog, 1);
@@ -82,20 +82,22 @@ test('the inset plays the track\'s whole video, and playing, pausing and seeking
   expect(Math.abs(held!.t - stopped)).toBeLessThan(0.15);
 });
 
-test('history 0 draws one frame, 3 s draw the frames within 3 s, and what moved comes from the current frame alone', async ({ page }) => {
+test('history starts at 0, which draws one frame; 3 s draw the frames within 3 s, and what moved comes from the current frame alone', async ({ page }) => {
   const answers = await serveTrack(page, folder, { movers: true });
   const dialog = await open(page, 'mesh');
   await seek(dialog, 3);
   const slider = history(dialog);
   await expect(slider).toBeVisible();
-  // From nothing to the track's own history, 3 s, which is where it starts.
+  // From nothing to the track's own history, 3 s; it starts at nothing (request 78: the replay draws its own time alone).
   await expect(slider).toHaveAttribute('min', '0');
   await expect(slider).toHaveAttribute('max', String(HISTORY_S));
-  await expect(slider).toHaveValue(String(HISTORY_S));
+  await expect(slider).toHaveValue('0');
+  await expect.poll(() => status(page), { timeout: 30000 }).toMatchObject({ frame: key(30), drawnFrames: 1, drawnPoints: ALL_SAMPLES });
 
   // 3.0 - 3 s < t <= 3.0: frames 1 to 30, the 30th at the time. What moved is in that one's points, and in no other's.
   const still = stillSamples(true);
   expect(still).toBeLessThan(ALL_SAMPLES); // the mover patch's samples are on no still triangle
+  await slider.fill(String(HISTORY_S));
   await expect.poll(() => status(page), { timeout: 30000 }).toMatchObject({ frame: key(30), drawnFrames: 30, drawnPoints: ALL_SAMPLES + 29 * still });
 
   // History 0: the frame at the time alone, all of its pixels, what moved too.
@@ -110,6 +112,7 @@ test('history 0 draws one frame, 3 s draw the frames within 3 s, and what moved 
   answers.movers = false;
   const again = await open(page, 'mesh');
   await seek(again, 3);
+  await history(again).fill(String(HISTORY_S));
   await expect.poll(() => status(page), { timeout: 30000 }).toMatchObject({ frame: key(30), drawnFrames: 30, drawnPoints: 30 * ALL_SAMPLES });
 });
 
@@ -119,6 +122,7 @@ test('the frame at the time is drawn where the camera was, with its movers; the 
   // On the phone, so that the phone's marker (shown on the stands behind and above) is not in the picture.
   await dialog.getByRole('group', { name: 'Stand' }).getByRole('button', { name: 'Camera' }).click();
   await seek(dialog, 3);
+  await history(dialog).fill(String(HISTORY_S));
   await expect.poll(() => status(page), { timeout: 30000 }).toMatchObject({ frame: key(30), drawnFrames: 30 });
   // The viewer stands 8 m behind the camera of frame 30 (at z = -3), looking the way it looked. Its plane is 2 m ahead of it, at z = -5.
   const stand = [0, 1, 3];

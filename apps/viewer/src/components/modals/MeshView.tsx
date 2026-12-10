@@ -51,6 +51,9 @@ interface MeshViewProps {
   track?: TrackProp;
   /** The ground as the cameras' pixels (``GroundLayer``), when the scan has one; drawn in Memory and in Live. */
   ground?: GroundProp | null;
+  /** The phone's marker and the path walked are drawn on the stands behind and above (the default); false leaves them out, as the day's
+   *  replay does while it plays the scan's Live (nothing of another time is drawn then). */
+  trail?: boolean;
 }
 
 type Live = {
@@ -69,8 +72,9 @@ type Live = {
   active: readonly number[];
   /** Where the camera stands, as last applied (``window.__mesh.stand``, for the end-to-end tests). */
   stand: Stand;
-  /** The phone's marker and the path walked, shown on the stands behind and above; none without a camera path. */
+  /** The phone's marker and the path walked, shown on the stands behind and above while ``trailShown``; none without a camera path. */
   trail: PhoneTrail | null;
+  trailShown: boolean;
   /** The heading the stands behind and above last took (``smoothedHeading``), kept for when no heading can be had. */
   heading: Heading;
   /** What colours the mesh from its frames, once they are in; none for a scan without frames. */
@@ -95,7 +99,7 @@ function follow(v: Live, cameras: SplatCameras, bounds: Bounds | null, t: number
     v.heading = smoothedHeading(path.times, path.forwards, t, v.heading);
   }
   if (v.trail) {
-    v.trail.object.visible = stand !== 'camera';
+    v.trail.object.visible = stand !== 'camera' && v.trailShown;
     v.trail.update(pose.position, pose.forward, t);
   }
   if (following && !v.pinned) {
@@ -123,7 +127,7 @@ function pin(v: Live, position: Vec3, forward: Vec3, up: Vec3, fovDeg: number): 
   v.touch();
 }
 
-const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictures, t, clock, following, stand = 'camera', imagined, onLookAround, label, track, ground }) => {
+const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictures, t, clock, following, stand = 'camera', imagined, onLookAround, label, track, ground, trail = true }) => {
   const root = useRef<HTMLDivElement>(null);
   const live = useRef<Live | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
@@ -136,6 +140,8 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
   standRef.current = stand;
   const clockRef = useRef(clock);
   clockRef.current = clock;
+  const trailRef = useRef(trail);
+  trailRef.current = trail;
   // The camera follows the track's frames in Live, and the keyframes' path otherwise.
   const trackRef = useRef<TrackIndex | null>(null);
   trackRef.current = track?.live ? track.index : null;
@@ -181,7 +187,7 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
         drawUntil = Math.max(drawUntil, performance.now() + ms);
       };
       controls.addEventListener('change', () => touch());
-      const v: Live = { camera, controls, touch, scene, overlay, frames: 0, active: [], pinned: false, pose: createCameraPose(), stand: 'camera', trail: null, heading: FIRST_HEADING, texturing: null, layer: null };
+      const v: Live = { camera, controls, touch, scene, overlay, frames: 0, active: [], pinned: false, pose: createCameraPose(), stand: 'camera', trail: null, trailShown: trailRef.current, heading: FIRST_HEADING, texturing: null, layer: null };
       live.current = v;
       if (import.meta.env.DEV) {
         // For the end-to-end tests: the view's own state, a way to hold its camera, the mix's sharpness
@@ -339,6 +345,14 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
     layer.object.visible = on;
     live.current?.touch(1000);
   }, [layer, on]);
+
+  useEffect(() => {
+    const v = live.current;
+    if (!v) return;
+    v.trailShown = trail;
+    if (v.trail) v.trail.object.visible = v.stand !== 'camera' && trail;
+    v.touch();
+  }, [trail, state]);
 
   const source = track?.live ? track.index : null;
   useEffect(() => {

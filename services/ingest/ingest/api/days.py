@@ -22,7 +22,11 @@ router = APIRouter()
 
 MEDIA_SUFFIXES = frozenset(
     {".jpg", ".jpeg", ".png", ".svg", ".mp4", ".wav", ".m4a", ".mp3", ".glb", ".ply", ".spz", ".splat", ".bin"}
-    | {".f16", ".u8"}  # a track's depths and mover masks (``videoscan.track``)
+    | {
+        ".f16",
+        ".u8",
+        ".id8",
+    }  # a track's depths and mover masks (``videoscan.track``), its object ids (``videoscan.ids``)
     | set(original.TYPES)  # the dropped video, kept in its moment (``videoscan.original``)
 )
 # Types the platform may not know (Windows has no .m4a in its registry by default).
@@ -36,6 +40,7 @@ MEDIA_TYPES = {
     ".bin": "application/octet-stream",  # imagined/points.bin (``ingest.imagined.lift``)
     ".f16": "application/octet-stream",  # track/<key>.f16 and .u8 (``videoscan.track``): bytes the viewer decodes itself
     ".u8": "application/octet-stream",
+    ".id8": "application/octet-stream",  # track/<key>.id8: a byte a pixel, the object there (``videoscan.ids``)
     ".json": "application/json",  # only a track's index and its objects (``TRACK_INDEX``)
 }
 MESH_FRAMES = 120  # frames of a mesh's index sent with the moment at most (``splat.frames.MOST`` are written)
@@ -199,6 +204,14 @@ def splat_possible(vault: Any, depth: Any, date: str, moment_id: str) -> bool:
     return videos.splat_blocked(vault, depth, date, moment_id) is None
 
 
+def splat_stale(path: Path) -> bool:
+    """Whether the trained splat of the scan in the moment's folder ``path`` holds its people (``splat.run.stale``): one read of
+    ``scene.json`` for a moment without a trained splat; for one with it, up to three more small JSON reads and a few stats."""
+    from ..splat import run  # the training's code loads with the first moment asked, not with the API's start
+
+    return run.stale(path)
+
+
 @router.get("/moment/{moment_id}")
 def moment(moment_id: str, vault: TheVault, depth: TheDepth, date: str = Query(...)) -> Record:
     if not SAFE_ID.fullmatch(moment_id):
@@ -233,6 +246,9 @@ def moment(moment_id: str, vault: TheVault, depth: TheDepth, date: str = Query(.
     # Whether the scan can be trained now (``POST /moment/{id}/splat``): the viewer offers the training where it is true and the
     # moment is not trained, as the API's jobs are in its memory and nothing queues the training again at a start.
     out["splat_possible"] = splat_possible(vault, depth, date, moment_id)
+    # Whether its trained splat holds the people its capture has movers for (trained before the masks): the API trains it again on
+    # its own (``splat.run.stale``). For the viewer's words only.
+    out["splat_stale"] = splat_stale(path)
     # A recording's speech (services/speech): per turn its emotion and fillers, sound events,
     # and whose voice each speaker is.
     if (path / "speech.json").is_file():

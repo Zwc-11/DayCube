@@ -2,8 +2,13 @@ import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 
 import { Footprints, Maximize2 } from 'lucide-react';
 import type { MeshFramesIndex, MomentImagined, SceneMesh, SceneSplat, SplatCameras } from '@daycube/api-client';
 import { backendBridge } from '../../lib/backendBridge';
+import { DEFAULT_HISTORY_S } from '../../lib/lifetime';
 import { meshCaption, pointsCaption } from '../../lib/scanWording';
 import type { Stand } from '../../lib/meshStand';
+import { LIVE_STAND } from '../../lib/trackPlayer';
+import { useObjectTracks } from '../../lib/useObjectTracks';
+import { useTrackIndex } from '../../lib/useTrackIndex';
+import type { TrackProp } from '../live/TrackLayer';
 import { StandButtons } from '../modals/StandButtons';
 import { PLAYBACK_TICK_MS, type PlayClock, type Walk, advancePlayhead, daySchedule } from '../../lib/walkRoute';
 import type { Layer } from '../../types/daycube';
@@ -13,6 +18,10 @@ import type { Layer } from '../../types/daycube';
  * mesh, else the LiDAR's points), in place of the diorama drawn for every place of its kind. The
  * camera walks where the phone walked at the timeline's time, so playing the day plays the walk;
  * dragging looks around. Loads only when a visit with a scan is shown.
+ *
+ * While the playhead is inside the scan's span and the scan has a track, the stage is the scan's Live at the
+ * matching video time, as the scan's own dialog shows it (the same views, the same layers), with the camera at
+ * the Live stand and nothing of another time: no history, no path walked. Outside the span it is the place.
  */
 
 const SplatView = lazy(() => import('../modals/SplatView'));
@@ -20,6 +29,8 @@ const MeshView = lazy(() => import('../modals/MeshView'));
 
 export interface ScanScene {
   kind: 'splat' | 'mesh';
+  /** The splat is the trained one, whose Live draws the present as splats (``SplatView``'s ``present``). */
+  trained: boolean;
   url: string;
   bounds: { min: [number, number, number]; max: [number, number, number] } | null;
   label: string;
@@ -56,12 +67,12 @@ export function bestScene(
   const mesh = scene.mesh && typeof scene.mesh === 'object' ? (scene.mesh as SceneMesh) : null;
   if (splat?.trained) {
     const psnr = splat.training?.psnr_db ? `, ${splat.training.psnr_db.toFixed(1)} dB` : '';
-    return { kind: 'splat', url: file(splat.trained), bounds: splat.bounds, label: `trained splat, ${(splat.splats ?? 0).toLocaleString()} splats${psnr}` };
+    return { kind: 'splat', trained: true, url: file(splat.trained), bounds: splat.bounds, label: `trained splat, ${(splat.splats ?? 0).toLocaleString()} splats${psnr}` };
   }
   if (mesh?.file) {
-    return { kind: 'mesh', url: file(mesh.file), bounds: mesh.bounds, label: meshCaption(mesh) };
+    return { kind: 'mesh', trained: false, url: file(mesh.file), bounds: mesh.bounds, label: meshCaption(mesh) };
   }
-  if (splat?.lidar) return { kind: 'splat', url: file(splat.lidar), bounds: splat.bounds, label: pointsCaption(splat) };
+  if (splat?.lidar) return { kind: 'splat', trained: false, url: file(splat.lidar), bounds: splat.bounds, label: pointsCaption(splat) };
   return null;
 }
 
@@ -79,6 +90,8 @@ interface Loaded {
   pictures: string;
   /** What a model painted of the scan's surroundings, once it has. */
   imagined: MomentImagined | null;
+  /** The URL of the scan's track (``frames.json``), when it has one: the stage plays its Live inside the span. */
+  track: string | null;
   start: number;
   duration: number;
 }
@@ -104,7 +117,7 @@ interface ScanStageProps {
 export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playing, speed, layers, onNoScene, onOpen, onSpan }) => {
   const [loaded, setLoaded] = useState<Loaded | null | 'loading'>('loading');
   const [following, setFollowing] = useState(true);
-  const [stand, setStand] = useState<Stand>('camera');
+  const [picked, setPicked] = useState<Stand | null>(null); // null: the Live stand in Live, the phone's own otherwise
   const play = useRef<PlayClock>({ tod, at: performance.now(), playing, speed, walks: [] }).current;
   if (play.tod !== tod) {
     play.tod = tod;
@@ -134,7 +147,7 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
     let live = true;
     setLoaded('loading');
     setFollowing(true);
-    setStand('camera');
+    setPicked(null);
     backendBridge.moment(date, momentId).then(
       (m) => {
         if (!live) return;
@@ -147,7 +160,7 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
           return;
         }
         const start = hoursOf(m.meta.t0);
-        setLoaded({ scene, cameras: m.splatCameras, frames: m.meshFrames, pictures: file('mesh/frames/'), imagined: m.imagined, start, duration: m.meta.duration_s });
+        setLoaded({ scene, cameras: m.splatCameras, frames: m.meshFrames, pictures: file('mesh/frames/'), imagined: m.imagined, track: m.track?.frames ?? null, start, duration: m.meta.duration_s });
         onSpan?.([start, start + m.meta.duration_s / 3600]);
       },
       () => {
@@ -162,6 +175,10 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
     };
   }, [date, momentId, onNoScene, onSpan]);
 
+  const trackUrl = loaded && loaded !== 'loading' ? loaded.track : null;
+  const trackIndex = useTrackIndex(trackUrl);
+  const followed = useObjectTracks(trackUrl, trackIndex);
+
   if (loaded === null) return null;
   if (loaded === 'loading') {
     return (
@@ -173,6 +190,15 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
   const t = captureSeconds(tod, loaded.start, loaded.duration);
   const end = loaded.start + loaded.duration / 3600;
   const during = tod >= loaded.start && tod <= end;
+  // Live inside the span: the video's time is the capture's (the moment's span is its video's). No figures and no history: the stage draws the
+  // recording's own pixels at that time and nothing else. Before the span the first frames are built ahead (``warm``), so that the scan's
+  // Live begins with a frame and not with the place alone while it is built.
+  const live = during && trackIndex !== null && trackUrl !== null;
+  const track: TrackProp | undefined =
+    trackIndex && trackUrl
+      ? { index: trackIndex, base: trackUrl, live, warm: tod < loaded.start, historyS: DEFAULT_HISTORY_S, clock: readTime, objects: null, followed }
+      : undefined;
+  const stand: Stand = picked ?? (live ? LIVE_STAND : 'camera');
   const view = {
     url: loaded.scene.url,
     cameras: loaded.cameras,
@@ -182,14 +208,15 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
     following,
     onLookAround: () => setFollowing(false),
     label: `The scan made here in 3D: ${loaded.scene.label}`,
+    track,
   };
   return (
-    <div className="scan-stage" data-testid="scan-stage" data-state="ready" data-kind={loaded.scene.kind}>
+    <div className="scan-stage" data-testid="scan-stage" data-state="ready" data-kind={loaded.scene.kind} data-live={live}>
       <Suspense fallback={<div className="splat__status">Loading the 3D view…</div>}>
         {loaded.scene.kind === 'mesh' ? (
-          <MeshView {...view} frames={loaded.frames} pictures={loaded.pictures} stand={stand} imagined={{ moment: momentId, layer: loaded.imagined, onMade: readImagined }} />
+          <MeshView {...view} frames={loaded.frames} pictures={loaded.pictures} stand={stand} trail={!live} imagined={{ moment: momentId, layer: loaded.imagined, onMade: readImagined }} />
         ) : (
-          <SplatView {...view} />
+          <SplatView {...view} present={loaded.scene.trained} />
         )}
       </Suspense>
       <div className="scan-stage__bar">
@@ -197,8 +224,9 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
           Scan {clock(loaded.start)}–{clock(end)} · {loaded.scene.label}
           {during ? '' : ` · the timeline is at ${clock(tod)}, outside the scan`}
         </span>
+        {live && <span className="splat__badge">Live · depth estimate</span>}
         {loaded.scene.kind === 'mesh' && loaded.cameras && (
-          <StandButtons stand={stand} following={following} onPick={(picked) => { setStand(picked); setFollowing(true); }} />
+          <StandButtons stand={stand} following={following} onPick={(next) => { setPicked(next); setFollowing(true); }} />
         )}
         {!following && loaded.cameras && (
           <button type="button" className="btn btn--secondary btn--sm" onClick={() => setFollowing(true)}>

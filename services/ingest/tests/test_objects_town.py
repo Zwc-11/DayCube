@@ -153,6 +153,36 @@ def test_the_things_are_the_figures_each_with_the_ids_the_rule_gives(
     assert all(o["length_m"] == 4.5 and o["width_m"] == 1.8 and o["colours"]["lower"] is None for o in cars)
 
 
+def test_each_frame_a_followed_thing_is_seen_in_has_its_ids_and_an_ids_pixels_are_that_things_figure(
+    walk: Walk, base: tuple[dict, dict, dict | None, Path], scored: dict
+) -> None:
+    doc, index, _, folder = base
+    seen: dict[float, set[int]] = {}
+    for o in doc["objects"]:
+        for s in o["samples"]:
+            if s["seen"] and not o["ego"]:
+                seen.setdefault(round(s["t"], 6), set()).add(o["id"])
+    owner = {i: wt.label_of(name) for name, f in scored["figures"].items() for i in f["tracks"]}
+    on_figure = total = 0
+    for f in index["frames"]:
+        t = round(f["t"], 6)
+        assert ("ids" in f) == bool(seen.get(t)), t  # a file exactly where a followed thing is seen
+        if "ids" not in f:
+            continue
+        h, w = f["ids"]["h"], f["ids"]["w"]
+        assert (w, h) == (f["mask"]["w"], f["mask"]["h"]) and f["ids"]["file"] == f"{f['key']}.id8"
+        got = np.frombuffer((folder / f["ids"]["file"]).read_bytes(), np.uint8).reshape(h, w)
+        moving = np.frombuffer((folder / f["mask"]["file"]).read_bytes(), np.uint8).reshape(h, w) > 0
+        assert set(np.unique(got)) - {0, 255} <= seen[t]  # only the things seen in that frame
+        assert not ((got == 255) & ~moving).any()  # 255 only in the frame's mask
+        labels = wt.Instances(walk.town).labels(f["index"], (h, w))
+        for i in set(np.unique(got)) - {0, 255}:
+            if i in owner:
+                on_figure += int(((got == i) & (labels == owner[i])).sum())
+                total += int((got == i).sum())
+    assert total > 1000 and on_figure / total > 0.8, (on_figure, total)  # the rest: the rim grown into the frame's mask
+
+
 def test_the_feet_heights_and_headings_are_within_the_bounds_measured_on_the_stand_in(scored: dict) -> None:
     p, v = scored["people"], scored["vehicles"]
     assert p["foot_cm"]["all"]["n"] > 300
@@ -318,7 +348,10 @@ def test_the_objects_leave_the_tracks_masks_and_movers_as_they_were(
 
     assert digest(base[3]) == digest(walk.track)  # the frames' pictures, depths and movers: byte for byte
     index, before = base[1], json.loads((walk.track / "frames.json").read_text())
-    assert {k: v for k, v in index.items() if k != "objects"} == before
+    frames = [
+        {k: v for k, v in f.items() if k != "ids"} for f in index["frames"]
+    ]  # a frame gains its ids, and nothing else
+    assert {k: v for k, v in index.items() if k != "objects"} | {"frames": frames} == before
 
 
 def test_building_again_replaces_the_file_and_a_stopped_build_leaves_none(
@@ -328,6 +361,7 @@ def test_building_again_replaces_the_file_and_a_stopped_build_leaves_none(
     shutil.copytree(base[3], folder)  # a track that has its objects
     objects.build(folder, walk.folder / "walk.mp4", look=wt.Instances(walk.town), reach_m=REACH_M, say=lambda _: None)
     assert json.loads((folder / "objects.json").read_text()) == base[0]  # the same again
+    assert json.loads((folder / "frames.json").read_text()) == base[1]  # with the same ids files listed
     with pytest.raises(track.Stopped):
         objects.build(
             folder,
@@ -337,7 +371,9 @@ def test_building_again_replaces_the_file_and_a_stopped_build_leaves_none(
             say=lambda _: None,
             stopped=lambda: True,
         )
-    assert not (folder / "objects.json").exists() and "objects" not in json.loads((folder / "frames.json").read_text())
+    left = json.loads((folder / "frames.json").read_text())
+    assert not (folder / "objects.json").exists() and "objects" not in left
+    assert not list(folder.glob("*.id8")) and not any("ids" in f for f in left["frames"])  # nor any ids
 
 
 def test_a_scan_with_nothing_in_reach_has_only_its_holder_and_one_with_no_floor_has_no_file(
@@ -582,6 +618,13 @@ def test_the_api_serves_the_objects_beside_the_track_and_says_how_many(
     assert client.get(f"{api}/frames.json").json()["objects"] == "objects.json"
     for other in ("other.json", "../scene.json", "objects.json.bak"):
         assert client.get(f"{api}/{other}").status_code == 404
+    listed = next(f["ids"] for f in base[1]["frames"] if "ids" in f)
+    ids_file = client.get(f"{api}/{listed['file']}")  # a frame's object ids, as its depth and mask are served
+    assert ids_file.status_code == 200 and ids_file.headers["content-type"] == "application/octet-stream"
+    assert (
+        ids_file.content == (base[3] / listed["file"]).read_bytes()
+        and len(ids_file.content) == listed["w"] * listed["h"]
+    )
     got = client.get("/moment/mo_001", params={"date": DAY}).json()["track"]
     assert got["objects"] == 9 and got["people"] == 6 and got["count"] == 160
     scene["track"] = {k: v for k, v in scene["track"].items() if k not in counts}

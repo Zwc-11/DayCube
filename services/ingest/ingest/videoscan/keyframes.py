@@ -26,6 +26,18 @@ SCAN_SIDE = 160  # pixels on the long side of the pictures the motion scan reads
 GRID = 3  # tiles across and down, each followed on its own
 
 
+def at_rate(fps: float) -> str:
+    """FFmpeg's filter that takes a video's pictures at ``fps`` a second so that picture ``n`` is the one on screen at ``n / fps``
+    seconds from the file's start: the last frame that starts at or before that time (``round=up``), and the first frame before
+    the video's first starts (``start_time=0``: a video stream that starts after the file's other streams). FFmpeg's own default
+    (``round=near``, no start time) keeps the last frame within half an interval *after* it: from a 30 fps video, the frame 0.233 s
+    (7 frames) later at 2 a second and 0.033 s (1 frame) later at 10, and a stream that starts late shifts every picture by its
+    start (``tests/test_videoscan.py`` decodes a video whose frames carry their own number). When the rate divides the video's (2
+    and 10 of 30) the picture is the frame at that time exactly; otherwise it is the one shown then, taken up to one of the video's
+    frame intervals before it."""
+    return f"fps={fps}:round=up:start_time=0"
+
+
 @dataclass(frozen=True)
 class Info:
     w: int  # as displayed: a phone video's rotation tag applied, which is how ffmpeg decodes it
@@ -53,10 +65,10 @@ def describe(video: Path) -> Info:
 
 def frames(video: Path, fps: float, w: int, h: int, *, gray: bool = False) -> Iterator[np.ndarray]:
     """The video's pictures at ``fps`` frames a second, scaled to w x h, as uint8: (h, w) gray or
-    (h, w, 3) RGB. Stopping early ends the decoder."""
+    (h, w, 3) RGB, picture ``n`` the one on screen at ``n / fps`` seconds (``at_rate``). Stopping early ends the decoder."""
     size = w * h * (1 if gray else 3)
     proc = subprocess.Popen(
-        [executable("ffmpeg"), "-nostdin", "-v", "error", "-i", str(video), "-vf", f"fps={fps},scale={w}:{h}",
+        [executable("ffmpeg"), "-nostdin", "-v", "error", "-i", str(video), "-vf", f"{at_rate(fps)},scale={w}:{h}",
          "-f", "rawvideo", "-pix_fmt", "gray" if gray else "rgb24", "pipe:1"],
         stdout=subprocess.PIPE,
     )  # fmt: skip

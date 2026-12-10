@@ -27,6 +27,14 @@ test('a LiDAR scan is worded as it always was, with or without the field', () =>
   assert.equal(meshSummary(mesh({ check: { points: 0, median_m: null, p90_m: null } })), '12,345 triangles');
 });
 
+test('a training that goes or fails over a splat trained before names the splat that is drawn, not the points', () => {
+  const trained = { ...splat({ depth_by: 'model' }), trained: 'splat/scene.splat', splats: 1_160_877, training: { trainer: 'brush', steps: 30000, minutes: 31.6, psnr_db: 21.34, ssim: 0.7 } };
+  assert.equal(splatSummary({ ...trained, status: 'failed', error: 'no GPU\nmore' }), '1,160,877 splats, trained in 32 min, 21.3 dB on frames it never saw; training it again failed (no GPU)');
+  assert.equal(splatSummary({ ...trained, status: 'training' }), '1,160,877 splats, trained in 32 min, 21.3 dB on frames it never saw; training it again on the GPU');
+  assert.equal(splatSummary({ ...trained, status: 'trained' }), '1,160,877 splats, trained in 32 min, 21.3 dB on frames it never saw');
+  for (const status of ['failed', 'training']) assert.doesNotMatch(splatSummary({ ...trained, status, error: 'x' }), /points/);
+});
+
 test('a depth model\'s scan says depth-model points, and its tab Points', () => {
   const model = splat({ depth_by: 'model' });
   assert.equal(pointsName(model), 'depth-model points');

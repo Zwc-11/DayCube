@@ -3,7 +3,8 @@ import { type Camera, Group, Mesh, type Scene } from 'three';
 import type { TrackIndex } from '@daycube/api-client';
 import type { ObjectTracks } from '../../lib/objectTracks';
 import { historyLimitS, shownAt, wantedAt } from '../../lib/trackPlayer';
-import { TrackSheets } from '../../lib/trackSheets';
+import { TrackFrames, type TrackSheet, loadSheet } from '../../lib/trackSheets';
+import { publishPresent } from './presentStatus';
 import type { Receivers } from './shadowRig';
 import { disposeSheetParts, sheetParts, type SheetParts } from './sheetParts';
 
@@ -40,7 +41,8 @@ export interface TrackHost {
   maxTexture?: number;
 }
 
-/** What a view is told of its moment's track. */
+/** What a view is told of its moment's track. The Splat view draws it as splats in the place's pass (``PresentLayer``); this layer is the
+ *  Mesh and Points views', and the Splat view's where its splats cannot be built. */
 export interface TrackProp {
   /** The track's frames, as ``frames.json`` has them. */
   index: TrackIndex;
@@ -56,6 +58,12 @@ export interface TrackProp {
    *  (``Sheet.still``, the mask that marks people), so that a person is not drawn twice, as pixels and as a figure. Null: no figures, and the sheet is
    *  whole, as it is for a track without objects. */
   objects?: ObjectTracks | null;
+  /** The things found in the video whether or not they are drawn as figures: the present's splats of a followed thing move with its velocity
+   *  (``PresentLayer``, ``lifetime.ts``). Null or absent: nothing moves. */
+  followed?: ObjectTracks | null;
+  /** Live is off but about to come (the day's playhead before the scan's span): the present's frames for the clock's time are built ahead, so
+   *  that Live shows a frame the moment it comes (``PresentLayer``; the sheets load fast enough without). */
+  warm?: boolean;
 }
 
 /** What the end-to-end tests read (``window.__track``, development and test builds): the frame drawn as the one at the time (its
@@ -88,7 +96,7 @@ interface Drawn {
 /** The three.js side of the layer: a group of sheets in ``host``'s scene, one for each decoded frame that is on show. */
 class TrackDrawing {
   readonly group = new Group();
-  private readonly sheets: TrackSheets;
+  private readonly sheets: TrackFrames<TrackSheet>;
   private readonly drawn = new Map<string, Drawn>();
   private dirty = true;
   private lastT = Number.NaN;
@@ -99,8 +107,10 @@ class TrackDrawing {
     private readonly index: TrackIndex,
     base: string,
   ) {
-    this.sheets = new TrackSheets(
+    this.sheets = new TrackFrames<TrackSheet>(
       base,
+      loadSheet,
+      (made) => made.bitmap.close(),
       () => {
         this.dirty = true;
       },
@@ -166,6 +176,7 @@ class TrackDrawing {
       this.host.touch();
     }
     publish({ frame: current, t, drawnFrames: roles.size, drawnPoints: points });
+    publishPresent({ mode: 'sheet', t, alive: [...roles.keys()], splats: 0, offsets: {} });
   }
 
   /** A decoded frame left the cache: its sheet goes with it. */
@@ -184,6 +195,7 @@ class TrackDrawing {
     this.group.removeFromParent();
     this.host.touch();
     publish({ frame: null, t: this.lastT, drawnFrames: 0, drawnPoints: 0 });
+    publishPresent({ mode: 'sheet', t: this.lastT, alive: [], splats: 0, offsets: {} });
   }
 }
 

@@ -4,6 +4,7 @@ import type { MomentSpeech, SceneMesh, SceneSplat } from '@daycube/api-client';
 import { backendBridge } from '../../lib/backendBridge';
 import { meshSummary, pointsTab, splatSummary } from '../../lib/scanWording';
 import type { Stand } from '../../lib/meshStand';
+import { DEFAULT_HISTORY_S } from '../../lib/lifetime';
 import { LIVE_STAND, MAX_FPS, historyLimitS } from '../../lib/trackPlayer';
 import { useObjectTracks } from '../../lib/useObjectTracks';
 import { useTrackIndex } from '../../lib/useTrackIndex';
@@ -196,7 +197,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   }, []);
   const videoClock = useVideoClock(videoEl);
   const [layer, setLayer] = useState<'live' | 'memory'>('live'); // Live is the default for a moment that has a track
-  const [chosenHistory, setChosenHistory] = useState<number | null>(null); // null: all the track offers
+  const [chosenHistory, setChosenHistory] = useState<number | null>(null); // null: DEFAULT_HISTORY_S, none
   const trackUrl = moment && moment !== 'loading' ? moment.track?.frames ?? null : null;
   const trackIndex = useTrackIndex(trackUrl);
   // What the track found in the video (docs/live.md "Things as objects"), drawn as figures in Live: on whenever the track has any, until the person turns them off.
@@ -229,8 +230,9 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   // video) and has none yet. A LiDAR scan, a recording, and an API that does not say, are asked nothing.
   const trackable = moment !== 'loading' && moment !== null && moment.trackPossible && moment.track === null;
   const trackJob = useTrackJob(trackable ? momentId : null, date, readTrack);
-  // The splat's training job is followed the same way for a scan that is a depth model's world and not trained (or that the API says can be): a LiDAR scan is asked nothing. When it ends
-  // well the scene's splat is read again, and the view the person is on is kept: ``which`` is held as the chosen scene before the trained splat becomes the default one.
+  // The splat's training job is followed the same way for a scan that is a depth model's world, trained or not (the API trains a splat that holds its people again on its own: docs/splat.md),
+  // or that the API says can be trained: a LiDAR scan is asked nothing. When it ends well the scene's splat is read again, and the view the person is on is kept: ``which`` is held as the
+  // chosen scene before the trained splat becomes the default one.
   const whichNow = useRef<'trained' | 'lidar' | 'mesh'>('mesh');
   const readSplat = () =>
     backendBridge.moment(date, momentId).then((m) => {
@@ -239,7 +241,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
       setMoment((now) => (now && now !== 'loading' ? { ...now, scene: { ...now.scene, splat: m.scene.splat }, splatPossible: m.splatPossible } : now));
     });
   const splatable =
-    moment !== 'loading' && moment !== null && (moment.splatPossible || ((moment.scene.splat as SceneSplat | undefined)?.depth_by === 'model' && !(moment.scene.splat as SceneSplat).trained));
+    moment !== 'loading' && moment !== null && (moment.splatPossible || (moment.scene.splat as SceneSplat | undefined)?.depth_by === 'model');
   const splatJob = useSplatJob(splatable ? momentId : null, date, readSplat);
   const segments = moment && moment !== 'loading' ? moment.transcript.segments : [];
   const active = segments.findIndex((s) => t >= s.start && t <= s.end);
@@ -316,12 +318,15 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
     ...(splat ? [['lidar', pointsTab(splat)] as const] : []),
     ...(mesh ? [['mesh', 'Mesh'] as const] : []),
   ];
-  // The track, drawn over the scan at the video's time while Live. Its past runs from 0 to what the track offers (and memory holds).
+  // The track, drawn with the scan at the video's time while Live. Its past is none until the person asks for some, up to what the track offers
+  // (and memory holds): at the video's time the replay draws that time alone (``DEFAULT_HISTORY_S``).
   const live = layer === 'live';
   const maxHistory = trackIndex ? historyLimitS(trackIndex.fps, trackIndex.history_s) : 0;
-  const history = Math.min(chosenHistory ?? maxHistory, maxHistory);
+  const history = Math.min(chosenHistory ?? DEFAULT_HISTORY_S, maxHistory);
   const track: TrackProp | undefined =
-    trackIndex && trackUrl ? { index: trackIndex, base: trackUrl, live, historyS: history, clock: videoClock, objects: figures ? objectTracks : null } : undefined;
+    trackIndex && trackUrl
+      ? { index: trackIndex, base: trackUrl, live, historyS: history, clock: videoClock, objects: figures ? objectTracks : null, followed: objectTracks }
+      : undefined;
   // Where the mesh view's camera stands: Live, with a track, follows from behind unless another stand was picked; the scan alone from the phone.
   const stand: Stand = picked ?? (track && live ? LIVE_STAND : 'camera');
 
@@ -387,6 +392,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                   following={following}
                   track={track}
                   ground={ground}
+                  present={which === 'trained'}
                   onLookAround={() => setFollowing(false)}
                   label={`The scan in 3D: ${splat ? splatSummary(splat) : ''}`}
                 />
@@ -397,7 +403,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                 {track && (
                   <>
                     <div className="seg seg--sm" role="group" aria-label="Layer">
-                      <button type="button" className="seg__item" aria-pressed={live} title="The video's moment, with the seconds before it" onClick={() => setLayer('live')}>
+                      <button type="button" className="seg__item" aria-pressed={live} title="The video's moment, as it was then" onClick={() => setLayer('live')}>
                         Live
                       </button>
                       <button type="button" className="seg__item" aria-pressed={!live} title="The scan as a whole" onClick={() => setLayer('memory')}>

@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import shutil
 import sys
 import threading
@@ -18,16 +19,17 @@ from types import SimpleNamespace
 import pytest
 from conftest import DAY
 from fastapi.testclient import TestClient
-from ingest.api import videos
-from ingest.api.jobs import RANK, WORDS, Jobs
+from ingest.api import create_app, videos
+from ingest.api.jobs import AGAIN, RANK, WORDS, Jobs
+from ingest.config import Settings
 from ingest.imagined import Preempted
 from ingest.imagined import job as imagined
 from ingest.items import poses
-from ingest.splat import brush
+from ingest.splat import brush, export
 from ingest.splat import run as splat
 from ingest.vault import Vault, read_json, read_lines
 from ingest.videoscan import original
-from test_splat import fake_brush, make_capture, make_model_capture
+from test_splat import fake_brush, make_capture, make_model_capture, with_movers
 
 pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs FFmpeg")
 MOMENT = "mo_001"
@@ -275,6 +277,7 @@ def test_the_trained_splat_is_in_the_scene_and_the_scans_log_has_its_line(
         entry["training"]["steps"] == splat.VIDEO_STEPS and entry["training"]["held_out_frames"] == 1
     )  # Brush's own count
     assert entry["training"]["eval_every"] == splat.eval_every(18) and entry["training"]["psnr_db"] == 27.5
+    assert entry["training"]["masked"] is False and entry["training"]["masked_share"] == 0.0  # a capture without movers
     assert result["device"] == "Stand-in GPU" and result["psnr_db"] == 27.5 and result["steps"] == splat.VIDEO_STEPS
     assert told[0] == (splat.PREPARING, 0, 0) and told[-1][0] == splat.TRAINING and told[-1][2] == splat.VIDEO_STEPS
     (line,) = read_lines(vault.root / videos.SCANS)
@@ -497,3 +500,320 @@ def test_the_moment_says_whether_it_can_be_trained(
         json.dumps(scene | {"splat": {"status": "trained", "trained": "splat/trained.splat"}})
     )
     assert possible() is False  # trained
+
+
+# A place without people: the movers masked out of the training, a set Brush cannot train with its masks, and a splat trained again.
+
+MOVERS = {
+    k: (slice(60, 120), slice(100, 160)) for k in range(0, MODEL_KEYFRAMES, 3)
+}  # a walker in every third keyframe
+
+
+def picky_brush(folder: Path, *, after_eval: bool = False) -> Path:
+    """``recording_brush`` that fails on a training set with masks, as Brush does on a mask it cannot read: before its first held-out
+    evaluation, or with ``after_eval`` after it; a set without masks it trains."""
+    trains = recording_brush(folder).with_name("recording_brush.py")
+    script = folder / "picky_brush.py"
+    script.write_text(
+        "import pathlib, runpy, sys\n"
+        "if (pathlib.Path(sys.argv[1]) / 'masks').is_dir():\n"
+        "    print('Loaded dataset with 15 training, 3 eval views', flush=True)\n"
+        + ("    print('Eval iter 1500: PSNR 21.0, ssim 0.70', flush=True)\n" if after_eval else "")
+        + "    print('Scene loader encountered an error while loading an image', flush=True)\n"
+        "    sys.exit(101)\n"
+        f"runpy.run_path({str(trains)!r}, run_name='__main__')\n"
+    )
+    launcher = folder / ("picky_brush.cmd" if os.name == "nt" else "picky_brush")
+    if os.name == "nt":
+        launcher.write_text(f'@"{sys.executable}" "{script}" %*\n')
+    else:
+        launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+        launcher.chmod(0o755)
+    return launcher
+
+
+def train(vault: Vault, say: Callable[[str], None] = lambda _: None) -> dict:
+    return splat.train_video(vault, DAY, MOMENT, step=lambda *a: None, stopped=lambda: False, say=say)
+
+
+def test_the_movers_are_masked_out_of_what_brush_learns_and_the_training_says_how_much(
+    vault: Vault, tmp_path: Path, trainer: Path
+) -> None:
+    moment = video_world(vault, tmp_path)
+    with_movers(moment / "capture", MOVERS)
+    assert splat.has_movers(moment / "capture") and not splat.stale(moment)  # not trained yet: nothing is stale
+    lines: list[str] = []
+    train(vault, lines.append)
+    work = vault.root / "derived" / "splat" / DAY / MOMENT
+    masks = json.loads((work / "dataset.json").read_text())["masks"]
+    training = read_json(moment / "scene.json")["splat"]["training"]
+    assert training["masked"] is True and training["masked_share"] == masks["share"] > 0
+    assert masks["pictures"] == len(MOVERS) == len(list((work / "train" / "masks").glob("*.png")))
+    assert any(line.startswith(f"Masks: the movers of {len(MOVERS)} of {MODEL_KEYFRAMES} pictures") for line in lines)
+    assert not splat.stale(moment) and not splat.train_again(moment)
+
+
+def test_a_masked_set_that_brush_fails_on_before_its_first_evaluation_is_trained_again_without_its_masks(
+    vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    moment = video_world(vault, tmp_path)
+    with_movers(moment / "capture", MOVERS)
+    (tmp_path / "tools").mkdir()
+    monkeypatch.setenv("DAYCUBE_BRUSH", str(picky_brush(tmp_path / "tools")))
+    lines: list[str] = []
+    with caplog.at_level(logging.WARNING, logger="daycube.splat"):
+        result = train(vault, lines.append)
+    entry = read_json(moment / "scene.json")["splat"]
+    assert entry["status"] == "trained" and result["splats"] == 2  # a scan is never left without a splat by its masks
+    assert entry["training"]["masked"] is False and entry["training"]["masked_share"] == 0.0
+    work = vault.root / "derived" / "splat" / DAY / MOMENT
+    assert not (work / "train" / "masks").exists() and "Scene loader" in (work / "brush-masked.log").read_text()
+    assert any("before its first evaluation" in line for line in lines)
+    assert [r.getMessage() for r in caplog.records if "without the masks" in r.getMessage()] != []
+    assert not splat.stale(moment)  # ``masked: false`` is stamped: it is not trained again at every start
+
+
+def test_a_masked_set_that_brush_fails_on_after_an_evaluation_fails_as_any_training_does(
+    vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    moment = video_world(vault, tmp_path)
+    with_movers(moment / "capture", MOVERS)
+    (tmp_path / "tools").mkdir()
+    monkeypatch.setenv("DAYCUBE_BRUSH", str(picky_brush(tmp_path / "tools", after_eval=True)))
+    with pytest.raises(RuntimeError, match="could not be trained"):
+        train(vault)
+    work = vault.root / "derived" / "splat" / DAY / MOMENT
+    assert read_json(moment / "scene.json")["splat"]["status"] == "failed"
+    assert (work / "train" / "masks").is_dir() and not (work / "brush-masked.log").exists()  # not tried again
+
+
+def test_a_training_again_that_fails_leaves_the_last_splat_and_its_ply_as_they_were(
+    vault: Vault, tmp_path: Path, trainer: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    moment = video_world(vault, tmp_path)
+    train(vault)
+    work = vault.root / "derived" / "splat" / DAY / MOMENT
+    before = (moment / "splat" / "scene.splat").read_bytes(), (work / "export" / "splat.ply").read_bytes()
+    broken = tmp_path / "broken"
+    broken.write_text("#!/bin/sh\necho out of memory\nexit 3\n")
+    broken.chmod(0o755)
+    monkeypatch.setenv("DAYCUBE_BRUSH", str(broken))
+    with pytest.raises(RuntimeError, match="could not be trained"):
+        train(vault)
+    assert ((moment / "splat" / "scene.splat").read_bytes(), (work / "export" / "splat.ply").read_bytes()) == before
+    entry = read_json(moment / "scene.json")["splat"]
+    assert entry["status"] == "failed" and (moment / entry["trained"]).is_file()  # the viewer still shows the last one
+
+
+def trained_before_masks(vault: Vault, capture: Path, name: str, **entry: object) -> Path:
+    """A depth model's scan ``name`` with the capture ``capture`` and its video kept, whose splat was trained before the masks (its
+    ``training`` has no ``masked``), its scene's ``splat`` entry changed by ``entry``."""
+    moment = vault.day_path(DAY) / "moments" / name
+    shutil.copytree(capture, moment / "capture")
+    original.keep(moment, moment / "capture" / "rgb.mp4")
+    (moment / "splat").mkdir()
+    (moment / "splat" / "scene.splat").write_bytes(bytes(32))
+    old = {"status": "trained", "trained": "splat/scene.splat", "training": {"trainer": "Brush 0.3.0", "steps": 15000}}
+    (moment / "scene.json").write_text(json.dumps({"kind": "camera-path", "splat": old | entry}))
+    return moment
+
+
+class Loading(Models):
+    """The API's models while they load: ``loading`` for their first ``looks`` looks, then ready on a GPU."""
+
+    def __init__(self, looks: int) -> None:
+        super().__init__()
+        self.looks = looks
+
+    def status(self) -> dict:
+        self.looks -= 1
+        return {"state": "loading", "device": None, "error": None} if self.looks >= 0 else super().status()
+
+
+def test_at_the_apis_start_a_splat_trained_with_its_people_is_trained_again_once_behind_every_job(
+    vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    capture = make_model_capture(tmp_path / "walk")
+    with_movers(capture, MOVERS)
+    stale = trained_before_masks(vault, capture, "mo_scan_a")
+    done = trained_before_masks(vault, capture, "mo_scan_b", training={"masked": True, "masked_share": 0.01})
+    tried = trained_before_masks(
+        vault, capture, "mo_scan_c", status="failed", error="out of memory"
+    )  # a try that failed
+    assert [splat.train_again(m) for m in (stale, done, tried)] == [True, False, False]
+    assert [splat.stale(m) for m in (stale, done, tried)] == [
+        True,
+        False,
+        True,
+    ]  # the failed one still shows its people
+    monkeypatch.setenv("DAYCUBE_SPLAT_TRAIN", "1")
+    monkeypatch.setattr(videos, "READY_POLL_S", 0.01)
+    order: list[str] = []
+    monkeypatch.setattr(videos, "trained", lambda vault, device, day, moment, *a: order.append(f"again {moment}") or {})
+    jobs, hold = Jobs(), threading.Event()
+    assert videos.retrain_later(vault, jobs, None) == []  # an API that keeps no models
+    with caplog.at_level(logging.INFO, logger="daycube.api"):
+        assert (
+            videos.retrain_later(vault, jobs, Models("cpu")) == []
+        )  # models on a processor: nothing, and the log says why
+    assert f"mo_scan_a is not trained: {videos.NO_GPU}" in [r.getMessage() for r in caplog.records]
+
+    def scan(job_id: str, step: Callable) -> dict:
+        order.append("scan")
+        assert hold.wait(WAIT_S)
+        return {}
+
+    jobs.admit_video(scan, Path("."), time.monotonic())
+    wait_until(lambda: order == ["scan"])
+    loading = Loading(3)
+    (again,) = videos.retrain_later(vault, jobs, loading, ready_s=WAIT_S)  # it waits for the models to load
+    queued = jobs.get(again) or {}
+    assert loading.looks < 0 and (queued["moment"], queued["kind"]) == ("mo_scan_a", "splat")
+    assert videos.retrain_later(vault, jobs, Models()) == [again]  # asked again while it waits: the same job
+    jobs.admit_imagine(DAY, "mo_scan_b", lambda *a: order.append("paint") or {})
+    jobs.admit_splat(DAY, "mo_scan_c", lambda *a: order.append("first training") or {})
+    hold.set()
+    wait_until(lambda: (jobs.get(again) or {})["status"] == "complete")
+    assert order == ["scan", "first training", "paint", "again mo_scan_a"] and max(RANK.values()) < AGAIN
+
+
+def test_a_training_again_that_gives_way_to_a_video_is_queued_again_behind_every_other_job() -> None:
+    jobs, order, begun, hold = Jobs(), [], threading.Event(), threading.Event()
+
+    def again(step: Callable, stopped: Callable[[], bool], preempted: int) -> dict:
+        order.append(f"again {preempted}")
+        begun.set()
+        if preempted == 0:
+            wait_until(stopped)
+            raise Preempted
+        return {}
+
+    def scan(job_id: str, step: Callable) -> dict:
+        order.append("video")
+        assert hold.wait(WAIT_S)
+        return {}
+
+    job = jobs.admit_splat(DAY, MOMENT, again, again=True)
+    assert begun.wait(WAIT_S)
+    jobs.admit_video(scan, Path("."), time.monotonic())
+    wait_until(lambda: order == ["again 0", "video"])
+    jobs.admit_imagine(DAY, MOMENT, lambda *a: order.append("paint") or {})  # queued while the video is scanned
+    hold.set()
+    wait_until(lambda: (jobs.get(job) or {})["status"] == "complete")
+    assert order == ["again 0", "video", "paint", "again 1"]  # at its own rank again, not a first training's
+
+
+def test_the_moment_says_whether_its_splat_holds_its_people_and_the_apis_start_asks_for_the_training_again(
+    client: TestClient, vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def stale() -> bool:
+        return client.get(MOMENT_URL, params={"date": DAY}).json()["splat_stale"]
+
+    assert stale() is False  # a recording
+    moment = video_world(vault, tmp_path)
+    assert stale() is False  # not trained
+    with_movers(moment / "capture", MOVERS)
+    (moment / "splat").mkdir(exist_ok=True)
+    (moment / "splat" / "scene.splat").write_bytes(bytes(32))
+    entry = {"status": "trained", "trained": "splat/scene.splat", "training": {"steps": 15000}}
+    (moment / "scene.json").write_text(json.dumps(read_json(moment / "scene.json") | {"splat": entry}))
+    assert stale() is True  # trained before the masks, with movers
+    entry["training"] |= {"masked": False, "masked_share": 0.0}  # trained again, without masks where Brush could not
+    (moment / "scene.json").write_text(json.dumps(read_json(moment / "scene.json") | {"splat": entry}))
+    assert stale() is False
+    asked: list[tuple] = []
+    monkeypatch.setattr(videos, "retrain_later", lambda *a: asked.append(a) or [])
+    app = create_app(Settings(vault_root=vault.root, vector_search=False, _env_file=None))
+    with TestClient(app):  # a start of the API
+        wait_until(lambda: len(asked) == 1)
+    assert (
+        asked[0][0].root == vault.root and asked[0][1] is app.state.jobs and asked[0][2] is None
+    )  # it keeps no models here
+
+
+def test_a_training_again_that_fails_before_it_writes_the_scene_is_tried_once_and_can_still_be_asked_for(
+    vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    capture = make_model_capture(tmp_path / "walk")
+    with_movers(capture, MOVERS)
+    refused, busy = (trained_before_masks(vault, capture, name) for name in ("mo_scan_a", "mo_scan_b"))
+    monkeypatch.setenv("DAYCUBE_SPLAT_TRAIN", "1")
+    real = splat.dataset.build
+
+    def build(capture: Path, out: Path, **options: object) -> dict:
+        if "mo_scan_a" in str(out):
+            raise ValueError("its depth maps are 1x1 but its video is 640x360")  # the capture refused: a SplatError
+        return real(capture, out, **options)  # type: ignore[arg-type]
+
+    def train_again(name: str) -> None:
+        splat.train_video(vault, DAY, name, step=lambda *a: None, stopped=lambda: False, say=lambda _: None)
+
+    monkeypatch.setattr(splat.dataset, "build", build)
+    with pytest.raises(splat.SplatError, match="1x1"):
+        train_again("mo_scan_a")
+    with splat.exclusive(vault.root / "derived" / "splat" / DAY / "mo_scan_b"), pytest.raises(splat.Busy):
+        train_again("mo_scan_b")  # another process makes its 3D
+    for moment, why in ((refused, "1x1"), (busy, "another process")):
+        entry = read_json(moment / "scene.json")["splat"]
+        # the try is recorded, and the last splat is still the one shown
+        assert entry["status"] == "failed" and why in entry["error"] and (moment / entry["trained"]).is_file()
+        assert not splat.train_again(moment) and splat.stale(moment)
+        assert videos.splat_blocked(vault, Models(), DAY, moment.name) is None  # the page offers it: a person can ask
+    assert videos.retrain_later(vault, Jobs(), Models()) == []  # the next start leaves them alone
+    said = [r.getMessage() for r in caplog.records if "not tried again at a start" in r.getMessage()]
+    assert [line.split(":")[0] for line in said] == ["mo_scan_a", "mo_scan_b"]
+
+
+def test_a_finished_splat_waits_while_windows_refuses_to_replace_the_one_a_viewer_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "scene.splat"
+    target.write_bytes(b"old")
+    real, refused = os.replace, []
+
+    def windows(source: str, destination: str) -> None:  # a viewer has the file open for three looks
+        if len(refused) < 3:
+            refused.append(destination)
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        real(source, destination)
+
+    monkeypatch.setattr(os, "replace", windows)
+    monkeypatch.setattr(export, "SWAP_POLL_S", 0.01)
+    export.swap(target, b"new")
+    assert target.read_bytes() == b"new" and len(refused) == 3 and list(tmp_path.iterdir()) == [target]
+
+    def always(source: str, destination: str) -> None:  # a viewer that does not let go
+        raise PermissionError(13, "in use")
+
+    monkeypatch.setattr(os, "replace", always)
+    began = time.monotonic()
+    with pytest.raises(PermissionError, match="in use"):
+        export.swap(target, b"newer", wait_s=0.2)
+    assert 0.2 <= time.monotonic() - began < WAIT_S  # it waited as long as it was told, and no longer
+    assert target.read_bytes() == b"new" and list(tmp_path.iterdir()) == [
+        target
+    ]  # the old one as it was, nothing left beside it
+    assert export.SWAP_WAIT_S == 60.0 and export.SWAP_POLL_S < export.SWAP_WAIT_S
+
+
+def test_a_finished_splat_that_windows_will_not_let_in_is_a_failed_training_and_the_last_one_stays(
+    vault: Vault, tmp_path: Path, trainer: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    moment = video_world(vault, tmp_path)
+    train(vault)
+    before = (moment / "splat" / "scene.splat").read_bytes()
+    real = os.replace
+
+    def windows(source: str, destination: str) -> None:  # the viewer reads the trained splat throughout
+        if Path(destination).name == "scene.splat":
+            raise PermissionError(13, "in use")
+        real(source, destination)
+
+    monkeypatch.setattr(os, "replace", windows)
+    monkeypatch.setattr(export, "SWAP_WAIT_S", 0.1)
+    monkeypatch.setattr(export, "SWAP_POLL_S", 0.01)
+    with pytest.raises(RuntimeError, match="could not be trained"):
+        train(vault)
+    entry = read_json(moment / "scene.json")["splat"]
+    assert entry["status"] == "failed" and "in use" in entry["error"]  # not left saying ``training``
+    assert (moment / "splat" / "scene.splat").read_bytes() == before and (moment / entry["trained"]).is_file()

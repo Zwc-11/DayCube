@@ -29,6 +29,26 @@ something that moved (a walker, kept at every place they stood, which is not a p
 the points, both tiers, and of the pose check. A capture without the folder (a LiDAR phone's, and any made before
 it) has no movers, and its points are what they were.
 
+**Masks: a place without people.** The same pixels are left out of what Brush learns from: a training picture with a
+mover gets a mask, ``masks/<stem>.png`` beside ``images/<stem>.jpg`` (``training_mask``, ``write_mask``), so the trained
+splat holds the place and no person at any of the places they stood. Brush 0.3.0's rule, from its source at the tag
+``v0.3.0``:
+
+- lookup: the mask of ``<dir>/<stem>.<ext>`` is the file whose stem is ``<stem>`` (any extension, compared lower-cased)
+  in ``<dir>/../masks/`` (``crates/brush-dataset/src/formats/mod.rs:91-104``, ``find_mask_path``;
+  ``crates/brush-vfs/src/lib.rs:312``, ``files_with_stem``), looked up for each frame of ``transforms.json`` on its own
+  (``crates/brush-dataset/src/formats/nerfstudio.rs:133``): a frame with no mask file is trained on whole, so a set may
+  mix the two, and each picture is a batch of its own that says whether it is masked
+  (``crates/brush-dataset/src/scene_loader.rs:111-117``). A picture with no mover has no mask file;
+- polarity: a grey mask's value (its first channel; a mask with alpha, its alpha) becomes the picture's alpha
+  (``crates/brush-dataset/src/scene.rs:136-146``), paired pixel by pixel in raster order (``zip``), so the mask is written
+  at the training picture's own size; and the training loss is multiplied by that alpha
+  (``crates/brush-train/src/train.rs:164-167``, ``total_err * alpha_input`` where ``batch.alpha_is_mask``): **0 is not
+  learned from, 255 is**, a value between counts in proportion;
+- evaluation: the held-out score is not masked. ``crates/brush-train/src/eval.rs:32-60`` compares every pixel's colour
+  (``gt_rgb``, the picture's own, the mask only in its alpha, which is dropped) for the PSNR and the SSIM, so a held-out
+  picture's people count as error against a splat that is trained without them (docs/splat.md).
+
 **Check.** Points seen from one frame are projected into the next kept frame with that frame's
 pose and intrinsics; their colours must match the frame's far better than at a pose turned by
 5 degrees (``check``), or the conventions are wrong and training would waste the GPU.
@@ -51,6 +71,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,6 +79,7 @@ from pathlib import Path
 import numpy as np
 
 from ..moments.media import executable
+from ..videoscan import movers, people
 from ..videoscan.join import EDGE, edges
 
 DEPTH_W, DEPTH_H = 256, 192  # Stray Scanner's depth maps; any other capture's are read from its PNGs
@@ -69,6 +91,19 @@ LIDAR_DEPTH_BOUND = 0.03  # relative depth error the pose check tolerates of a L
 MODEL_DEPTH_BOUND = 0.10
 SELECT_CHARS = 8000  # the longest frame selection handed to the decoder (a Windows command line holds 32,767)
 SCORE_W = 480
+MASKS = (
+    "masks"  # the training set's folder of masks, beside ``images``, as Brush looks for them (the module's docstring)
+)
+# A training picture's movers are grown by this many pixels at ``LIVE_DEPTH_W`` columns before they become its mask: the masks are
+# known to miss a person's lower legs and shoes (``videoscan.people``: the free-space test cannot look through what stands on a floor
+# as near as its margin, and the person model's outline is tight), and a pixel of a person left in is a ghost in the place, while a
+# pixel of the place left out is seen by the pictures before and after it. At 256 columns a phone's 69.4 degree lens
+# (``eval/videoscan/walkers.PHONE_HFOV_DEG``) has a focal length of 185 px, so 6 px is 0.10 m, about a shoe's height, at 3 m, within
+# which 82% of the people of a real walk stood (``videoscan.movers.MOVER_REACH_M``). On the simulated walk with walkers
+# (``eval/videoscan/present.py``, 16 keyframes, the free-space test's movers alone: the person model does not see its box figures) it
+# leaves 44.0% of the walking people's pixels in against 56.5% ungrown and throws out 5.3% of the other pixels against 1.1%
+# (2: 51.2% and 2.4%; 4: 47.1% and 3.8%; 8: 41.2% and 6.8%; 12: 35.8% and 10.1%).
+MASK_GROW = 6
 
 
 @dataclass
@@ -338,6 +373,49 @@ def read_movers(capture: Path, frames: list[int], shape: tuple[int, int]) -> np.
     return out
 
 
+def training_mask(moving: np.ndarray, size: tuple[int, int], grow: int = MASK_GROW) -> np.ndarray:
+    """What Brush is not to learn from in a training picture ``size`` (width, height) px: its capture's movers (bool, at the
+    depth map's (h, w), ``read_movers``) grown by ``grow`` pixels at ``LIVE_DEPTH_W`` columns (``movers.band`` scales it to the
+    map; ``MASK_GROW``, which the eval sweeps) and then resized to the picture (``people.fit``). Bool (height, width), true
+    where it is left out."""
+    grown = movers.grow(moving, movers.band(moving.shape[1], grow)) if grow and moving.any() else moving
+    return people.fit(grown, (size[1], size[0]))
+
+
+def write_mask(path: Path, left_out: np.ndarray) -> None:
+    """``left_out`` (h, w, bool) as Brush's mask: an 8-bit grey PNG, 0 where Brush does not learn and 255 where it does (the
+    module's docstring). Written here, with zlib, as the format's own two chunks (IHDR, a grey image of depth 8; IDAT, rows
+    each led by filter byte 0): the core has no image library, and one picture's mask needs no decoder."""
+    h, w = left_out.shape
+    rows = np.zeros((h, w + 1), np.uint8)
+    rows[:, 1:] = np.where(left_out, 0, 255)
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    head = chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0))
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n" + head + chunk(b"IDAT", zlib.compress(rows.tobytes(), 6)) + chunk(b"IEND", b"")
+    )
+
+
+def write_masks(folder: Path, moving: np.ndarray, size: tuple[int, int]) -> dict:
+    """The masks of the training pictures whose movers are ``moving`` (n, h, w; bool at the depth map's size, in the
+    pictures' order) at the pictures' ``size`` (width, height): ``folder/NNNNN.png`` for each picture with a mover, named as
+    ``extract`` names the picture, and none for a picture without one (Brush trains on it whole). Returns ``pictures`` (how
+    many have a mask) and ``share``, the mean share of the training pictures' pixels left out."""
+    written, left = 0, 0.0
+    for k, frame in enumerate(moving):
+        if not frame.any():
+            continue
+        mask = training_mask(frame, size)
+        folder.mkdir(parents=True, exist_ok=True)
+        write_mask(folder / f"{k:05d}.png", mask)
+        written += 1
+        left += float(mask.mean())
+    return {"pictures": written, "share": round(left / len(moving), 4) if len(moving) else 0.0}
+
+
 def read_maps(paths: list[Path], pix_fmt: str, dtype: str) -> np.ndarray:
     """PNGs (depth: 16-bit, confidence: 8-bit) decoded by ffmpeg's concat demuxer, in order, at the
     size of the first one: a capture's maps are all the one size (``depth_size``)."""
@@ -586,9 +664,10 @@ def build(
     video: Path | None = None,
     say: Callable[[str], None] = print,
 ) -> dict:
-    """Write ``out/transforms.json``, ``out/images/``, ``out/init.ply`` (Brush's starting points) and
-    ``out/lidar.ply`` (the LiDAR's returns only) from a capture folder; returns what was made, with
-    the pose check. ``video``: the capture's video when it is kept elsewhere (a moment's
+    """Write ``out/transforms.json``, ``out/images/``, ``out/init.ply`` (Brush's starting points),
+    ``out/lidar.ply`` (the LiDAR's returns only) and, for a capture with movers, ``out/masks/`` (``write_masks``) from a
+    capture folder; returns what was made, with the pose check and ``masks`` (``write_masks``' answer, None for a capture
+    without movers). ``video``: the capture's video when it is kept elsewhere (a moment's
     ``video.mp4``). A depth model's capture (``read_source``) is fused to its own ``reach_m`` in
     place of ``max_depth_m``, with no far points. Raises ValueError for a capture whose depth maps
     do not have its video's aspect."""
@@ -630,6 +709,8 @@ def build(
         })  # fmt: skip
 
     with_depth = [k for k, i in enumerate(picks) if int(odo.frame[i]) in depth_of]
+    moving_all = read_movers(capture, [int(odo.frame[i]) for i in picks], (dh, dw))
+    masks = write_masks(out / MASKS, moving_all, size) if moving_all is not None else None
     points: list[np.ndarray] = []
     colours: list[np.ndarray] = []
     far: list[np.ndarray] = []
@@ -641,7 +722,7 @@ def build(
         depth = read_maps([depth_of[int(odo.frame[picks[k]])] for k in with_depth], "gray16le", "<u2")
         conf_paths = [conf_dir / f"{int(odo.frame[picks[k]]):06d}.png" for k in with_depth]
         conf = read_maps(conf_paths, "gray", "u1") if all(p.is_file() for p in conf_paths) else None
-        moving = read_movers(capture, [int(odo.frame[picks[k]]) for k in with_depth], depth.shape[1:])
+        moving = None if moving_all is None else moving_all[with_depth]
         rng = np.random.default_rng(0)
         # Frames about 0.9 s apart are compared: closer, a wrong pose barely moves anything.
         duration = float(odo.t[picks[-1]] - odo.t[picks[0]]) or 1.0
@@ -728,4 +809,5 @@ def build(
         "extent_m": [round(float(v), 1) for v in span.max(0) - span.min(0)],
         "init": init,
         "check": verdict,
+        "masks": masks,  # None: the capture has no movers
     }

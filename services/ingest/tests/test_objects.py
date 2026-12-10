@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from ingest.videoscan import objects
+from ingest.videoscan import ids, objects
 from ingest.videoscan.objects import Plane, View
 from ingest.videoscan.people import Instance
 
@@ -339,7 +339,7 @@ def problems(doc: dict, frames: dict | None = None) -> list[str]:
     elif not np.allclose(ground["normal"], doc["up"], atol=1e-5):
         bad.append("the ground's normal is not up")
     ids = [o.get("id") for o in doc.get("objects", [])]
-    if ids != list(range(len(ids))):
+    if ids != list(range(objects.FIRST_ID, objects.FIRST_ID + len(ids))):
         bad.append(f"ids {ids}")
     if sum(1 for o in doc["objects"] if o.get("ego")) != 1:
         bad.append("not exactly one ego")
@@ -443,7 +443,11 @@ def test_a_document_is_the_followed_things_by_when_they_appeared_and_the_holder_
     }  # fmt: skip
     earlier = {**thing, "samples": [{**sample, "t": 0.5}]}
     doc = objects.document(10.0, plane(), [earlier, {**thing, "samples": [{**sample, "t": 0.2}]}], holder)
-    assert [o["id"] for o in doc["objects"]] == [0, 1, 2]
+    assert [o["id"] for o in doc["objects"]] == [
+        1,
+        2,
+        3,
+    ]  # from 1: a frame's ids file holds an id as its own byte, 0 being none
     assert [o["samples"][0]["t"] for o in doc["objects"][:2]] == [0.2, 0.5] and doc["objects"][2]["ego"] is True
     assert doc["up"] == [0.0, 1.0, 0.0] and doc["ground"] == {"point": [0.0, GROUND_Y, 0.0], "normal": [0.0, 1.0, 0.0]}
     assert [p for p in problems(doc) if "frame" not in p] == []
@@ -465,6 +469,52 @@ def test_writing_lists_the_file_in_the_index_and_removing_takes_it_out(tmp_path:
     assert json.loads((tmp_path / "frames.json").read_text()) == index and not (tmp_path / "objects.json").exists()
     objects.remove(tmp_path)  # nothing to remove is not an error
     objects.remove(tmp_path / "nowhere")
+
+
+def test_a_frames_ids_file_is_listed_on_its_own_line_and_goes_with_the_objects(tmp_path: Path) -> None:
+    frames = [{"index": k, "key": f"f{k:06d}"} for k in range(3)]
+    index = {"version": 1, "stage": "track", "fps": 10, "history_s": 2.0, "frames": frames}
+    (tmp_path / "frames.json").write_text(json.dumps(index))
+    line = ids.write(tmp_path, "f000001", np.array([[0, 1, 1], [255, 0, 2]], np.uint8))
+    assert line == {"file": "f000001.id8", "w": 3, "h": 2}
+    assert (tmp_path / "f000001.id8").read_bytes() == bytes([0, 1, 1, 255, 0, 2])  # a byte a pixel, row-major
+    holder = objects.ego(ego_views(1.5, 1.3, 5), plane(), 10.0)
+    objects.write(tmp_path, objects.document(10.0, plane(), [], holder), {"f000001": line})
+    listed = json.loads((tmp_path / "frames.json").read_text())
+    assert [f.get("ids") for f in listed["frames"]] == [
+        None,
+        line,
+        None,
+    ]  # only the frame that has one; version stays 1
+    assert listed["version"] == 1
+    (tmp_path / "f000009.id8").write_bytes(b"\x00")  # one an earlier run left and no line names
+    objects.remove(tmp_path)
+    assert json.loads((tmp_path / "frames.json").read_text()) == index and not list(tmp_path.glob("*.id8"))
+
+
+def test_the_ids_are_the_followed_things_nearest_on_top_and_255_only_where_the_frames_mask_is() -> None:
+    moving = np.zeros((6, 8), bool)  # the track's grid: 6 rows of 8
+    moving[1:5, 1:4] = True  # two walkers the person model found, and the rim the mask was grown by
+    moving[1:3, 6:8] = True  # a mover nobody found
+    far, near = (
+        np.zeros((12, 16), bool),
+        np.zeros((12, 16), bool),
+    )  # the instances, at the picture's size (twice the grid)
+    far[4:10, 2:8] = True  # grid rows 2 to 4, columns 1 to 3
+    near[2:10, 2:4] = True  # grid rows 1 to 4, column 1: in front of the far one
+    parked = np.zeros((12, 16), bool)
+    parked[10:12, 10:16] = True  # a thing in no mover's pixel (a parked car)
+    painted = ids.paint([far, near, parked], [9.0, 3.0, 12.0], moving)
+    assert (
+        painted[3, 1] == 2 and painted[3, 3] == 1
+    )  # where the two overlap, the nearer's (number 2); else each its own
+    assert painted[1, 6] == ids.OTHER and painted[0, 0] == ids.NONE and painted[5, 6] == 3
+    got = ids.final(painted, {1: 5, 2: 7, 3: 300}, moving)
+    assert (got[3, 1], got[3, 3], got[1, 6], got[0, 0]) == (7, 5, ids.OTHER, ids.NONE)
+    assert got[5, 6] == ids.NONE  # an id past a byte: 255 in the frame's mask, none out of it
+    assert not ((got == ids.OTHER) & ~moving).any()  # 255 only where the frame's mask is set
+    unfollowed = ids.final(painted, {2: 7}, moving)  # the far one was never followed: a masked pixel of no thing
+    assert (unfollowed[3, 3], unfollowed[3, 1]) == (ids.OTHER, 7)
 
 
 def test_the_constants_say_where_they_come_from() -> None:

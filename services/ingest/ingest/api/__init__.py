@@ -81,7 +81,11 @@ def create_app(settings: Settings | None = None, *, embedder: Embedder | None = 
         stop = threading.Event()
         if warm:
             threading.Thread(target=warm_up, args=(store, stop), name="warm-up", daemon=True).start()
-        app.state.depths.ensure()  # loads in its own process: the API answers while it does
+        depth = app.state.depths.ensure()  # loads in its own process: the API answers while it does
+        # A splat trained with its people in it is trained again, once (``videos.retrain_later``): it waits for the models' load
+        threading.Thread(
+            target=videos.retrain_later, args=(vault, app.state.jobs, depth), name="retrain", daemon=True
+        ).start()
         yield
         stop.set()
         app.state.jobs.halt.set()  # no video that waits for its pack is looked after any more

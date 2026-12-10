@@ -14,6 +14,14 @@ size), else from ``--capture``.
 A dropped video's scan is trained as a job in the API (``train_video``, queued by ``api.videos``): Brush is told what
 ``video_tuning`` says, sized for the keyframes of a phone video and for a card that the depth models share; it gives way to
 a video that is dropped (``Preempted``) and starts again after it, since Brush has nothing to resume from.
+
+**A place without people.** The training set masks the capture's movers (``dataset.write_masks``), so the trained splat is the
+place with no person in it; ``training`` says ``masked`` and ``masked_share``. A masked set that Brush fails on early is trained
+once more without its masks (``people_free``). Brush exports into ``export.next`` (``FRESH``), which takes the place of the last
+training's ``export`` only once it is complete, and ``scene.splat`` is replaced whole, waiting while Windows refuses to replace a
+file a viewer is reading (``export.swap``): a splat trained again stays as it was until the new one is there. A splat trained before
+the masks whose capture has movers is ``stale``; the API trains it again on its own, once (``train_again``,
+``api.videos.retrain_later``; a try that fails is recorded, ``tried``).
 """
 
 from __future__ import annotations
@@ -25,7 +33,7 @@ import os
 import shutil
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -71,6 +79,9 @@ VIDEO_MAX_SPLATS = 2_000_000
 EVAL_VIEWS = 5  # at least this many are held out of a scan of 21 keyframes or more (a 57-keyframe scan holds out 6) ...
 # ... and never more than every fifth frame (``ceil(frames / 5)``): a scan of 6 keyframes trains on 4
 EVAL_LEAST_EVERY = 5
+FRESH = (
+    "export.next"  # in the scan's derived folder: what Brush exports to, until it is complete and becomes ``export``
+)
 
 
 def eval_every(frames: int) -> int:
@@ -352,14 +363,37 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
     # The Training page follows it: each held-out evaluation and the splat count as it grows.
     run = Run(vault.root, "splat", f"3D of {moment.name}, {date}", steps_total=steps, source=f"{date}/{moment.name}",
               device=f"GPU (Brush {brush.VERSION})", metrics={"psnr_db": ("dB", "higher"), "splats": ("splats", None)})  # fmt: skip
-    progress = training_progress(run, say, told)
+    masks = report.get("masks") or {"pictures": 0, "share": 0.0}
+    if masks["pictures"]:
+        say(f"Masks: the movers of {masks['pictures']} of {report['frames']} pictures, {masks['share']:.1%} of their pixels, "
+            "are not learned from")  # fmt: skip
+    fresh = work / FRESH  # Brush writes here; it takes the place of ``export`` only once it is complete
+    shutil.rmtree(fresh, ignore_errors=True)
+
+    def attempt() -> brush.Progress:
+        progress = training_progress(run, say, told)
+        result = brush.train(train_dir, fresh, log=work / "brush.log", on_progress=progress, stopped=stopped, **asked)
+        progress(result)  # the evaluations after the last report
+        return result
+
+    path = np.array(
+        [
+            np.array(f["transform_matrix"])[:3, 3]
+            for f in json.loads((train_dir / "transforms.json").read_text())["frames"]
+        ]
+    )
+    reach = float(np.linalg.norm(path - path.mean(0), axis=1).max()) + 20.0  # the walk and what it saw, not the sky
+    walked = np.array(cameras(capture, width, height)["position"])
     try:
         with run:
-            result = brush.train(train_dir, work / "export", log=work / "brush.log", on_progress=progress,
-                                 stopped=stopped, **asked)  # fmt: skip
-            progress(result)  # the evaluations after the last report
+            result, masked = people_free(attempt, train_dir, work, masks["pictures"] > 0, say)
             run.result.update(psnr_db=result.psnr[-1][1] if result.psnr else None, ssim=result.ssim,
                               minutes=round(result.seconds / 60, 1))  # fmt: skip
+        shutil.rmtree(work / "export", ignore_errors=True)  # the last training's, kept until this one was complete
+        fresh.rename(work / "export")
+        # the viewer's file, swapped whole: a refusal past ``export.SWAP_WAIT_S`` is a failed training, the last splat kept
+        trained = export.splat_from_gaussians(work / "export" / "splat.ply", out / "scene.splat",
+                                              near=(path.mean(0), reach), free=walked)  # fmt: skip
     except brush.Stopped:
         # as it was before: the preview, or the last training
         splat["status"] = "trained" if splat.get("trained") else "lidar"
@@ -370,16 +404,6 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
         splat["error"] = str(error)[:2000]
         write_scene(vault, moment, splat)
         raise
-    path = np.array(
-        [
-            np.array(f["transform_matrix"])[:3, 3]
-            for f in json.loads((train_dir / "transforms.json").read_text())["frames"]
-        ]
-    )
-    reach = float(np.linalg.norm(path - path.mean(0), axis=1).max()) + 20.0  # the walk and what it saw, not the sky
-    walked = np.array(cameras(capture, width, height)["position"])
-    trained = export.splat_from_gaussians(work / "export" / "splat.ply", out / "scene.splat", near=(path.mean(0), reach),
-                                          free=walked)  # fmt: skip
     # Brush's last evaluation, at its last step: the held-out frames' mean
     psnr = result.psnr[-1][1] if result.psnr else None
     splat |= {
@@ -401,6 +425,11 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
             if result.eval_views is not None
             else math.ceil(report["frames"] / every),
             "eval_every": every,
+            # whether the movers were left out of what Brush learned from (``dataset.write_masks``), and the mean share of the
+            # training pictures' pixels that were: false and 0 for a capture without movers and for a set trained again without
+            # its masks (``people_free``)
+            "masked": masked,
+            "masked_share": masks["share"] if masked else 0.0,
         }
         | {k: asked[k] for k in ("max_resolution", "sh_degree", "max_splats") if k in asked},
     }
@@ -411,6 +440,32 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
     say(f"Trained: {trained['splats']:,} splats in {result.seconds / 60:.0f} min"
         + (f", PSNR {psnr:.1f} dB on held-out frames" if psnr is not None else ""))  # fmt: skip
     return splat
+
+
+def people_free(attempt: Callable[[], brush.Progress], train_dir: Path, work: Path, masked: bool,
+                say: Callable[[str], None]) -> tuple[brush.Progress, bool]:  # fmt: skip
+    """``attempt()`` (Brush on the training set ``train_dir``, in the scan's folder ``work``) and whether it was trained with the
+    masks (``masked``: the set has them). Where Brush fails on a masked set before its first held-out evaluation, the masks are
+    taken away and it is trained once more without them (said in the log, Brush's own log of the first try kept as
+    ``brush-masked.log``): before that evaluation Brush has read every training picture with its mask (a picture a step, at
+    most ``videoscan.run.MOST`` of them, in its first passes) and the first evaluation is at step 1,000 at the earliest
+    (``brush.train``'s ``--eval-every``), so a failure before it may be the masks', and a scan is never left without a splat
+    because of them. A failure after it, or on a set without masks, is raised (``brush.Failed``)."""
+    try:
+        return attempt(), masked
+    except brush.Failed as error:
+        if not masked or error.progress.psnr:
+            raise
+        why = next((line for line in reversed(error.progress.lines) if line.strip()), str(error).splitlines()[0])
+        log.warning("%s: Brush failed on the masked pictures at step %d (%s); training again without the masks", work.name,
+                    error.progress.step, why)  # fmt: skip
+        say(
+            f"Brush stopped on the masked pictures before its first evaluation ({why[:200]}); trained again without them"
+        )
+        shutil.rmtree(train_dir / dataset.MASKS, ignore_errors=True)
+        with suppress(OSError):
+            (work / "brush.log").replace(work / "brush-masked.log")
+        return attempt(), False
 
 
 def training_progress(run: Run, say: Callable[[str], None],
@@ -481,6 +536,57 @@ def has_trained(moment: Path) -> bool:
     )
 
 
+def has_movers(capture: Path) -> bool:
+    """Whether some pixels of the capture's keyframes moved: its ``capture.json`` says a ``movers_share`` over 0
+    (``videoscan.capture.write``, rounded to 4 places: a capture whose movers are under 0.005% of its pixels reads none). A LiDAR
+    phone's capture, and one made before the movers were found, has none."""
+    try:
+        share = read_json(capture / "capture.json").get("movers_share")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(share, int | float) and share > 0
+
+
+def stale(moment: Path) -> bool:
+    """Whether the trained splat of the scan in the folder ``moment`` holds the people its capture has movers for: the file is
+    there and its ``training`` has no ``masked`` (it was trained before the masks, ``dataset.write_masks``), whatever the scan's
+    status (it is shown until another takes its place). A splat trained again without its masks (``people_free``) says
+    ``masked: false`` and is not stale. ``GET /moment/{id}`` says it (``splat_stale``)."""
+    try:
+        entry = read_json(moment / "scene.json").get("splat")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return (
+        isinstance(entry, dict)
+        and (moment / str(entry.get("trained"))).is_file()
+        and "masked" not in (entry.get("training") or {})
+        and wanted(moment)
+        and has_movers(moment / "capture")
+    )
+
+
+def train_again(moment: Path) -> bool:
+    """Whether the API trains the scan in the folder ``moment`` again on its own (``api.videos.retrain_later``): it is ``stale``
+    and ``has_trained``. A training again that fails leaves it ``failed``, not trained, so it is not queued again at the next
+    start; a person can still ask for it (``POST /moment/{id}/splat``)."""
+    return has_trained(moment) and stale(moment)
+
+
+def tried(vault: Vault, moment: Path, error: BaseException) -> None:
+    """A training again of the scan in the folder ``moment`` that failed before it wrote the scene (its capture refused, its poses
+    disagreeing with its depth, another process at work on it: ``Busy``): ``scene.json``'s ``splat`` says ``failed`` and why, its
+    last splat still named (``trained``) and shown, so that the next start does not queue it again (``train_again``) and a person
+    can ask for it (``POST /moment/{id}/splat``), as after a failure of Brush's, which ``_make`` has written already and which
+    this leaves as it is."""
+    with vault.lock:
+        scene = read_json(moment / "scene.json")
+        entry = scene.get("splat")
+        if isinstance(entry, dict) and entry.get("status") == "trained":
+            scene["splat"] = entry | {"status": "failed", "error": str(error)[:2000]}
+            vault.write_json(moment / "scene.json", scene)
+    log.warning("%s: the training again failed and is not tried again at a start: %s", moment.name, error)
+
+
 def train_video(vault: Vault, date: str, moment_id: str, *, step: Callable[[str, int, int], None],
                 stopped: Callable[[], bool], say: Callable[[str], None] = log.info) -> dict:  # fmt: skip
     """Train the splat of the video scan ``moment_id`` of ``date`` as ``video_tuning`` says, and write it into the moment
@@ -488,16 +594,21 @@ def train_video(vault: Vault, date: str, moment_id: str, *, step: Callable[[str,
     all; ``stopped()`` turns true while a video waits, and Brush is ended and this raises ``Preempted``: the job starts again
     from the frames (Brush 0.3.0 has no way to go on from where it was: its ``--start-iter`` restarts the counter, not the
     optimizer). Returns ``splats``, ``psnr_db`` (on the held-out frames), ``seconds`` (of Brush's run) and ``steps``. A
-    RuntimeError worded for a person where it cannot be trained (``SplatError``, ``Busy``, and ``FAILED`` for Brush's)."""
+    RuntimeError worded for a person where it cannot be trained (``SplatError``, ``Busy``, and ``FAILED`` for Brush's). A training
+    again (``train_again``) that fails is a try that was made: ``tried``."""
     step(PREPARING, 0, 0)
+    again = train_again(vault.day_path(date) / "moments" / moment_id)
     try:
         splat = splat_moment(vault, date, moment_id, train=True, say=say, tuning=video_tuning, stopped=stopped,
                              told=lambda p: step(TRAINING, p.step, p.total))  # fmt: skip
     except brush.Stopped:
         raise Preempted from None
-    except (SplatError, Busy):
-        raise
-    except Exception as error:  # Brush's own failure (its tail is in ``scene.json`` and ``brush.log``), or the disk's
+    except Exception as error:
+        if again:
+            tried(vault, vault.day_path(date) / "moments" / moment_id, error)
+        if isinstance(error, SplatError | Busy):
+            raise
+        # Brush's own failure (its tail is in ``scene.json`` and ``brush.log``), or the disk's
         log.warning("%s: training failed: %s", moment_id, error)
         raise RuntimeError(FAILED) from error
     return {"day": date, "moment": moment_id, "splats": splat["splats"], "psnr_db": splat["psnr_db"],

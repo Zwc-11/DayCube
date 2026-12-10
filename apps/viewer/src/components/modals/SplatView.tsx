@@ -6,6 +6,7 @@ import { LIVE_STAND, trackHeadings, trackPoseAt } from '../../lib/trackPlayer';
 import { FIRST_HEADING, type Bounds, type Heading, smoothedHeading, standView } from '../../lib/meshStand';
 import { GroundLayer, type GroundProp } from '../live/GroundLayer';
 import { ObjectLayer } from '../live/ObjectLayer';
+import { type PresentHost, PresentLayer } from '../live/PresentLayer';
 import { Receivers, ShadowRig } from '../live/shadowRig';
 import { TrackLayer, type TrackHost, type TrackProp } from '../live/TrackLayer';
 export { poseAt } from '../../lib/cameraPose';
@@ -56,6 +57,32 @@ const STALL_MS = 100;
  * and Spark 2.3's builder fails on some tiny ones). */
 export const LOD_ABOVE = 500_000;
 
+/** The longest the view waits for its Spark renderers to be idle before it frees them, ms. A Spark renderer sorts in a worker and reads the
+ *  splats back from the GPU first, and refines its splat tree in another worker; freed with such a call in flight it rejects the call where
+ *  nothing catches it ("Worker terminate", "No target": page errors on switching Splat to Mesh, before request 78 too). A sort or a step of the
+ *  splat tree runs while the view draws a frame, so it ends well within this; and a worker that never answers still lets the GPU's memory go soon. */
+export const SPARK_IDLE_MS = 3000;
+const SPARK_IDLE_POLL_MS = 50;
+
+/** What of a Spark renderer says it has work in flight: its sort, and the calls waiting on its sort and splat tree workers. */
+interface SparkWork {
+  sorting: boolean;
+  sortWorker?: { messages: object } | null;
+  lodWorker?: { messages: object } | null;
+}
+
+const busy = (spark: SparkWork): boolean => spark.sorting || [spark.sortWorker, spark.lodWorker].some((worker) => !!worker && Object.keys(worker.messages).length > 0);
+
+/** Calls ``then`` once none of ``sparks`` has work in flight, or after ``SPARK_IDLE_MS``. */
+function whenIdle(sparks: readonly SparkWork[], then: () => void): void {
+  const until = performance.now() + SPARK_IDLE_MS;
+  const check = (): void => {
+    if (sparks.some(busy) && performance.now() < until) window.setTimeout(check, SPARK_IDLE_POLL_MS);
+    else then();
+  };
+  check();
+}
+
 interface SplatViewProps {
   url: string;
   cameras: SplatCameras | null;
@@ -73,6 +100,9 @@ interface SplatViewProps {
   track?: TrackProp;
   /** The ground as the cameras' pixels (``GroundLayer``), when the scan has one; drawn in Memory and in Live. */
   ground?: GroundProp | null;
+  /** The scene is the place's trained splat: Live draws the track's frame as splats (``PresentLayer``). Otherwise (the points of a depth model
+   *  or a LiDAR), and where those splats cannot be built, as sheets (``TrackLayer``). Either is drawn over the place. */
+  present?: boolean;
 }
 
 type Live = {
@@ -127,17 +157,22 @@ function gpuHint(gpu: GpuInfo): string {
   return `${drawn} On a laptop with an NVIDIA GPU, set this browser to High performance: Windows Settings › System › Display › Graphics.`;
 }
 
-const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, following, onLookAround, label, track, ground }) => {
+const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, following, onLookAround, label, track, ground, present = false }) => {
   const root = useRef<HTMLDivElement>(null);
   const live = useRef<Live | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [progress, setProgress] = useState(0);
   const [quality, setQuality] = useState<{ gpu: GpuInfo; budget: Budget } | null>(null);
   const [host, setHost] = useState<TrackHost | null>(null);
+  const [presentHost, setPresentHost] = useState<PresentHost | null>(null);
+  // The present's splats could not be built for this scene: Live falls back to the sheets until another scene is opened.
+  const [sheetsOnly, setSheetsOnly] = useState(false);
   const followRef = useRef(following);
   followRef.current = following;
   const clockRef = useRef(clock);
   clockRef.current = clock;
+  const presentRef = useRef(present);
+  presentRef.current = present;
   // The camera follows the track's frames in Live, and the keyframes' path otherwise.
   const trackRef = useRef<TrackIndex | null>(null);
   trackRef.current = track?.live ? track.index : null;
@@ -148,6 +183,7 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
     setState('loading');
     setProgress(0);
     setQuality(null);
+    setSheetsOnly(false);
     (async () => {
       const THREE = await import('three');
       const { OrbitControls } = await import('three/examples/jsm/controls/OrbitControls.js');
@@ -157,7 +193,15 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
       // powerPreference picks the discrete GPU where the browser lets a page choose (macOS); on
       // Windows the browser's own GPU setting decides.
       const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance', preserveDrawingBuffer: import.meta.env.DEV });
-      resources.own(() => { renderer.dispose(); renderer.domElement.remove(); });
+      // The canvas goes at once; the Spark renderers (``sparks``) and then the WebGL renderer are freed when the sparks are idle (``whenIdle``).
+      const sparks: InstanceType<typeof SparkRenderer>[] = [];
+      resources.own(() => {
+        renderer.domElement.remove();
+        whenIdle(sparks as unknown as SparkWork[], () => {
+          for (const spark of sparks) spark.dispose();
+          renderer.dispose();
+        });
+      });
       const gl = renderer.getContext();
       const gpu = classifyGpu(rendererName(gl));
       const first = startBudget(gpu.kind, LOD_SPLATS);
@@ -174,12 +218,12 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
       el.appendChild(renderer.domElement);
       const scene = new THREE.Scene();
       scene.background = new THREE.Color('#0b0c0e');
-      // The track's sheets are drawn in a pass of their own, over the splats (see ``TrackLayer``): the memory layer's blurred
-      // walkers and its splats nearer than the live frame's depth would otherwise hide the live frame, which is the picture to see.
-      // This makes the current moment win over the memory layer, as in the reference, whatever the depths say. Measured on a real
-      // 23.5 s walk (22 in-between track frames against the nearest keyframe): the live depth differs from the memory's by a median 6.8 %
-      // (the depth model's own error), with a signed bias of +1.6 %, but 10 % of the frames are 30 % or more off: with depth testing
-      // the memory's splats hid the sheet over its whole footprint. Acceptable for now; a depth fit per frame would make depth testing usable.
+      // The present (the track's frame at the video's time: its sheets, or over a trained splat its splats, ``PresentLayer``) and the figures are
+      // drawn in a pass of their own, over the place and the ground's picture: the memory layer's blurred walkers and its splats nearer than the
+      // live frame's depth would otherwise hide the live frame, which is the picture to see, and from the Live stand, 8 m behind and above the
+      // phone, the place between the viewer and the frame does. Measured on a real 23.5 s walk (22 in-between track frames against the nearest
+      // keyframe): the live depth differs from the memory's by a median 6.8 % (the depth model's own error), with a signed bias of +1.6 %, but
+      // 10 % of the frames are 30 % or more off: with depth testing the memory's splats hid the sheet over its whole footprint.
       const overlay = new THREE.Scene();
       renderer.autoClear = false; // the scene's background clears the first pass; the second keeps its colours
       let loading = true; // drawn every frame until the scene is in
@@ -188,8 +232,15 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
         drawUntil = Math.max(drawUntil, performance.now() + ms);
       };
       const spark = new SparkRenderer({ renderer, lodSplatCount: budget.splats, onDirty: () => touch() });
-      resources.own(() => spark.dispose?.());
+      sparks.push(spark);
       scene.add(spark);
+      // Over a trained splat the present's splats have a Spark renderer of their own in the overlay: it sorts them apart from the place's, and
+      // the place's budget and splat tree stay the place's alone.
+      if (presentRef.current) {
+        const presentSpark = new SparkRenderer({ renderer, enableLod: false, onDirty: () => touch() });
+        sparks.push(presentSpark);
+        overlay.add(presentSpark);
+      }
       setQuality({ gpu, budget });
       // The phone saw its long side upright: a field of view like the video's.
       const camera = new THREE.PerspectiveCamera(cameras ? Math.min(80, cameras.fov_long_deg) : 60, el.clientWidth / Math.max(1, el.clientHeight), 0.05, 3000);
@@ -336,7 +387,10 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
       }
       loading = false;
       touch(2000); // the splat tree's first refinements
-      if (alive) setState('ready');
+      if (alive) {
+        setState('ready');
+        setPresentHost({ scene: overlay, touch });
+      }
     })().catch((error: unknown) => {
       console.warn('The splat scene did not load:', error);
       resources.dispose();
@@ -344,6 +398,7 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
       if (alive) {
         setState('failed');
         setHost(null);
+        setPresentHost(null);
       }
     });
     return () => {
@@ -351,6 +406,7 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
       live.current = null;
       resources.dispose();
       setHost(null);
+      setPresentHost(null);
     };
   }, [url, cameras, bounds]);
 
@@ -383,7 +439,12 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
         </div>
       )}
       {ground && <GroundLayer host={host} ground={ground} />}
-      {track && <TrackLayer host={host} {...track} />}
+      {track &&
+        (present && !sheetsOnly ? (
+          <PresentLayer host={presentHost} {...track} onFail={() => setSheetsOnly(true)} />
+        ) : (
+          <TrackLayer host={host} {...track} />
+        ))}
       {track?.objects && <ObjectLayer host={host} objects={track.objects} live={track.live} clock={track.clock} />}
     </div>
   );

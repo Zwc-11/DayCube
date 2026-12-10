@@ -85,6 +85,18 @@ test('when the job completes the moment is read again and the Splat tab appears,
   await shot(page, 'completed-on-mesh');
 });
 
+test('a trained scan that the API trains again (its splat held its people) shows the job, and reads the moment again when it is done', async ({ page }) => {
+  const { dialog, api } = await open(page, splat({ trained: true, possible: false, job: { status: 'queued', message: 'Waiting for the other jobs', pct: 0 } }));
+  await expect(line(dialog)).toHaveAttribute('data-state', 'going');
+  await expect(line(dialog)).toContainText('Waiting for the other jobs');
+  await expect(line(dialog).getByRole('button')).toHaveCount(0);
+  const reads = api.asked.get('moment') ?? 0;
+  api.splat.job = { status: 'complete', message: 'Trained', pct: 100 };
+  await expect.poll(() => api.asked.get('moment') ?? 0, { timeout: 25000 }).toBeGreaterThan(reads);
+  await expect(line(dialog)).toHaveCount(0);
+  await expect(scene(dialog, 'Mesh')).toHaveAttribute('aria-pressed', 'true');
+});
+
 test('a failed job shows its message and the button, and the button asks again', async ({ page }) => {
   const { dialog, api } = await open(page, splat({ job: { status: 'failed', message: 'The trainer stopped: out of memory', pct: 20 } }));
   await expect(line(dialog)).toHaveAttribute('data-state', 'failed');
