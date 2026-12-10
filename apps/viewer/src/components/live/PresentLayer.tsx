@@ -3,17 +3,18 @@ import type { Scene } from 'three';
 import type { TrackFrame, TrackIndex } from '@daycube/api-client';
 import { aliveAt, heldFrame, offsetsAt, presentWanted } from '../../lib/lifetime';
 import type { ObjectTracks } from '../../lib/objectTracks';
-import { presentSplats } from '../../lib/presentSplats';
+import { PresentBuilder } from '../../lib/presentBuilder';
 import { historyLimitS } from '../../lib/trackPlayer';
-import { TrackFrames, loadPresent } from '../../lib/trackSheets';
+import { TrackFrames } from '../../lib/trackSheets';
 import { type PresentPart, type Spark, disposePresentPart, isObject, presentPart } from './presentParts';
 import { publishPresent } from './presentStatus';
 import type { TrackProp } from './TrackLayer';
 
 /**
  * Live's present as splats (docs/live.md, "Present splats"): at the video's time the track frame alive then (``lifetime.ts``) is drawn as
- * surfels of its own pixels (``presentSplats.ts``, ``presentParts.ts``) in the view's overlay pass, over the place and the ground's picture, as
- * the sheets and the figures are; the overlay has a Spark renderer of its own, which sorts the present's splats alone. A followed object's
+ * surfels of its own pixels in the view's overlay pass, over the place and the ground's picture, as the sheets and the figures are; the
+ * overlay has a Spark renderer of its own, which sorts the present's splats alone. A frame's surfels are made and packed in a worker
+ * (``PresentBuilder``: ``presentSplats.ts``, ``presentPack.ts``); the page makes Spark's meshes of the arrays (``presentParts.ts``). A followed object's
  * pixels move with its velocity until the next frame takes over; with figures on, the movers' pixels are left out, as the sheets leave them.
  * With a history, the earlier frames of it are drawn too, their still pixels only, as the sheets do. While the frame alive is being built, the
  * one on show stays (``heldFrame``); a frame that cannot be built is skipped, and the view falls back to the sheets only when frames keep
@@ -53,11 +54,12 @@ class PresentDrawing {
     private readonly index: TrackIndex,
     base: string,
     spark: Spark,
+    private readonly builder: PresentBuilder,
     onFail: (error: unknown) => void,
   ) {
     this.frames = new TrackFrames<PresentPart>(
       base,
-      async (url, frame, signal) => presentPart(spark, frame, presentSplats(frame, await loadPresent(url, frame, signal))),
+      async (url, frame, signal) => presentPart(spark, frame, await builder.build(url, frame, signal)),
       (part) => {
         this.inScene.delete(part);
         disposePresentPart(part);
@@ -116,11 +118,12 @@ class PresentDrawing {
       this.drawn = now;
       this.host.touch();
     }
-    publishPresent({ mode: 'splats', t, alive: [...shown].map((part) => part.key), splats, offsets });
+    publishPresent({ mode: 'splats', t, alive: [...shown].map((part) => part.key), splats, offsets, builder: this.builder.where });
   }
 
   dispose(): void {
     this.frames.dispose();
+    this.builder.dispose();
     this.host.touch();
     publishPresent({ mode: 'splats', t: this.lastT, alive: [], splats: 0, offsets: {} });
   }
@@ -154,7 +157,7 @@ export const PresentLayer: React.FC<PresentLayerProps> = ({ host, index, base, l
     };
     import('@sparkjsdev/spark').then((spark) => {
       if (ended) return;
-      const made = new PresentDrawing(host, index, base, spark, fail);
+      const made = new PresentDrawing(host, index, base, spark, new PresentBuilder(), fail);
       drawing.current = made;
       const tick = () => {
         frame = requestAnimationFrame(tick);

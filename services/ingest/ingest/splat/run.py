@@ -22,6 +22,13 @@ training's ``export`` only once it is complete, and ``scene.splat`` is replaced 
 file a viewer is reading (``export.swap``): a splat trained again stays as it was until the new one is there. A splat trained before
 the masks whose capture has movers is ``stale``; the API trains it again on its own, once (``train_again``,
 ``api.videos.retrain_later``; a try that fails is recorded, ``tried``).
+
+**What was imagined.** Where the moment has painted views (``ingest.imagined``: its imagine job runs before its training), they are
+trained on beside the real frames (``dataset.add_imagined``), with the real frames alone held out, where some real frame has a
+depth map to tell real from imagined; the splats no real frame saw are written apart, as ``splat/imagined.splat`` (``export.real``),
+with ``scene.json``'s ``splat.imagined``, where there are any; ``training`` says ``imagined_views``. A set that Brush fails on early is trained again without its masks and without the painted views
+(``people_free``). A splat trained before the views were kept, whose moment has them now, is ``unimagined`` and trained again
+once, by the same rule as a stale one.
 """
 
 from __future__ import annotations
@@ -35,6 +42,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -82,6 +90,8 @@ EVAL_LEAST_EVERY = 5
 FRESH = (
     "export.next"  # in the scan's derived folder: what Brush exports to, until it is complete and becomes ``export``
 )
+IMAGINED = "splat/imagined.splat"  # in the moment: the splats no real frame saw, of a training with painted views
+LAYER = "imagined"  # the moment's imagined layer (``ingest.imagined.lift.FOLDER``), whose ``views/`` are trained on
 
 
 def eval_every(frames: int) -> int:
@@ -343,7 +353,8 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
     } | by
     previous = scene.get("splat") or {}
     if previous.get("trained") and (moment / previous["trained"]).is_file():
-        splat |= {k: previous[k] for k in ("trained", "training", "splats") if k in previous} | {"status": "trained"}
+        carried = ("trained", "training", "splats", "imagined")  # shown until this training's take their place
+        splat |= {k: previous[k] for k in carried if k in previous} | {"status": "trained"}
     write_scene(vault, moment, splat)
     say(f"{'Point' if by else 'LiDAR'} preview: {lidar['splats']:,} points in {out / 'lidar.splat'}")
     if not train:
@@ -367,6 +378,15 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
     if masks["pictures"]:
         say(f"Masks: the movers of {masks['pictures']} of {report['frames']} pictures, {masks['share']:.1%} of their pixels, "
             "are not learned from")  # fmt: skip
+    # The moment's painted views, where its painting completed (it runs before the training): only real frames are held out. Only
+    # where some real frame has a depth map: without one no splat can be told real (``export.real``), and nothing imagined may
+    # sit in ``scene.splat`` without the badge.
+    added = None
+    if has_views(moment):
+        if export.measured(train_dir, capture):
+            added = dataset.add_imagined(train_dir, moment / LAYER, every, say=say)
+        else:
+            say("The painted views are not trained on: no real frame has a depth map to tell what is real")
     fresh = work / FRESH  # Brush writes here; it takes the place of ``export`` only once it is complete
     shutil.rmtree(fresh, ignore_errors=True)
 
@@ -376,24 +396,26 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
         progress(result)  # the evaluations after the last report
         return result
 
-    path = np.array(
-        [
-            np.array(f["transform_matrix"])[:3, 3]
-            for f in json.loads((train_dir / "transforms.json").read_text())["frames"]
-        ]
-    )
+    path = np.array([np.array(f["transform_matrix"])[:3, 3] for f in dataset.real_frames(train_dir)])
     reach = float(np.linalg.norm(path - path.mean(0), axis=1).max()) + 20.0  # the walk and what it saw, not the sky
     walked = np.array(cameras(capture, width, height)["position"])
     try:
         with run:
-            result, masked = people_free(attempt, train_dir, work, masks["pictures"] > 0, say)
+            painted = bool(added and added["views"])
+            result, masked = people_free(attempt, train_dir, work, masks["pictures"] > 0 or painted, say)
             run.result.update(psnr_db=result.psnr[-1][1] if result.psnr else None, ssim=result.ssim,
                               minutes=round(result.seconds / 60, 1))  # fmt: skip
+        views = added["views"] if added and masked else 0  # none, where ``people_free`` trained again without them
+        masked = masked and masks["pictures"] > 0  # the movers were left out of what Brush learned
         shutil.rmtree(work / "export", ignore_errors=True)  # the last training's, kept until this one was complete
         fresh.rename(work / "export")
+        # Which splats a real frame saw (``export.real``), at the capture's own depth bound: the rest are imagined.
+        seen = export.real_frames(train_dir, capture, masked=masked) if views else []
+        real = partial(export.real, frames=seen, tolerance=dataset.read_source(capture).depth_bound)
+        split = {"imagined": moment / IMAGINED, "real": real} if views else {}
         # the viewer's file, swapped whole: a refusal past ``export.SWAP_WAIT_S`` is a failed training, the last splat kept
         trained = export.splat_from_gaussians(work / "export" / "splat.ply", out / "scene.splat",
-                                              near=(path.mean(0), reach), free=walked)  # fmt: skip
+                                              near=(path.mean(0), reach), free=walked, **split)  # fmt: skip
     except brush.Stopped:
         # as it was before: the preview, or the last training
         splat["status"] = "trained" if splat.get("trained") else "lidar"
@@ -430,10 +452,18 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
             # its masks (``people_free``)
             "masked": masked,
             "masked_share": masks["share"] if masked else 0.0,
+            # how many painted views it trained on (``dataset.add_imagined``): 0 without
+            "imagined_views": views,
         }
         | {k: asked[k] for k in ("max_resolution", "sh_degree", "max_splats") if k in asked},
     }
     splat.pop("error", None)
+    splat.pop("imagined", None)  # the last training's, which this one replaces
+    if "imagined" in trained:
+        splat["imagined"] = imagined_entry(moment, trained["imagined"]["splats"], views)
+    else:
+        with suppress(OSError):  # a viewer on Windows may hold it: nothing names it from here on
+            (moment / IMAGINED).unlink(missing_ok=True)
     write_scene(vault, moment, splat)
     # The frames can be made again from the video; the trained PLY (with view-dependent colour) stays.
     shutil.rmtree(train_dir / "images", ignore_errors=True)
@@ -445,12 +475,14 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
 def people_free(attempt: Callable[[], brush.Progress], train_dir: Path, work: Path, masked: bool,
                 say: Callable[[str], None]) -> tuple[brush.Progress, bool]:  # fmt: skip
     """``attempt()`` (Brush on the training set ``train_dir``, in the scan's folder ``work``) and whether it was trained with the
-    masks (``masked``: the set has them). Where Brush fails on a masked set before its first held-out evaluation, the masks are
-    taken away and it is trained once more without them (said in the log, Brush's own log of the first try kept as
-    ``brush-masked.log``): before that evaluation Brush has read every training picture with its mask (a picture a step, at
-    most ``videoscan.run.MOST`` of them, in its first passes) and the first evaluation is at step 1,000 at the earliest
-    (``brush.train``'s ``--eval-every``), so a failure before it may be the masks', and a scan is never left without a splat
-    because of them. A failure after it, or on a set without masks, is raised (``brush.Failed``)."""
+    masks (``masked``: the set has them, its movers' or its painted views'). Where Brush fails on a masked set before its first
+    held-out evaluation, the masks are taken away, and with them the painted views (``dataset.drop_imagined``: a painted view
+    without its mask would teach the mesh's colours as well as the model's), and it is trained once more without them (said in
+    the log, Brush's own log of the first try kept as ``brush-masked.log``): before that evaluation Brush has read every training
+    picture with its mask (a picture a step, at most ``videoscan.run.MOST`` of them and as many painted views, in its first
+    passes) and the first evaluation is at step 1,000 at the earliest (``brush.train``'s ``--eval-every``), so a failure before it
+    may be the masks', and a scan is never left without a splat because of them. A failure after it, or on a set without masks,
+    is raised (``brush.Failed``)."""
     try:
         return attempt(), masked
     except brush.Failed as error:
@@ -462,6 +494,7 @@ def people_free(attempt: Callable[[], brush.Progress], train_dir: Path, work: Pa
         say(
             f"Brush stopped on the masked pictures before its first evaluation ({why[:200]}); trained again without them"
         )
+        dataset.drop_imagined(train_dir)
         shutil.rmtree(train_dir / dataset.MASKS, ignore_errors=True)
         with suppress(OSError):
             (work / "brush.log").replace(work / "brush-masked.log")
@@ -565,11 +598,43 @@ def stale(moment: Path) -> bool:
     )
 
 
+def has_views(moment: Path) -> bool:
+    """Whether the scan in the folder ``moment`` has painted views to train on: its imagined layer keeps them (``views/`` with
+    its ``cameras.json``, ``ingest.imagined.lift``). A layer painted before they were kept has none."""
+    return (moment / LAYER / dataset.VIEWS / "cameras.json").is_file()
+
+
+def unimagined(moment: Path) -> bool:
+    """Whether the trained splat of the scan in the folder ``moment`` was trained without the painted views its moment has now:
+    the file is there, its ``training`` has no ``imagined_views`` (it was trained before they were kept) and ``has_views``. A
+    splat trained since says ``imagined_views``, 0 where it had none, and is not trained again for them."""
+    try:
+        entry = read_json(moment / "scene.json").get("splat")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return (
+        isinstance(entry, dict)
+        and (moment / str(entry.get("trained"))).is_file()
+        and "imagined_views" not in (entry.get("training") or {})
+        and wanted(moment)
+        and has_views(moment)
+    )
+
+
+def imagined_entry(moment: Path, splats: int, views: int) -> dict:
+    """``scene.json``'s ``splat.imagined`` for a training on ``views`` painted views whose imagined splats are ``splats``: the
+    file, the painted ``share`` of the clip and the painter's ``sampler`` and ``steps``, from the layer's ``imagined.json``."""
+    info = read_json(moment / LAYER / "imagined.json")
+    return {"file": IMAGINED, "splats": splats, "share": info["painted_share"], "views": views,
+            "painter": {"sampler": info.get("sampler"), "steps": info["steps"]}}  # fmt: skip
+
+
 def train_again(moment: Path) -> bool:
-    """Whether the API trains the scan in the folder ``moment`` again on its own (``api.videos.retrain_later``): it is ``stale``
-    and ``has_trained``. A training again that fails leaves it ``failed``, not trained, so it is not queued again at the next
-    start; a person can still ask for it (``POST /moment/{id}/splat``)."""
-    return has_trained(moment) and stale(moment)
+    """Whether the API trains the scan in the folder ``moment`` again on its own (``api.videos.retrain_later``): it ``has_trained``
+    and is ``stale`` (its people in it) or ``unimagined`` (its painted views not in it). A training again that fails leaves it
+    ``failed``, not trained, so it is not queued again at the next start; a person can still ask for it
+    (``POST /moment/{id}/splat``)."""
+    return has_trained(moment) and (stale(moment) or unimagined(moment))
 
 
 def tried(vault: Vault, moment: Path, error: BaseException) -> None:

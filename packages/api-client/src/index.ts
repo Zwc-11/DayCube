@@ -173,6 +173,22 @@ export interface MomentCamera {
   points: { t: number; xyz: [number, number, number]; lat?: number; lon?: number; heading_deg?: number }[];
 }
 
+/** A trained splat's imagined part (``scene.splat.imagined``, docs/imagined.md "The imagined world in the Splat view"): the splats no
+ *  real frame saw, in a file of their own beside the place's, written by a training that used painted views. Absent when it used none, or
+ *  when none of its splats came out imagined. */
+export interface SceneSplatImagined {
+  /** ``splat/imagined.splat``, from the moment's folder: the place's own format. */
+  file: string;
+  /** Splats in ``file``. */
+  splats: number;
+  /** The painted share of the imagined clip its views came from, 0 to 1: the badge's number. */
+  share: number;
+  /** The painted views the training used. */
+  views: number;
+  /** The painter that made them: its sampler (``rcm``, ``unipc``; null from a painter that did not say) and steps. */
+  painter: { sampler: string | null; steps: number };
+}
+
 /** A scan's splats (``scene.splat``): the point preview (the LiDAR's, or a depth model's when
  *  ``depth_by`` is ``'model'``: a plain video's scan), then the trained splat when it is done. */
 export interface SceneSplat {
@@ -188,7 +204,17 @@ export interface SceneSplat {
   psnr_db?: number;
   seconds?: number;
   bounds: { min: [number, number, number]; max: [number, number, number] } | null;
-  training?: { trainer: string; steps: number; minutes: number; psnr_db: number | null; ssim: number | null };
+  training?: {
+    trainer: string; steps: number; minutes: number; psnr_db: number | null; ssim: number | null;
+    /** Whether the movers were left out of what was learned (their masks), and the mean share of the training pictures' pixels that were;
+     *  absent from a splat trained before masks. */
+    masked?: boolean;
+    masked_share?: number;
+    /** The painted views it trained on, 0 without; absent from a splat trained before they were kept. */
+    imagined_views?: number;
+  };
+  /** The trained splat's imagined part; absent without one. */
+  imagined?: SceneSplatImagined;
   error?: string;
 }
 

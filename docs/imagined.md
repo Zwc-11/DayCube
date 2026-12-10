@@ -4,7 +4,8 @@ After a video's world is built, a diffusion model paints on the GPU, in the back
 later, what the video never saw (the server side is in [splat.md](splat.md)). The owner's rule
 (request 44): **a generated view never plays as the memory.** Whatever a model drew is in an Imagined
 layer, with a badge, and a real frame wins wherever there is one. This page is what the viewer does
-with it, in the Mesh view of a scan, on the day's stage and in the moment's dialog alike.
+with it, in the Mesh view of a scan, on the day's stage and in the moment's dialog alike, and with the
+imagined part of a trained splat in the Splat view ([The imagined world](#the-imagined-world-in-the-splat-view)).
 
 ## What the person sees
 
@@ -95,6 +96,45 @@ the ground has no pixel showing, a patch above the ground shows over it. With fr
 ground shows its painted colour where no frame covers it and the frame's colour where one does, and the
 switch off draws the same pixels as a moment with no layer.
 
+## The imagined world in the Splat view
+
+A training that used painted views (the server's side: [splat.md](splat.md) and
+[imagined-server.md](imagined-server.md)) writes the splats that no real frame saw in a file of their own,
+beside the place's: `splat/imagined.splat`, in the same format as `splat/scene.splat`. `scene.json` says so:
+
+```json
+"splat": {"trained": "splat/scene.splat", "...": "...",
+          "imagined": {"file": "splat/imagined.splat", "splats": 1200, "share": 0.41, "views": 81,
+                       "painter": {"sampler": "rcm", "steps": 4}},
+          "training": {"...": "...", "imagined_views": 81}}
+```
+
+- **Drawn with the place.** The Splat view of the trained splat loads the file once the place is drawn, as a
+  second Spark mesh in the place's own pass: one Spark renderer sorts the two together and holds them to one
+  splat budget (the budget counts the part while it is shown). A part whose file cannot be had is left out,
+  and the place stays.
+- **The badge** "Imagined 41%" (`share` as a whole percent, the same words as the Mesh view's) is in the view's
+  top right corner while the part is drawn, with the line that says which GPU draws when there is one.
+- **The switch** is the Mesh view's: the sparkle, "Show what the video never saw (imagined)". It is on
+  whenever the view opens and is not remembered; off, the part is hidden and the badge goes. The scan's dialog
+  has it; the day's stage draws the part always, with its badge, and no switch.
+- **Live's present is drawn over both**, in the view's overlay pass, as it is over the place
+  ([live.md](live.md#present-splats)).
+- **An entry that cannot be shown is not drawn**: none; one of no splats (nothing to draw, and so no badge); one
+  with no file, no count of splats or no `share` from 0 to 1 (`lib/splatImagined.ts`, `scripts/splat-imagined.test.mjs`).
+  The entry's type is `SceneSplatImagined` in `packages/api-client`, with `training.imagined_views`, `masked` and
+  `masked_share` beside it; `scene.json` reaches the viewer unparsed, so these checks stay. Nothing a model drew is
+  drawn without its badge's number. A trained splat without the entry draws exactly what it drew before there was
+  one: no file asked for, no switch, no badge, the same pixels.
+- `window.__splat.imaginedDrawn` (development builds) is the number of imagined splats drawn now: all of them,
+  or 0 while switched off or not in.
+
+`apps/viewer/e2e/imagined.spec.ts` ("the imagined part of a trained splat") serves the scan of
+`fixtures/present.ts` with a cyan patch as its imagined part and reads the canvas: the patch is drawn with its
+badge and switch, gone with the switch off and back with it on; in Live the frame's wall is drawn over it; with
+the switch off the picture is, pixel for pixel, that of the same splat with no entry; an entry with no share, and
+one of no splats, show nothing and ask for no file; the day's stage draws the patch with its badge and no switch.
+
 ## Not done
 
 - A later real frame does not take points away from the file: where it covers a spot, the frame is drawn over
@@ -103,6 +143,7 @@ switch off draws the same pixels as a moment with no layer.
 - With the layer on and no frame covering the view at all, the mesh is not drawn: only the points and the
   background are. The switch brings the mesh back.
 - Points with no mesh hit, such as the sky, are only in the clip.
-- The Splat and the LiDAR points views have no Imagined layer; it is in the Mesh view.
+- The LiDAR points view has no Imagined layer. The Splat view draws a trained splat's imagined part, not the
+  Mesh view's points or its fly-through button.
 - Polling ends with the job. A job queued after the view opened (a drop preempted the painting and it was
   queued again) is not seen until the view is opened again.

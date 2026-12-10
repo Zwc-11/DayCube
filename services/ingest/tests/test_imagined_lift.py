@@ -1,12 +1,17 @@
 """What the model painted written back into the moment (``ingest.imagined.lift``): the painted pixels whose ray met the
-mesh become points, one a voxel; real pixels and pixels that met nothing do not. The painter's output is made by hand
-(the painted colours are the request's own source pictures with a mark), so no model runs."""
+mesh become points, one a voxel, and those whose ray met none are placed by the depth models; real pixels do not. The
+painted frames are kept as views for the training. The painter's output is made by hand (the painted colours are the
+request's own source pictures with a mark) and the depth models are a stand-in that answers the room's true depth, so no
+model runs."""
 
 from __future__ import annotations
 
 import json
+import math
 import shutil
+import subprocess
 from pathlib import Path
+from typing import Any
 
 import imagined_room as room
 import numpy as np
@@ -14,7 +19,8 @@ import pytest
 from conftest import DAY
 from fastapi.testclient import TestClient
 from ingest.imagined import lift, request
-from ingest.vault import Vault
+from ingest.splat import dataset
+from ingest.vault import Vault, read_json
 
 SMALL, FEW = (96, 54), 3
 PAINT = (250, 120, 20)  # the colour the stand-in painter gives every pixel it paints
@@ -36,7 +42,7 @@ def asked(moment: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     monkeypatch.setattr(request, "SIZE", SMALL)
     monkeypatch.setattr(request, "FRAMES", FEW)
     folder = tmp_path / "request"
-    request.make(moment, folder)
+    request.make(moment, folder)  # with its cameras (contract C1), which the views keep and the lift reads
     src, mask = np.load(folder / "src.npy"), np.load(folder / "mask.npy")
     painted = np.where(mask[..., None], np.array(PAINT, np.uint8), src)
     np.save(folder / "painted.npy", painted)
@@ -116,7 +122,8 @@ def test_a_point_lies_on_the_room(asked: Path, moment: Path, vault: Vault) -> No
 
 def test_the_moment_gets_the_points_the_clip_and_what_was_made(asked: Path, moment: Path, vault: Vault) -> None:
     info = lift.write(vault, moment, asked, voxel_m=VOXEL_M, preempted=2)
-    assert sorted(p.name for p in (moment / "imagined").iterdir()) == ["chase.mp4", "imagined.json", "points.bin"]
+    made = sorted(p.name for p in (moment / "imagined").iterdir())
+    assert made == ["chase.mp4", "imagined.json", "points.bin", lift.VIEWS]
     assert (moment / "imagined" / "chase.mp4").read_bytes() == (asked / "filled.mp4").read_bytes()
     assert (moment / "imagined" / "points.bin").stat().st_size == 16 * info["points"]
     assert json.loads((moment / "imagined" / "imagined.json").read_text()) == info
@@ -124,6 +131,7 @@ def test_the_moment_gets_the_points_the_clip_and_what_was_made(asked: Path, mome
     assert info["real_share"] == pytest.approx(json.loads((asked / "request.json").read_text())["real_share"])
     assert info["painted_share"] == pytest.approx(1 - info["real_share"], abs=2e-3)
     assert info["preempted"] == 2 and info["layout"] == lift.LAYOUT
+    assert info["views"] == FEW and info["lifted"]["not"] == "the depth models are not ready"  # the cameras are read
     scene = json.loads((moment / "scene.json").read_text())
     assert scene["imagined"] == {
         "points": "imagined/points.bin",
@@ -219,5 +227,137 @@ def test_the_files_of_a_painting_are_written_from_arrays_alone(tmp_path: Path, v
     info = lift.write(vault, moment, folder, voxel_m=0.25)
     records = np.frombuffer((moment / "imagined" / "points.bin").read_bytes(), lift.RECORD)
     assert (info["points"], info["pixels"], len(records)) == (1, 2, 1)
+    # a request with no cameras (made before they were written): no views to train on, nothing placed by the models
+    assert info["views"] == 0 and not (moment / "imagined" / "views").exists() and info["lifted"]["not"]
     assert np.allclose(records["xyz"][0], 0.02) and records["rgb"][0].tolist() == list(PAINT)
     assert json.loads((moment / "scene.json").read_text())["imagined"]["chase"] == "imagined/chase.mp4"
+
+
+# The views kept for the training.
+
+
+def test_the_painted_frames_are_kept_unbadged_with_their_masks_and_cameras_for_the_training(
+    asked: Path, moment: Path, vault: Vault
+) -> None:
+    lift.write(vault, moment, asked, voxel_m=VOXEL_M)
+    views = moment / "imagined" / lift.VIEWS
+    expected = ["cameras.json"] + [f"{k:05d}.{e}" for k in range(FEW) for e in ("jpg", "png")]
+    assert sorted(p.name for p in views.iterdir()) == sorted(expected)
+    assert read_json(views / "cameras.json") == read_json(asked / "request.json")["cameras"]
+    painted, mask = np.load(asked / "painted.npy"), np.load(asked / "mask.npy")
+    w, h = SMALL
+    masks = dataset.read_maps([views / f"{k:05d}.png" for k in range(FEW)], "gray", "u1")
+    assert (masks == np.where(mask, 255, 0)).all()  # Brush's polarity: 255 is learned, the painted pixels alone
+    pictures = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(views / "%05d.jpg"), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+        capture_output=True, check=True,
+    ).stdout  # fmt: skip
+    got = np.frombuffer(pictures, np.uint8).reshape(FEW, h, w, 3).astype(int)
+    assert np.median(np.abs(got - painted)) <= 3  # the painted frames as JPEG (no badge drawn on them)
+
+
+# The painted pixels that met no mesh, placed by the depth models.
+
+CEILING_M = room.HIGH[1]  # the room is open at the top; the stand-in's depth sees a ceiling there
+SCALE = 0.5  # the stand-in's depth is the true depth times this: the lift does not know it
+
+
+def true_depth(cameras: dict, k: int, fine: int) -> np.ndarray:
+    """The room's depth along camera ``k``'s look, with a ceiling, at ``fine`` times the picture's size (a model's map is finer
+    than the tests' 96 x 54 picture, and its silhouettes are found at its own size): each pixel's ray to the first wall it
+    leaves the box by. An odd ``fine`` puts a pixel's centre on the centre of the picture's pixel that holds it."""
+    (w, h), K = cameras["size"], np.array(cameras["K"]) * [[fine], [fine], [1]]
+    c2w = dataset.imagined_cameras(cameras)[k] @ dataset.MIRROR  # OpenCV's
+    u, v = np.meshgrid(np.arange(w * fine) + 0.5, np.arange(h * fine) + 0.5)
+    rays = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones_like(u)], -1) @ c2w[:3, :3].T
+    eye, low, high = c2w[:3, 3], np.array(room.LOW), np.array(room.HIGH)
+    with np.errstate(divide="ignore"):
+        leave = np.where(rays > 0, (high - eye) / rays, np.where(rays < 0, (low - eye) / rays, np.inf))
+    return leave.min(-1)
+
+
+class Models:
+    """The depth worker's metric model, as a stand-in: for a painted frame it answers the room's true depth (``true_depth``)
+    times ``SCALE``, at ``fine`` times the picture's size, with ``sky`` as given; ``fails`` raises as a stopped worker does."""
+
+    def __init__(self, asked: Path, *, sky: float = 0.0, fine: int = 5, fails: bool = False) -> None:
+        self.cameras = json.loads((asked / "request.json").read_text())["cameras"]
+        self.frames = {frame.tobytes(): k for k, frame in enumerate(np.load(asked / "painted.npy"))}
+        self.sky, self.fine, self.fails, self.asked = sky, fine, fails, 0
+
+    def status(self) -> dict:
+        return {"state": "ready", "device": "Stand-in GPU"}
+
+    def metric(self, pictures: np.ndarray) -> dict[str, np.ndarray]:
+        self.asked += 1
+        if self.fails:
+            raise RuntimeError("The depth models stopped")
+        depth = true_depth(self.cameras, self.frames[pictures[0].tobytes()], self.fine) * SCALE
+        return {"depth": depth[None].astype(np.float32), "sky": np.full((1, *depth.shape), self.sky, np.float32)}
+
+
+def unmet(asked: Path) -> np.ndarray:
+    return np.load(asked / "mask.npy") & np.isnan(np.load(asked / "hits.npy")).any(-1)
+
+
+def test_a_painted_pixel_that_met_no_mesh_is_placed_by_the_depth_scaled_to_the_mesh(asked: Path, moment: Path) -> None:
+    models = Models(asked)
+    points, colours, done = lift.depth_lift(asked, models, dataset.FAR_DEPTH_M, lambda: False)
+    assert unmet(asked).any() and done["frames"] == models.asked == FEW and done["skipped"] == 0
+    assert len(points) == done["pixels"] > 0.9 * unmet(asked).sum()  # the ceiling is near, and none of it is sky
+    assert np.abs(points[:, 1] - CEILING_M).max() < 1e-3  # on the ceiling: the scale the mesh gave was the stand-in's
+    assert (colours == PAINT).all()
+    coarse = lift.depth_lift(asked, Models(asked, fine=2), dataset.FAR_DEPTH_M, lambda: False)[0]  # pixels out of line
+    assert np.median(np.abs(coarse[:, 1] - CEILING_M)) < 0.05
+
+
+def test_the_lifted_points_join_the_points_of_the_mesh(asked: Path, moment: Path, vault: Vault) -> None:
+    alone = lift.write(vault, moment, asked, voxel_m=VOXEL_M)
+    both = lift.write(vault, moment, asked, voxel_m=VOXEL_M, depth=Models(asked))  # type: ignore[arg-type]
+    assert both["lifted"]["pixels"] > 0.9 * unmet(asked).sum()
+    assert both["pixels"] == alone["pixels"] + both["lifted"]["pixels"] and both["points"] > alone["points"]
+    xyz = np.frombuffer((moment / "imagined" / "points.bin").read_bytes(), lift.RECORD)["xyz"]
+    assert (xyz[:, 1] > CEILING_M - VOXEL_M).any()  # points at the ceiling, which the mesh does not have
+
+
+def test_sky_far_haze_and_a_frame_that_sees_too_little_of_the_mesh_are_not_lifted(
+    asked: Path, moment: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def lifted(**options: Any) -> dict:
+        return lift.depth_lift(asked, Models(asked, **options), dataset.FAR_DEPTH_M, lambda: False)[2]
+
+    assert lifted(sky=1.0)["pixels"] == 0  # the model's sky
+    points, _, done = lift.depth_lift(asked, Models(asked), 3.0, lambda: False)  # none past 3 m along a camera's look
+    cameras = json.loads((asked / "request.json").read_text())["cameras"]
+    eyes = dataset.imagined_cameras(cameras)[:, :3, 3]
+    assert 0 < done["pixels"] < 0.9 * unmet(asked).sum() and done["reach_m"] == 3.0
+    corner = math.hypot(1, *(np.array(request.SIZE) / 2 / cameras["K"][1][1]))  # a corner's ray, a metre deep
+    assert np.linalg.norm(points[:, None] - eyes[None], axis=-1).min(1).max() <= 3.0 * corner
+    monkeypatch.setattr(lift, "MIN_HIT_SHARE", 1.01)  # more of the frame than there is
+    assert lifted() == {"frames": 0, "skipped": FEW, "pixels": 0, "reach_m": dataset.FAR_DEPTH_M}
+
+
+def test_a_drop_or_models_that_stop_end_the_lift_and_keep_the_painting(asked: Path, moment: Path, vault: Vault) -> None:
+    stops = iter([False, True])  # a video is dropped after the first frame
+    _, _, done = lift.depth_lift(asked, Models(asked), dataset.FAR_DEPTH_M, lambda: next(stops, True))
+    assert done["frames"] == 1 and done["stopped"] is True
+    info = lift.write(vault, moment, asked, voxel_m=VOXEL_M, depth=Models(asked, fails=True))  # type: ignore[arg-type]
+    assert info["lifted"]["error"] == "The depth models stopped" and info["points"] > 0 and info["views"] == FEW
+
+
+def test_the_points_are_merged_coarser_where_they_are_too_many(
+    asked: Path, moment: Path, vault: Vault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fine = lift.write(vault, moment, asked, voxel_m=0.05)
+    monkeypatch.setattr(lift, "MOST_POINTS", fine["points"] // 4)
+    coarse = lift.write(vault, moment, asked, voxel_m=0.05)
+    assert coarse["points"] <= fine["points"] // 4 and coarse["voxel_m"] > 0.05 and coarse["pixels"] == fine["pixels"]
+
+
+def test_cameras_in_another_convention_keep_the_views_and_lift_nothing(asked: Path, moment: Path, vault: Vault) -> None:
+    asked_json = json.loads((asked / "request.json").read_text())
+    asked_json["cameras"]["convention"] = "opengl"
+    (asked / "request.json").write_text(json.dumps(asked_json))
+    info = lift.write(vault, moment, asked, voxel_m=VOXEL_M, depth=Models(asked))  # type: ignore[arg-type]
+    assert info["views"] == FEW and info["lifted"] == {"frames": 0, "pixels": 0,
+                                                       "not": "the painted views' cameras.convention is 'opengl', not 'opencv'"}  # fmt: skip

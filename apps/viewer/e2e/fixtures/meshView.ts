@@ -52,10 +52,11 @@ export function flatQuadsGlb(quads: { y: number; x: [number, number]; z: [number
   return glb(positions, colours, indices);
 }
 
-/** The colour (rgb) the canvas inside ``view`` (a selector) shows where each world spot is drawn; the mesh view mounted last is read. */
-export function drawnAt(page: Page, view: string, spots: Record<string, readonly number[]>): Promise<Record<string, number[]>> {
-  return page.evaluate(({ spots, view }) => {
-    const { camera } = (window as any).__mesh;
+/** The colour (rgb) the canvas inside ``view`` (a selector) shows where each world spot is drawn, seen by the camera of the mesh view mounted
+ *  last (``holder`` ``__mesh``), or of the splat view (``__splat``). */
+export function drawnAt(page: Page, view: string, spots: Record<string, readonly number[]>, holder: '__mesh' | '__splat' = '__mesh'): Promise<Record<string, number[]>> {
+  return page.evaluate(({ spots, view, holder }) => {
+    const { camera } = (window as any)[holder];
     camera.updateMatrixWorld();
     const canvas = document.querySelector(`${view} canvas`) as HTMLCanvasElement;
     const copy = document.createElement('canvas');
@@ -73,7 +74,7 @@ export function drawnAt(page: Page, view: string, spots: Record<string, readonly
       out[name] = Array.from(g.getImageData(px, py, 1, 1).data.slice(0, 3));
     }
     return out;
-  }, { spots, view });
+  }, { spots, view, holder });
 }
 
 /** The frames' colours as the canvas shows them, within JPEG's and the sRGB round trip's error. */

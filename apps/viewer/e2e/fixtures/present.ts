@@ -12,8 +12,8 @@ import { DAY, MOMENT } from './scanScene';
 // wall 4 m away, a red block 3 m away that crosses its picture from left to right at a constant speed, a dozen track frames of it with their
 // masks and object ids, the block's object track, a stand-in for the trained splat (the wall a little behind where the frames have it, a
 // magenta patch of floaters 2 m from the camera that every frame sees through, and a yellow patch behind the camera, between a stand behind
-// and above it and the block), and the ground's picture on a level that crosses the block. Made here, by this script and FFmpeg; nothing in it
-// is a recording.
+// and above it and the block), the ground's picture on a level that crosses the block, and, where a test asks for it, the trained splat's
+// imagined part (a cyan patch). Made here, by this script and FFmpeg; nothing in it is a recording.
 
 const run = promisify(execFile);
 
@@ -129,21 +129,33 @@ export const OBJECTS_JSON = {
   }],
 };
 
-/** The trained splat's stand-in, in ``daycube splat``'s 32-byte records: the place's wall (a grid of opaque splats 8 cm apart) and the floaters. */
-export function placeSplats(): Buffer {
-  const records: Buffer[] = [];
-  const add = (x: number, y: number, z: number, scale: number, colour: readonly number[]) => {
+/** The imagined part of the trained splat (docs/imagined.md, "The imagined world"): a cyan patch 30 cm in front of the place's wall, up and to
+ *  the left of the camera's view, which the frames' wall covers in Live; and its ``scene.splat.imagined`` entry. */
+export const IMAGINED = { z: -3.9, x: [-2, -1.4], y: [1.8, 2.3], step: 0.04, colour: [40, 210, 220] as const };
+const imaginedAxis = (range: readonly number[]) => Array.from({ length: Math.round((range[1] - range[0]) / IMAGINED.step) + 1 }, (_, k) => range[0] + k * IMAGINED.step);
+export const IMAGINED_POINTS = imaginedAxis(IMAGINED.x).flatMap((x) => imaginedAxis(IMAGINED.y).map((y) => [x, y, IMAGINED.z] as const));
+export const IMAGINED_ENTRY = { file: 'splat/imagined.splat', splats: IMAGINED_POINTS.length, share: 0.41, views: 81, painter: { sampler: 'rcm', steps: 4 } };
+
+/** Splats in ``daycube splat``'s 32-byte records: opaque, round, ``scale`` metres, of one colour. */
+function splatRecords(points: readonly (readonly number[])[], scale: number, colour: readonly number[]): Buffer {
+  return Buffer.concat(points.map(([x, y, z]) => {
     const record = Buffer.alloc(32);
     [x, y, z].forEach((v, k) => record.writeFloatLE(v, 4 * k));
     for (let k = 0; k < 3; k++) record.writeFloatLE(scale, 12 + 4 * k);
     record.set([...colour, 255, 255, 128, 128, 128], 24);
-    records.push(record);
-  };
-  for (let x = -3.2; x <= 3.2 + 1e-9; x += 0.08) for (let y = -1.5; y <= 3.5 + 1e-9; y += 0.08) add(x, y, -PLACE_WALL_M, 0.05, PLACE_WALL);
-  for (const [x, y, z] of GHOST_POINTS) add(x, y, z, 0.03, GHOST.colour);
-  for (const [x, y, z] of BETWEEN_POINTS) add(x, y, z, 0.03, BETWEEN.colour);
-  return Buffer.concat(records);
+    return record;
+  }));
 }
+
+/** The trained splat's stand-in: the place's wall (a grid of opaque splats 8 cm apart), the floaters and the patch between a stand and the block. */
+export function placeSplats(): Buffer {
+  const wall: [number, number, number][] = [];
+  for (let x = -3.2; x <= 3.2 + 1e-9; x += 0.08) for (let y = -1.5; y <= 3.5 + 1e-9; y += 0.08) wall.push([x, y, -PLACE_WALL_M]);
+  return Buffer.concat([splatRecords(wall, 0.05, PLACE_WALL), splatRecords(GHOST_POINTS, 0.03, GHOST.colour), splatRecords(BETWEEN_POINTS, 0.03, BETWEEN.colour)]);
+}
+
+/** The imagined part's file. */
+export const imaginedSplats = (): Buffer => splatRecords(IMAGINED_POINTS, 0.03, IMAGINED.colour);
 
 export const BOUNDS = { min: [-3.2, -1.5, -4.2], max: [3.2, 3.5, 2] };
 const CAMERA_TIMES = Array.from({ length: VIDEO_S + 1 }, (_, k) => k);
@@ -189,11 +201,15 @@ function ranged(body: Buffer, range: string | undefined) {
 }
 
 /** The e2e vault's scan moment answered as one with this trained splat (and its points), a mesh with the ground's picture, its cameras, and this
- *  track; the pictures of the frames ``broken`` are not pictures. */
-export async function servePresent(page: Page, folder: PresentFolder, { broken = [] }: { broken?: number[] } = {}): Promise<void> {
+ *  track; the pictures of the frames ``broken`` are not pictures; the trained splat has ``imagined`` as its imagined entry (none by default).
+ *  Resolves to how often the imagined part's file was asked for, as it is asked. */
+export async function servePresent(
+  page: Page, folder: PresentFolder, { broken = [], imagined = null }: { broken?: number[]; imagined?: Record<string, unknown> | null } = {},
+): Promise<{ imagined: number }> {
   const scan = `/api/vault/${DAY}/moments/${MOMENT}`;
   const place = placeSplats();
   const pictures = groundPictures();
+  const asked = { imagined: 0 };
   await page.route(new RegExp(`/api/moment/${MOMENT}\\?`), async (route) => {
     const real = await (await route.fetch()).json();
     await route.fulfill({
@@ -207,7 +223,8 @@ export async function servePresent(page: Page, folder: PresentFolder, { broken =
           },
           splat: {
             status: 'trained', lidar: 'splat/lidar.splat', trained: 'splat/trained.splat', cameras: 'splat/cameras.json', points: 300, splats: place.length / 32,
-            bounds: BOUNDS, depth_by: 'model', training: { psnr_db: 24.1, minutes: 4, masked: true, masked_share: 0.05 },
+            bounds: BOUNDS, depth_by: 'model', training: { psnr_db: 24.1, minutes: 4, masked: true, masked_share: 0.05, imagined_views: imagined ? IMAGINED_ENTRY.views : 0 },
+            ...(imagined ? { imagined } : {}),
           },
         },
         splat_cameras: CAMERAS, track_possible: true, splat_possible: false,
@@ -218,6 +235,10 @@ export async function servePresent(page: Page, folder: PresentFolder, { broken =
   await page.route(new RegExp(`/api/jobs\\?kind=(track|splat)&moment=${MOMENT}$`), (route) => route.fulfill({ json: null }));
   await page.route(`**${scan}/splat/trained.splat`, (route) => route.fulfill({ body: place, contentType: 'application/octet-stream' }));
   await page.route(`**${scan}/splat/lidar.splat`, (route) => route.fulfill({ body: place, contentType: 'application/octet-stream' }));
+  await page.route(`**${scan}/splat/imagined.splat`, (route) => {
+    asked.imagined += 1;
+    return route.fulfill({ body: imaginedSplats(), contentType: 'application/octet-stream' });
+  });
   await page.route(`**${scan}/splat/cameras.json`, (route) => route.fulfill({ json: CAMERAS }));
   await page.route(`**${scan}/mesh/scene.glb`, (route) => route.fulfill({ body: flatQuadsGlb([{ y: -1, x: [-3, 3], z: [-6, 0], colour: [0.3, 0.3, 0.3] }]), contentType: 'model/gltf-binary' }));
   await page.route(`**${scan}/${GROUND.colour}`, (route) => route.fulfill({ body: pictures.colour, contentType: 'image/png' }));
@@ -235,4 +256,5 @@ export async function servePresent(page: Page, folder: PresentFolder, { broken =
     const body = frame[2] === 'f16' ? files.depth : frame[2] === 'u8' ? files.mask : files.ids;
     return route.fulfill({ body, contentType: 'application/octet-stream' });
   });
+  return asked;
 }

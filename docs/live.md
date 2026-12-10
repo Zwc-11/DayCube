@@ -807,6 +807,9 @@ views draw it as sheets (`TrackLayer`), and so does the Splat view when frames k
 view's overlay pass after the place and the ground's picture with the depth cleared, as the figures are: the overlay has a Spark renderer of
 its own, which sorts the present's splats among themselves, and the place keeps its splat tree and budget to itself.
 
+A trained splat's imagined part ([imagined.md](imagined.md#the-imagined-world-in-the-splat-view)) is drawn in the place's pass, so the present
+is drawn over it as over the place.
+
 **Why over, and no carve.** Drawn in the place's own Spark pass, sorted with the place's splats, the present was hidden from the Live stand (8 m
 behind and above the phone) by the place between the viewer and the frame (a real walk: seen at 3 s, hidden at 9, 15 and 21 s), and the
 ground's picture, drawn after the place's splats (which write no depth), covered its people. A carve that hid the place's splats nearer the
@@ -849,10 +852,37 @@ overlay's own renderer that pass is the present's splats alone. With Figures on,
 
 **Built, kept and fetched ahead.** Frames are built as the sheets are fetched (`TrackFrames` in `lib/trackSheets.ts`, `LOADS_AT_ONCE` at once),
 kept in a cache of `MAX_SHEETS`, and the second after `t` is built before it is needed (`presentWanted`). A 256 x 192 frame is 49,152 splats,
-16 bytes each on the GPU (0.8 MB): 38 MB at most for the cache. Measured on the 2-core cloud box in Chromium (software rendering, medians of 6,
-a 640 x 480 picture): the box filter 8.4 ms, the surfels 9.7 ms, Spark's packing 12.7 ms, 31 ms of the page's thread a frame; at 10 frames a
-second that is a third of this machine's thread while the video plays. New frames compile no new shader: 2 programs after the first frame and
-after the sixth. The cost on a GPU has not been measured (none here).
+16 bytes each on the GPU (0.8 MB): 38 MB at most for the cache. New frames compile no new shader: 2 programs after the first frame and after
+the sixth. The cost on a GPU has not been measured (none here).
+
+**Built off the page's thread.** A frame's files are fetched, its picture decoded and resampled, its surfels made and packed in a worker of
+the layer's own (`lib/presentBuilder.ts` owns it, `lib/presentBuild.worker.ts` runs `buildPresent` of `lib/presentBuild.ts`); the page's thread
+only makes Spark's meshes of the arrays it gets (`components/live/presentParts.ts`: a `PackedSplats` given `packedArray` and `numSplats`, a
+`SplatMesh` of it, per run). The packing is Spark 2.3.1's `setPackedSplat` with its default encoding, written without three.js
+(`lib/presentPack.ts`) so that the worker does not load Spark (2.6 MB) for it; `scripts/present-pack.test.mjs` checks it word for word against
+Spark's on 20,000 splats and on a frame's runs, with Node's half-floats and with Float16Array (the browser's). Each run's array is 16 bytes a
+splat, padded to whole rows of Spark's texture (`SPLAT_TEX_WIDTH`, 2,048 splats: a `PackedSplats` given a shorter array drops its last row),
+and is transferred with the message, not copied: about 0.8 MB for a 256 x 192 frame, 96 KB for a frame of the end-to-end fixture. The page
+asks the worker by job id with the track's whole URL (a worker resolves a path against its own script), and tells it to stop a job whose frame
+is no longer wanted; the worker aborts its fetches. Where there is no worker (none in the browser, or its script fails to load), the same
+`buildPresent` runs on the page, and `window.__present.builder` says `page` (`worker` otherwise).
+
+The page's thread a frame, before (request 78's code, everything on the page, run from a copy of it) and after (the worker), on the 2-core
+cloud box in Chromium with software rendering, while other work ran on it: each frame built and made Spark's meshes one after another on a
+page that draws nothing, the time of the page's thread's top-level tasks between two marks around each frame in a Chrome trace; the three
+ways in turn, three rounds of 12 frames each after untimed warm-up builds, medians of the 36:
+
+| Frames | Before | After: the page's thread | After: the worker's thread | On the page, no worker |
+| --- | --- | --- | --- | --- |
+| The end-to-end fixture's (64 x 36 depth, 256 x 144 picture) | 11.0 ms | 0.7 ms | 14.1 ms | 11.3 ms |
+| The server's size (256 x 192 depth, 640 x 480 picture) | 34.8 ms | 1.6 ms | 52.7 ms | 38.3 ms |
+
+The times follow the box's load (runs one way at a time while it was quieter: the fixture 4.4 ms before, 0.7 after; the server's size 37.0
+and 1.2); the page's thread's share does not. In the interleaved runs the three ways gave the same arrays, word for word. At 10 frames a second the
+present took more than a third of this machine's page thread before, and takes 1 to 2 % of it now; the worker's thread does the rest, on the
+other core. `apps/viewer/e2e/present.spec.ts` ("the worker builds the arrays the page builds, word for word") makes the fixture's
+measurement of the worker and the page-only way (with `e2e/fixtures/presentBuilds.ts`), checks their arrays word for word for all 12 frames,
+and prints the times; the copy of the old code and the server-size frames were the measurement's alone and are not kept.
 
 **Freeing the view.** A Spark renderer sorts in a worker and reads the splats back from the GPU first; freed with that in flight it rejected
 the work where nothing caught it (the page errors "Worker terminate" and "No target" on switching Splat to Mesh, seen before this change too:
@@ -865,8 +895,8 @@ has a track, the stage is the scan's Live at the same seconds into the video, th
 no figures, and no phone marker or path walked on the mesh. Outside the span it is the place, as before. The stage's `data-live` and the badge
 "Live · depth estimate" say which. The point preview is never the stage while a mesh or a splat exists (`bestScene`).
 
-`window.__present` (development and test builds): `{mode, t, alive, splats, offsets}`, the frames on show (their keys), the present splats
-drawn, and each followed object's offset from where its frame saw it (metres, by id).
+`window.__present` (development and test builds): `{mode, t, alive, splats, offsets, builder}`, the frames on show (their keys), the present
+splats drawn, each followed object's offset from where its frame saw it (metres, by id), and where the frames are built (`worker` or `page`).
 
 ## Where it lives
 

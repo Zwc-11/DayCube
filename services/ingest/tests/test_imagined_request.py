@@ -1,9 +1,11 @@
 """The view a model paints (``ingest.imagined.request``), on a box room (``imagined_room``): where the camera stands,
-that its frames spread evenly over the walk, that the mask is exactly where no frame saw, and that the mesh point of a
-pixel is NaN where the ray meets none. The room is a stand-in for a scan: no model, no depth map."""
+that its frames spread evenly over the walk, that the mask is exactly where no frame saw, that the mesh point of a
+pixel is NaN where the ray meets none, and that the cameras it records put each mesh point on its own pixel. The room
+is a stand-in for a scan: no model, no depth map."""
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import re
@@ -16,7 +18,10 @@ from ingest.config import PROJECT_ROOT
 from ingest.imagined import Preempted, request
 from PIL import Image
 
-STAND = PROJECT_ROOT / "apps" / "viewer" / "src" / "lib" / "meshStand.ts"
+VIEWER = PROJECT_ROOT / "apps" / "viewer" / "src"
+STAND, LIVE = VIEWER / "lib" / "meshStand.ts", VIEWER / "lib" / "trackPlayer.ts"
+LENSES = (VIEWER / "components" / "modals" / "SplatView.tsx", VIEWER / "components" / "modals" / "MeshView.tsx")
+PAINT = PROJECT_ROOT / "services" / "painter" / "paint.py"
 SMALL, FEW = (
     (96, 54),
     5,
@@ -48,11 +53,13 @@ def number(name: str, source: str) -> float:
     return float(re.search(rf"const {name} = ([\d.]+);", source).group(1))  # type: ignore[union-attr]
 
 
-def test_the_stand_is_the_viewers_behind_stand_read_from_its_source() -> None:
+def test_the_stand_is_the_viewers_live_stand_read_from_its_source() -> None:
+    live = re.search(r"export const LIVE_STAND: Stand = '(\w+)';", LIVE.read_text(encoding="utf-8"))
+    assert live is not None and live.group(1) == request.LIVE_STAND
     source = STAND.read_text(encoding="utf-8")
-    behind = re.search(r"behind: \{ back: ([\d.]+), rise: ([\d.]+), ahead: ([\d.]+) \}", source)
-    assert behind is not None
-    assert tuple(float(v) for v in behind.groups()) == (request.BACK, request.RISE, request.AHEAD)
+    offsets = re.search(rf"{request.LIVE_STAND}: \{{ back: ([\d.]+), rise: ([\d.]+), ahead: ([\d.]+) \}}", source)
+    assert offsets is not None
+    assert tuple(float(v) for v in offsets.groups()) == (request.BACK, request.RISE, request.AHEAD)
     assert tuple(number(name, source) for name in ("SIDE_PER_UNIT_M", "UNIT_MIN_M", "UNIT_MAX_M")) == (
         request.SIDE_PER_UNIT_M,
         request.UNIT_MIN_M,
@@ -65,11 +72,29 @@ def test_the_stand_is_the_viewers_behind_stand_read_from_its_source() -> None:
     assert f"FIRST_HEADING: Heading = [{int(request.FIRST_HEADING[0])}, {int(request.FIRST_HEADING[1])}]" in source
 
 
-def test_the_model_runs_at_its_own_size_for_five_seconds() -> None:
-    assert (request.SIZE, request.FRAMES, request.FPS) == ((832, 480), 81, 16)
-    assert (request.STEPS, request.GUIDANCE, request.SHIFT) == (30, 5.0, 3.0)
+@pytest.mark.parametrize("view", LENSES, ids=lambda path: path.name)
+def test_the_lens_is_the_viewers_the_recordings_long_side_held_under_its_most(view: Path) -> None:
+    lens = re.search(r"Math\.min\(([\d.]+), cameras\.fov_long_deg\)", view.read_text(encoding="utf-8"))
+    assert lens is not None and float(lens.group(1)) == request.FOV_MAX_DEG
+
+
+def test_the_model_runs_at_its_own_size_for_five_seconds_in_four_passes() -> None:
+    assert (request.SIZE, request.FRAMES, request.FPS, request.CLIPS) == ((832, 480), 81, 16, 1)
+    assert request.SETTINGS == {"sampler": "rcm", "steps": 4, "guidance": 1.0, "sigma_max": 80.0}
+    assert request.LEGACY == {"sampler": "unipc", "steps": 30, "guidance": 5.0, "shift": 3.0}  # request 67's
     assert (request.FRAMES - 1) % 4 == 0 and 5 < request.FRAMES / request.FPS < 5.1
     assert request.PROMPT.count(".") == 1  # one sentence
+
+
+def test_the_benchmarks_old_and_new_settings_are_the_requests() -> None:
+    """``paint.py``'s ``BENCH`` (the painter's own environment, which cannot import the core) names LEGACY and the
+    default; read here from the file, which imports nothing heavy at its top."""
+    spec = importlib.util.spec_from_file_location("paint", PAINT)
+    assert spec is not None and spec.loader is not None
+    paint = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(paint)
+    for name, settings in (("legacy", request.LEGACY), ("rcm4", request.SETTINGS)):
+        assert paint.BENCH[name] == settings, name
 
 
 @pytest.mark.parametrize(("side", "unit"), [(2.0, 0.6), (8.0, 1.0), (24.0, 3.0), (60.0, 4.0)])
@@ -170,12 +195,38 @@ def test_the_mask_is_exactly_where_no_keyframe_saw_and_hits_are_nan_off_the_mesh
 
 def test_the_request_is_what_the_painter_reads(moment: Path, tmp_path: Path, small: None) -> None:
     asked = request.make(moment, tmp_path / "request")
-    assert (asked["size"], asked["frames"], asked["fps"]) == (list(SMALL), FEW, 16)
-    assert (asked["steps"], asked["guidance"], asked["shift"], asked["seed"]) == (30, 5.0, 3.0, 0)
-    assert asked["prompt"] == request.PROMPT and asked["reference"] is False
+    assert (asked["size"], asked["frames"], asked["fps"], asked["clips"]) == (list(SMALL), FEW, 16, 1)
+    chosen = {key: asked[key] for key in ("sampler", "steps", "guidance", "sigma_max", "seed")}
+    assert chosen == {"sampler": "rcm", "steps": 4, "guidance": 1.0, "sigma_max": 80.0, "seed": 0}
+    assert asked["prompt"] == request.PROMPT and asked["reference"] is False and asked["stand"] == "behind"
+    assert asked["fov_deg"] == 60.0  # the room's long side is 60 degrees, under the viewer's most
     # The reference is the keyframe nearest the middle of the walk (5 s): the one at 5.2 s, which is the green one.
     picture = np.asarray(Image.open(tmp_path / "request" / "reference.jpg").convert("RGB")).reshape(-1, 3)
     assert np.abs(picture.astype(int) - room.KEYFRAMES[1][1]).max() <= 4
+
+
+def test_the_cameras_put_every_mesh_point_on_its_own_pixel(moment: Path, tmp_path: Path, small: None) -> None:
+    """``cameras`` is what a painted frame needs to be a training view: through ``K`` and the inverse of ``c2w`` (OpenCV
+    axes), the mesh point a pixel's ray met lands on that pixel's centre; the times are the clip's."""
+    asked = request.make(moment, tmp_path / "request")
+    cameras, hits = asked["cameras"], np.load(tmp_path / "request" / "hits.npy")
+    assert cameras["size"] == list(SMALL) and len(cameras["c2w"]) == len(cameras["t"]) == FEW
+    assert cameras["convention"] == "opencv"  # a token the training checks; the words are in ``axes``
+    assert "y down, z forward" in cameras["axes"] and "+y up" in cameras["axes"]
+    K = np.array(cameras["K"])
+    assert K[0, 0] == pytest.approx(0.5 * SMALL[1] / math.tan(math.radians(30)), abs=1e-3)  # 60 degrees vertically
+    assert (K[0, 2], K[1, 2]) == (SMALL[0] / 2, SMALL[1] / 2)
+    rows, columns = np.mgrid[0 : SMALL[1], 0 : SMALL[0]]
+    for c2w, hit in zip(np.array(cameras["c2w"]), hits, strict=True):
+        assert np.allclose(c2w[:3, :3].T @ c2w[:3, :3], np.eye(3), atol=1e-5) and np.linalg.det(c2w[:3, :3]) > 0
+        assert c2w[1, 1] < 0  # the camera's y is down, against the world's +y up
+        met = ~np.isnan(hit).any(-1)
+        local = (hit[met] - c2w[:3, 3]) @ c2w[:3, :3]
+        pixel = local @ K.T
+        u, v = pixel[:, 0] / pixel[:, 2], pixel[:, 1] / pixel[:, 2]
+        assert np.abs(u - (columns[met] + 0.5)).max() < 1e-2 and np.abs(v - (rows[met] + 0.5)).max() < 1e-2
+    walk = json.loads((moment / "splat" / "cameras.json").read_text())["t"]
+    assert np.allclose(cameras["t"], np.linspace(walk[0], walk[-1], FEW))
 
 
 def test_a_dropped_video_stops_the_request_between_views(moment: Path, tmp_path: Path, small: None) -> None:

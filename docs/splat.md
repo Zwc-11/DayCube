@@ -78,6 +78,45 @@ No structure from motion is run. ARKit already knows where the camera was for ev
   the walking people's pixels and throw out 5.3% of the rest, with the free-space test's movers alone (the sweep and why:
   [live.md, "A people-free place"](live.md#a-people-free-place)).
 
+### Painted views in the training set
+
+A video scan's painting ([imagined-server.md](imagined-server.md)) runs before its training and keeps the frames it painted,
+each with its mask and camera (`moments/<id>/imagined/views/`). The training takes them where they are there
+(`run.has_views`; `dataset.add_imagined`, after `build`) and where some real frame of the set has a depth map
+(`export.measured`): without one no splat can be told real ([below](#which-splats-are-imagined-ingestsplatexportpy)), and
+nothing imagined may sit in `scene.splat` without the badge, so the set is then trained without them and the log says why.
+
+- **Pictures.** `train/images/imagined_NNNNN.jpg`, each with the request's own intrinsics (`fl_x`, `fl_y`, `cx`, `cy`, `w`, `h`
+  from C1's `K` and `size`: pixel centres at half pixels, Brush's own), `"imagined": true` and its pose in the set's OpenGL
+  convention. C1's `cameras.convention` must be the token `"opencv"` (x right, y down, looking along +z), whose y and z axes are
+  flipped as Stray Scanner's poses are; anything else adds nothing, and the log says what it found
+  (`dataset.imagined_cameras`). Brush 0.3.0 reads each
+  frame's own `w`, `h`, focal lengths and principal point (`crates/brush-dataset/src/formats/nerfstudio.rs:146-179`), so the
+  painted pictures may be of another size than the real ones.
+- **Masks.** `train/masks/imagined_NNNNN.png`: the view's mask, 255 where the model painted and 0 where the pixel is real, so
+  Brush learns the painted pixels alone (the lookup and polarity above). The real pixels of a painted frame are the mesh drawn
+  from the frames; the real frames teach those. Real frames keep their mover masks.
+- **How many.** At most `IMAGINED_PER_REAL` (1) painted view for each real frame trained on, evenly through the clip. Brush
+  takes the training views in shuffled passes, one a step (`crates/brush-dataset/src/scene_loader.rs:81-100`), so the share of
+  the views that are painted is the share of the steps spent on them: at one for one the real frames keep at least half of
+  the steps, where a clip's 81 painted frames beside a 23 s walk's 57 keyframes would take 59% of them. Chosen, not measured.
+- **Starting points.** The painted points (`imagined/points.bin`: on the mesh and placed by the depth models) are added to
+  `init.ply`.
+- **Held out: real frames alone.** Brush 0.3.0 holds out the frames of `transforms.json` whose index is a multiple of
+  `--eval-split-every` only when the set has no `transforms_val.json`; with one, it holds out exactly that file's frames and
+  trains on every frame of `transforms.json` (`nerfstudio.rs:233-272`: `if i % eval_period == 0 && val_views.is_none()`). So the
+  real frames that `--eval-split-every` would hold out of the set without painted views are written to `transforms_val.json`,
+  and the rest, with the painted views, to `transforms.json`. The held-out frames are the same real frames as without painted
+  views, and none is painted: the held-out PSNR and SSIM keep their meaning (on real frames, every pixel, people included, as
+  above). The flag is still passed; with the file it splits nothing.
+- **Kept.** `build`'s own `transforms.json` and `init.ply` stay beside them as `transforms.json.real` and `init.ply.real` (Brush
+  reads only `.json` and `.ply`) for `drop_imagined`: where Brush fails on the set before its first evaluation, it is trained once
+  more without its masks and without the painted views (`run.people_free`), since a painted view without its mask would teach
+  the mesh's colours as the model's.
+
+`scene.json`'s `splat.training.imagined_views` is how many were trained on: 0 without them, and on a training whose painting
+failed, was not queued (no pack, no GPU) or kept no views (painted before they were kept).
+
 ## The mesh (`ingest/splat/mesh.py`)
 
 `daycube mesh --date <day>` (with the `mesh` extra: `uv sync --extra mesh`), or the receiver's
@@ -185,8 +224,9 @@ seconds, with steps, splats, minutes and PSNR.
 
 After a scan of a dropped video, where the depth models run on a GPU and Brush is installed (`brush.allowed()`: a scan never
 downloads it; the "3D from video" pack's `poses.py --fetch` does, with its SHA-256 check), the API queues a `kind: "splat"` job for
-the moment (`api/videos.py: splat_later`, `splat/run.py: train_video`). It waits behind every scan and every track and goes before
-any painting, so the order is scan, track (with its things), splat, painting. On a processor no job is queued and one log line
+the moment (`api/videos.py: splat_later`, `splat/run.py: train_video`). It waits behind every scan, every track and every painting,
+so the order is scan, track (with its things), painting, splat: the training trains on what the painting made
+([painted views](#painted-views-in-the-training-set)), and without it where the painting failed or was not queued. On a processor no job is queued and one log line
 says why; `POST /moment/{id}/splat?date=` queues it again (404 no such moment, 409 with the reason for a scan that is not a video's
 world, one already trained, no GPU or no trainer, and the same job id while one is queued or running). A failed training is never
 queued again by itself.
@@ -212,10 +252,56 @@ queued again by itself.
 - **Result.** `scene.json`'s `splat` gets `trained`, `splats`, `psnr_db` (the held-out frames' mean at the last step), `seconds`
   (of Brush's run) and `training` (trainer, steps, minutes, ssim, `held_out_frames`, `eval_every`, resolution, SH degree, splat cap,
   `masked` and `masked_share`: whether the movers were masked out and the mean share of the training pictures' pixels that were, `false`
-  and 0 without movers; absent on a splat trained before request 78);
+  and 0 without movers; absent on a splat trained before request 78; `imagined_views`, the painted views trained on, 0 without, absent
+  on a splat trained before request 79) and, where painted views were trained on, `imagined` ([below](#which-splats-are-imagined-ingestsplatexportpy));
   `logs/scans.jsonl` gets a second line, `kind: "splat"`, with `status`, `preempted`, `device`, `psnr_db`, `seconds`, `splats`,
   `steps`. The viewer reads `splat.trained` and `splat.training.minutes/psnr_db`, so a video scan opens on the trained splat as soon
   as it is there.
+
+### Which splats are imagined (`ingest/splat/export.py`)
+
+A training with painted views learns places no real frame saw, so its splats are written as two files
+(`export.splat_from_gaussians`' `imagined`, `export.real`):
+
+- **Real.** A splat is real when its centre lies inside some real frame of the set, trained on or held out (both are real
+  views of the place; `export.measured`: those with a depth map), in front of it (nearer than `NEAR_M`, 5 cm, is not:
+  `dataset.project`'s limit), outside what that frame's mask left out (the movers grown as the training's masks were,
+  `dataset.training_mask`, where the training was masked), and
+  - **within the capture's reach** (`dataset.reach`: a depth model's `reach_m`, the 98th percentile of the depths it trusts, 13.5
+    m on a real 23.5 s walk; 15 m, `FAR_DEPTH_M`, for a capture with none): only at that frame's trusted depth (confidence above
+    0) within the capture's own depth bound (`dataset.read_source(capture).depth_bound`: 10% for a depth model's capture,
+    `MODEL_DEPTH_BOUND`, 3% for a LiDAR's). That bound is the depth error the scan's own pose check allows between two real
+    frames that see one surface (a depth model's depth is good to 0.3% indoors and 2.9% outdoors on that check, a wrong pose
+    gave 49% and 60%), so a surface two real frames agree on is within it. An untrusted depth there (silhouettes, a view's
+    least sure pixels: a median 31% of a real walk's pixels) says nothing: a centre behind it was not seen by that frame.
+  - **beyond the reach**, where the frame's depth is not trusted and lies beyond the reach too, or is none (the sky and far
+    haze): when the centre is beyond the reach and not nearer than that depth by more than the bound, since the frame saw
+    the ray but not how far, and what it looks through is not a surface it saw. The sky shell, coloured from the frames and
+    beyond every depth they have, is real so. No painted starting point lies there: the lift stops at the same reach
+    ([imagined-server.md](imagined-server.md#written-back-ingestimaginedliftpy)).
+
+  On the real walk (a review's copy, 57 keyframes, 6 held out, its point preview standing in for a trained splat whose every
+  splat a real frame saw; 204,000 probe points put 50% behind a surface a trained frame saw), measured with the review's
+  scripts: the stand-in is 3.72% imagined with the movers masked (all of it on the grown mover masks) and 0.005% unmasked,
+  where the first rule (an untrusted depth taken as a ray seen to its end everywhere, held-out frames not asked) gave 4.56%;
+  of the probe points 34.4% come out real (the first rule 85.5%; every depth held to the bound 33.4% with the trained frames
+  alone, 35.3% with the held-out ones), the rest of them seen at their place by another frame.
+- **Imagined.** Every other splat: no real frame saw a surface where it is. They go to `moments/<id>/splat/imagined.splat` (the
+  same 32-byte records, most visible first), written before `scene.splat`, which holds the real ones. A splat on the walked
+  path is left out of both (`covering`), and each file is capped as `scene.splat` is.
+- **The entry.** `scene.json`'s `splat.imagined` is `{file: "splat/imagined.splat", splats, share, views, painter: {sampler,
+  steps}}`: `share` the painted share of the clip (`imagined.json`'s `painted_share`), `views` the painted views trained on and
+  the painter's settings as its `run.json` gave them. Absent, and no file, without painted views or where no splat came out
+  imagined; a training without them removes the last one's file. Served by the vault's route (`/vault/{date}/moments/{id}/splat/imagined.splat`); `GET /moment/{id}` returns it in
+  `scene` as the rest of the entry. A training again carries the last entry until its own is written, as it does `trained`.
+- **Cost.** Each real frame tests the splats no frame before it has found real: a matrix product, a projection and a
+  look-up per splat. Measured on the cloud box (2 cores, numpy; a script outside the repository, synthetic frames, 378 x 504
+  maps as a portrait walk's): 2 M splats and 300 frames took 27.7 s where no splat is real (each tested against every frame,
+  all behind the cameras) and 42.6 s where none is real and all are inside every frame's picture (the dearest: every look-up
+  is made), 14.0 s where half are real in the first frames, at 0.66 GB at most; reading 300 depth and confidence maps of that
+  size took 2.0 s more. A video scan has at most 120 keyframes, so at most 40% of that, beside a training of 12 to 19
+  minutes; the real walk's 1.16 M stand-in splats and 57 frames took 0.86 s.
+- **A training without painted views** exports as before: one file, no entry.
 
 ## A plain video as a scan
 
@@ -484,13 +570,17 @@ how to make its video and run it.
   downloading (`PermissionError`), so the rename is tried again every `SWAP_POLL_S` (0.25 s) for up to `SWAP_WAIT_S` (60 s: a
   `.splat` is at most 96 MB; chosen, not measured); a refusal past that is a failed training, the old splat kept. A training that fails leaves the last splat and
   its PLY as they were; the scan's status is `failed`, and `trained` still names the file the viewer shows.
-- **Trained again: a place without its people.** At the API's start (`api/__init__.py`'s lifespan, a thread of its own), every depth
-  model's scan whose splat is trained (`status: trained`), has no `training.masked` and whose capture has movers (`capture.json`'s
-  `movers_share` over 0) is queued for training again (`api/videos.py: retrain_later`, `splat/run.py: train_again`). It is the same
+- **Trained again: a place without its people, and with what was imagined.** At the API's start (`api/__init__.py`'s lifespan, a
+  thread of its own), every depth model's scan whose splat is trained (`status: trained`) and either has no `training.masked` and a
+  capture with movers (`capture.json`'s `movers_share` over 0: `run.stale`) or has no `training.imagined_views` and a moment with
+  painted views (`imagined/views/cameras.json`: `run.unimagined`) is queued for training again (`api/videos.py: retrain_later`,
+  `splat/run.py: train_again`). A layer painted before the views were kept has none and does not count: training again would
+  only repeat the training. It is the same
   `kind: "splat"` job: it gives way to a dropped video and starts again after it, it is the one job of its moment, and it waits behind
   every other job, a new video's own training and paintings included (`jobs.AGAIN`). The start waits for the depth models to load (up
   to 300 s) and queues nothing where they do not run on a GPU or the trainer is not installed (each said in the log, as for a first
-  training); where the API keeps no models it looks at nothing. Once: a training again that succeeds stamps `masked`, one that fails
+  training); where the API keeps no models it looks at nothing. Once: a training again that succeeds stamps `masked` and
+  `imagined_views` (0 where it had none), one that fails
   leaves the scan `failed`, not trained, and neither is queued again at the next start (a person can still ask, `POST
   /moment/{id}/splat`). That holds for a failure before anything is written too (the capture refused, the poses disagreeing with
   the depth, another process at work on the scan: `Busy`): the try is recorded as `failed` with its reason, the last splat still
@@ -607,15 +697,16 @@ is written is a line of its own: `at`, `job`, `first_3d_ms`.
 
 | Path | What |
 | --- | --- |
-| `vault/derived/splat/<date>/<moment>/train/` | `transforms.json`, `init.ply`, `lidar.ply`, `far.ply`, `masks/` (a capture with movers); frames removed after training |
+| `vault/derived/splat/<date>/<moment>/train/` | `transforms.json`, `init.ply`, `lidar.ply`, `far.ply`, `masks/` (a capture with movers, painted views); with painted views also `transforms_val.json` (the held-out real frames), `images/imagined_*.jpg`, `masks/imagined_*.png` and `build`'s own `transforms.json.real`, `init.ply.real`; frames removed after training |
 | `.../dataset.json` | frames, size, path length, extent, starting points, the check, `masks` |
 | `.../export/splat.ply` | the trained splat, with view-dependent colour; `export.next/` while Brush writes the next one |
 | `.../brush.log`, `brush-masked.log` | Brush's log; the first try's, where a masked set was trained again without its masks |
 | `moments/<id>/splat/lidar.splat` | the preview (32-byte `.splat` records, most visible first) |
 | `moments/<id>/splat/scene.splat` | the trained splat for the viewer (without the higher spherical harmonics, and without splats that reach the walked path: the phone passed through that space, and a renderer draws a splat around the camera across the whole view; 5,578 of 3 M on 2026-10-24) |
+| `moments/<id>/splat/imagined.splat` | of a training with painted views: the splats no real frame saw ([which](#which-splats-are-imagined-ingestsplatexportpy)); `scene.splat` then holds the rest |
 | `moments/<id>/splat/cameras.json` | where the camera was every 3 frames, for following the walk |
 | `moments/<id>/mesh/frames/` | the frames that saw the mesh (`000000.jpg`, ... in time order) and their `index.json`, for colouring the mesh in the viewer |
-| `moments/<id>/imagined/` | what a model painted where the video saw nothing: `points.bin`, `chase.mp4`, `imagined.json`; `scene.json` `imagined` ([imagined-server.md](imagined-server.md)) |
+| `moments/<id>/imagined/` | what a model painted where the video saw nothing: `points.bin`, `chase.mp4`, `imagined.json`, `views/` (the painted frames, their masks and cameras, which the training learns from); `scene.json` `imagined` ([imagined-server.md](imagined-server.md)) |
 | `moments/<id>/scene.json` `splat` | `status` (`lidar`, `training`, `trained`, `failed`), files, counts, bounds, training figures, error; `depth_by` (`model` for a video scan, absent for a LiDAR scan's) |
 
 - **Importer.** Since 2026-10-25 the importer keeps each scan's `depth/`, `confidence/`,
@@ -836,7 +927,22 @@ floor.
   models load, once, behind a painting and another scan's first training, and nothing without models or on a processor; `splat_stale`
   on the moment; the lifespan starting it; a training again refused before it writes the scene (its capture, `Busy`) recorded as
   failed, not queued at the next start and still possible to ask for; the swap tried again while a fake `os.replace` refuses it,
-  given up after its wait with the old file intact, and a training whose swap is refused throughout ending `failed`
+  given up after its wait with the old file intact, and a training whose swap is refused throughout ending `failed`; the order
+  scan, track, painting, training, and a training again behind every job
+- `services/ingest/tests/test_imagined_training.py` (painted views; Brush a stand-in that places its splats where the test asks and
+  keeps the set it was given) checks: the painted views in the set with their own intrinsics and poses, their masks and pictures,
+  one for each real frame trained on, spread through the clip, their points in `init.ply`; Brush's split, written in the test as its
+  source has it, holding out exactly the real frames it holds out without them; `drop_imagined` giving back `build`'s set byte for
+  byte; the token `"opencv"` turned, and anything else refused with what it found, and none added for it or a layer without
+  views; `export.real` on a frame and a wall (at its trusted depth within the bound; behind it, in front of it, behind the
+  camera, out of the picture; the sky's untrusted pixels past the reach, beyond and before their depth; behind a silhouette and
+  where there is no depth, within the reach and past it; a mover left out; a second frame); the two files, and no imagined file
+  where none is imagined; a whole training with a layer (the held-out frames real and asked, the entry, `imagined_views`, the
+  ground ahead, the ground only a held-out frame sees and the sky real and the one behind the start imagined, `GET /moment/{id}`
+  and the vault's route serving it), then without the layer (one file, the last `imagined.splat` gone); a training whose splats
+  are all real (no entry, the last file gone) and one with no real frame's depth map (no painted views, said); a set
+  Brush fails on early trained without masks or painted views; the training again of a splat trained before the views were kept,
+  once; a painting that gives way to a video still before its moment's training
 - `services/ingest/tests/test_ground.py` walks the same scene as a depth model's capture and checks
   the ground plane (`ingest/splat/ground.py`):
   - the level: a noisy floor's height, with a table above the lowest camera, a ceiling and a steep

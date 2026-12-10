@@ -1,20 +1,24 @@
 # Imagined views: the painter, the job and what is written (server)
 
 A dropped video's scan is the world the camera saw. A diffusion model can paint what it did not: the walls beyond
-the last frame, the ground behind the camera. That is slow (about 20 minutes on the owner's RTX 5070), so it runs
-after the world is built, in the background, and what it makes never replaces a real frame: it is kept apart, with
-the badge "Imagined N% of this view". What the person sees of it is in [imagined.md](imagined.md); the scan it
+the last frame, the ground behind the camera. That is slow: about 20 minutes on the owner's RTX 5070 with the settings
+measured so far (30 guided steps, request 67); the default since request 79 (rCM, 4 network passes) is derived to paint
+in about a minute, with loading and decoding on top, and is not measured yet ("What it costs", below). So it runs
+after the world is built, in the background, before the world's training, and what it makes never replaces a real
+frame: it is kept apart, with the badge "Imagined N% of this view". What the person sees of it is in [imagined.md](imagined.md); the scan it
 starts from is in [splat.md](splat.md#a-plain-video-as-a-scan).
 
 ```
-scan done -> imagine job (queued behind every scan) -> request (the view, with a mask) -> Depth.close()
+scan done -> imagine job (queued behind every scan and track) -> request (the view, with a mask) -> Depth.close()
           -> services/painter/paint.py (Wan 2.1 VACE 1.3B) -> Depth.start() -> lift -> moments/<id>/imagined/
+          -> the training (splat job), which learns from the painted views
 ```
 
-## What it costs (measured, request 67)
+## What it costs
 
-Wan 2.1 VACE 1.3B (Apache-2.0, 19.04 GB), diffusers 0.43.0, on the owner's RTX 5070 (12 GB), 81 frames at 832 x 480,
-30 steps, guidance 5.0, UniPC `flow_shift` 3.0:
+**The old settings (LEGACY), measured in request 67.** Wan 2.1 VACE 1.3B (Apache-2.0, 19.04 GB), diffusers 0.43.0, on
+the owner's RTX 5070 (12 GB), 81 frames at 832 x 480, UniPC with `flow_shift` 3.0, 30 steps with guidance 5.0 (two
+network passes a step), the model on the card only while it works (model offload), the VAE in float32:
 
 | | |
 | --- | --- |
@@ -28,11 +32,31 @@ Wan 2.1 VACE 1.3B (Apache-2.0, 19.04 GB), diffusers 0.43.0, on the owner's RTX 5
 The prompt is read once: its embeddings are kept (below), so a later painting skips the 92.4 s and the text model
 (several times the painter's size) is not loaded again.
 
-**Not measured here.** Nothing on this page was run on a GPU by the change that wrote it: no real model was
-loaded (the 19 GB model is not downloaded in tests), so the hand-off of the card, the real cost of a drop that
-stops a painting and the Linux or Windows CUDA environments are from the pieces' own sizes and the numbers
-above. Every painting writes what it measured, so the first runs will give the numbers (`vault/logs/imagined.jsonl`,
-below).
+**The fast painter (rCM, the default since request 79): not measured.** The speed and the quality of the rCM path are
+not known until the owner's PC runs the benchmark (below): nothing on this page was run on a GPU by the change that
+wrote it. What can be said from the numbers above: a network pass over the clip's 32,760 tokens is about half of a
+guided step, some 14.5 s, and rCM paints in 4 passes where the old settings took 60, so the painting itself would be
+about 60 s instead of 914.5 s; loading (with rCM's base weights read after VACE's) and decoding (now in bfloat16) are
+not estimated. Whether VACE's blocks, trained beside the original base, steer rCM's base well enough is the
+benchmark's question too (`paint.py`'s docstring, "The painter" below).
+
+**Card memory, derived** (`paint.card_need`; the painter is whole on the card when the free memory at its start holds
+this, else offloaded as before):
+
+| | 832 x 480 (32,760 tokens) | 640 x 368 (19,320 tokens) |
+| --- | --- | --- |
+| the transformer, bfloat16: 2.154 billion weights (rCM's base 1.419, VACE's 0.735) | 4.31 GB | 4.31 GB |
+| the VAE, bfloat16 (127 million weights) | 0.25 GB | 0.25 GB |
+| a pass: 15 VACE hints with the hidden and control states, and the feed-forward's two activations, plus a quarter | 3.61 GB | 2.13 GB |
+| need | about 8.2 GB | about 6.7 GB |
+
+The depth models are closed before the painter starts (below), so on the 12 GB card the default runs without offload;
+the network is let go before decoding, so the decoder has the card to itself.
+
+**Not measured here.** The hand-off of the card, the real cost of a drop that stops a painting and the Linux or
+Windows CUDA environments are from the pieces' own sizes and the numbers above. Every painting writes what it
+measured (`run.json`: seconds a phase, `peak_gb`, `offload`, the attention kernel `sdpa`), so the first runs will give
+the numbers (`vault/logs/imagined.jsonl`, below).
 
 ## When a scan is painted
 
@@ -47,24 +71,51 @@ all of these hold (`imagined.job.wanted`):
 
 Otherwise nothing is queued, and the scan is as it was. Imagining is asked for nowhere else.
 
+**Before the training.** The jobs of a scan run in this order (`api/jobs.py`, `RANK`): the video, its track, its painting,
+its training (`VIDEO, TRACK, IMAGINE, SPLAT, AGAIN` = 0 to 4). The training trains on what the painting made: when it
+starts, it takes the moment's painted views if the painting completed, and trains without them if it failed, was never
+queued (no pack, no GPU) or kept no views ([splat.md](splat.md#painted-views-in-the-training-set)). A painting that fails,
+the painter's own failure or a stall (below), ends its job `failed` and the training runs next, without painted views
+(`tests/test_imagined_job.py`). A painting that gives
+way to a dropped video is queued again at its own rank, so it still runs before its moment's training; the painter's card
+memory (9.35 GB measured at the peak with the old settings and model offload; about 8.2 GB derived for the default without
+offload, not measured) does not fit beside Brush's anyway.
+
 An imagine job is a job like any other (`GET /jobs/{id}`): `kind` and `stage` are `imagine`, `date` and `moment` are the
 scan's, `preempted` counts how many times it gave way to a video, `message` is "Imagining what the video did not
-see, step k of N" while the painter runs and `result` is `{day, moment, points, painted_share}`.
+see, step k of N" while the painter runs and `result` is `{day, moment, points, painted_share, views, sampler, steps,
+peak_gb, seconds}`: the points and views written (below), the painter's sampler, steps and peak card memory (its
+`run.json`), and the job's own seconds from the request to the points.
 `GET /jobs?kind=imagine&moment=ID` is the newest job of that kind for the moment, or `null` (a moment has at most one
 active at a time: a second request for it is the first's job).
 
+**The installed app's video test** (`apps/desktop/scripts/video-test.ps1`, step 6a, before the trained splat) asks
+`GET /api/packs/painter`. With the pack installed it follows the moment's painting to its end, up to `IMAGINE_WAIT_S` =
+1,800 s (an estimate: the legacy painting's 1,145 s in the painter with the request, the hand-over and the lift around it;
+the rCM default is not measured), and records `imagine: {status, seconds, sampler, steps, painted_share, peak_gb}` from the
+job's result (`none` where no job was queued, a failure fails the test); without it, `imagine: {status: "no pack"}`. The
+splat's record gets its `imagined` entry and `imagined_views`. The app is held open the painting's wait longer. Not run here:
+the box has no Windows and no PowerShell.
+
 ## What is painted (`ingest/imagined/request.py`)
 
-The camera is the recorded walk seen from the viewer's "Behind" stand (`apps/viewer/src/lib/meshStand.ts`). The
-numbers are read from that file and a test reads it again to fail if they drift:
+The camera is the recorded walk seen from the viewer's Live stand: the stand the Splat view's Live and the day view
+follow, the view the owner watches (`LIVE_STAND` in `apps/viewer/src/lib/trackPlayer.ts`, which is `behind`, with
+that stand's offsets in `apps/viewer/src/lib/meshStand.ts`). The numbers are read from those files and a test reads
+them again to fail if they drift:
 
 - **Unit.** The mesh's longest side over 8, kept between 0.6 m and 4 m.
 - **Stand.** The camera is 1.5 units behind the phone along its heading and 0.75 units up, and looks at the point 2
   units ahead of the phone, level with it. The heading is the phone's level forward averaged over 1 s either side,
   and is the one before when that mean is shorter than 0.1 (a phone looking up, or turns that cancel); before any, it
-  is (0, -1).
-- **Frames.** 81 frames, 16 a second (5.06 s: the model takes 4k + 1), spread evenly in time over the whole walk,
-  832 x 480, the model's own size. Vertical field of view 60 degrees, as the viewer's.
+  is (0, -1). The phone's pose is `splat/cameras.json`'s, linear between its samples.
+- **Frames.** One clip (`CLIPS` = 1: one painting a scan) of 81 frames, 16 a second (5.06 s: the model takes 4k + 1),
+  spread evenly in time over the whole walk, 832 x 480, the model's own size.
+- **Lens.** The viewer's for a scan with a camera path (`SplatView.tsx`, `MeshView.tsx`): a vertical field of view of the
+  recording's long side (`cameras.json` `fov_long_deg`), at most 80 degrees; a test reads the 80 from both files.
+  Before request 79 it was 60 degrees, the viewer's for a scan without a path, which no painted scan is: the simulated
+  walk's lens is 66.05 degrees and a real phone video's 66.75, so the painting now covers what the Live view shows to
+  its edges.
 - **Pixels.** Each is the colour of the frame that saw that surface (`splat/anyview.py`: the frame's own depth of the
   mesh must agree within 0.08 m, the experiment's `--agree`), and grey 128 where none did.
 - **Mask.** `mask.npy` is true where nothing real is: that is what the model paints.
@@ -75,11 +126,19 @@ numbers are read from that file and a test reads it again to fail if they drift:
 - **Prompt.** One sentence, `request.PROMPT`: "The same place, continuing naturally in the same light and style: a
   photographic, realistic phone video." It names nothing: the real pixels around a hole already say what is there, and
   a noun that is wrong would be painted into them. It is not measured against other wordings.
-- **Settings.** 30 steps, guidance 5.0, shift 3.0, seed 0 (the model documentation's settings for 480p).
+- **Settings.** `request.SETTINGS`: sampler `rcm`, 4 steps, guidance 1.0 (none), `sigma_max` 80, seed 0. The old
+  settings stay as `request.LEGACY`: sampler `unipc`, 30 steps, guidance 5.0, shift 3.0 (the model documentation's for
+  480p, what request 67 measured).
+- **Cameras.** `cameras` is each view's camera, so that a painted frame can be a training view (`size` [w, h]; `K`, in
+  pixels: square pixels, the centre of the picture on the axis, the centre of pixel (i, j) at (i + 0.5, j + 0.5); `c2w`,
+  one 4 x 4 a frame, OpenCV axes (x right, y down, z forward, as a track's `frames.json`) to the world of
+  `mesh/scene.glb` and the capture's poses, metres, +y up; `t`, the video's time of each frame; `convention`, the token
+  `"opencv"`, which the training checks; `axes`, the same in words). A test puts every mesh point a pixel's ray met back
+  on that pixel's centre through them.
 
-`request.json` holds all of these and `real_share`, the share of the clip's pixels that some frame saw (the badge
-says the rest). The arrays are `.npy` files written frame by frame (the core has no video reader, and the
-whole clip's hits are 388 MB).
+`request.json` holds all of these, the rate, `clips`, `stand`, `fov_deg` and `real_share`, the share of the clip's
+pixels that some frame saw (the badge says the rest). The arrays are `.npy` files written frame by frame (the core has
+no video reader, and the whole clip's hits are 388 MB).
 
 ## The painter (`services/painter`)
 
@@ -89,17 +148,33 @@ A pack, as `services/poses` is: its own `pyproject.toml` and `uv.lock`, installe
 - **Environment.** torch 2.9.1 from the cu128 index on Windows and Linux, diffusers 0.43.0, transformers 5.24.1,
   accelerate, ftfy, sentencepiece, protobuf, imageio with imageio-ffmpeg, pillow, numpy; Python as the core's. The lock
   has 77 packages.
-- **`paint.py REQUEST MODEL`.** The experiment's path as product code. The text model is read alone and let go; its
-  embeddings are kept in `HF_HOME/daycube-prompts` by a hash of the prompt, the negative prompt and the model; the
-  painter and the VAE run with model offload; the latents are saved (`latents.pt`) before decoding, so a failure in
-  decoding keeps the minutes of painting; an out-of-memory decode is tried again in tiles; real pixels are put back
-  exactly (the model's are used only where the mask is true). It writes `filled.mp4` (with the badge), `painted.npy`
-  (unbadged, which the lift reads), `run.json` (settings, seconds, card memory) and `progress.txt` (`step k/N` as each
-  step ends); on failure, `error.txt`. The settings come from `request.json`, none from constants in the file. It never
-  downloads: `MODEL` is a folder, or an id already in `HF_HOME`.
-- **`paint.py --fetch MODEL_ID`.** Downloads the model into `HF_HOME`: what the pack's install runs after `uv sync`
-  (`Wan-AI/Wan2.1-VACE-1.3B-diffusers`, into the same `packs\painter.log`; a failure fails the install).
-- **`paint.py --tiny OUT`.** A pipeline of the real classes with random weights (a few hundred kilobytes), for tests.
+- **`paint.py REQUEST MODEL`.** The text model is read alone and let go; its embeddings are kept in
+  `HF_HOME/daycube-prompts` by a hash of the prompt, the negative prompt and the model. The painter (and, for `rcm`, rCM's
+  base weights over VACE's) and the VAE are loaded in bfloat16; they go on the card whole when the free memory at that
+  moment holds `card_need` (above), else with model offload as before. `card_need` leaves out what VACE's encoding of
+  the view needs inside the pipeline while the network is on the card, so a painting that runs out of card memory before
+  its first step is painted once more from the start with model offload (the same sampler, the same noise); after a
+  step, or offloaded already, it fails. The VACE context is built by diffusers' `WanVACEPipeline` as always (the sampler
+  is handed to it in the shape of a scheduler). The latents are saved
+  (`latents.pt`) before decoding, so a failure in decoding keeps the painting; the network is let go, and the VAE
+  decodes in bfloat16, again in tiles on running out of card memory; real pixels are put back exactly (the model's are
+  used only where the mask is true). A `size` smaller than the arrays is painted at that size (the mask scaled so that
+  no hole shrinks) and scaled up to the view before the real pixels go back. It writes `filled.mp4` (with the badge),
+  `painted.npy` (unbadged, which the lift reads), `run.json` and `progress.txt`; on failure, `error.txt`.
+  `progress.txt` gets a line as each phase starts, so that the job's stall limit sees life in the silent ones too:
+  `prompt`, `load`, `encode N frames at WxH` (VACE's encoding of the view, then the first step), `step k/N` as each
+  step ends, `decode`, `done` (and, before a second try, the reason for it). `run.json` has the settings (`sampler`,
+  `steps`, `guidance`, `sigma_max` or `shift`, `size`, the view's size, `frames`, `seed`), the seconds of each phase
+  (`prompt_s`, `load_s`, `paint_s`, `step_s`, `decode_s`), `peak_gb`, `offload` and `offload_reason`, `card_free_gb`
+  and `card_need_gb`, `sdpa` (the kernel PyTorch's attention dispatcher picks for the painter's attention), `torch`,
+  `diffusers` and `device` (the GPU's name). The settings come from `request.json`, none from constants in the file.
+  It never downloads: `MODEL` is a folder, or an id already in `HF_HOME`.
+- **`paint.py --fetch MODEL_ID`.** Downloads the model into `HF_HOME`, then the rCM weights beside it (below): what the
+  pack's install runs after `uv sync` (`Wan-AI/Wan2.1-VACE-1.3B-diffusers`, into the same `packs\painter.log`; a failure
+  fails the install). A second fetch finds both and downloads nothing.
+- **`paint.py --tiny OUT`.** A pipeline of the real classes with random weights (a few hundred kilobytes), and rCM
+  weights for it made the way `--fetch` makes them (a checkpoint in rCM's layout, `rcm_layout`, converted), for tests.
+- **`paint.py --bench REQUEST OUT --settings NAME[,NAME...]`.** The benchmark's painter (below).
 
 **Size of the environment**, computed from the wheels' own tables of contents (the Linux environment was not
 installed here: the disk holds 6 GB):
@@ -110,21 +185,118 @@ installed here: the disk holds 6 GB):
 | Windows, torch 2.9.1+cu128 | 2.97 GB | 4.85 GB |
 | the test environment here (torch on the CPU index) | | 1.2 GB |
 
-With the model that is about 24 to 27 GB; the tools page says "about 30 GB" to leave room for the cache.
+With the model that is about 24 to 27 GB; the tools page says "about 30 GB" to leave room for the cache. The rCM
+weights add 2.84 GB beside the model (their 2.84 GB download is deleted once they are converted).
+
+**The rCM weights.** rCM (score-regularized continuous-time consistency) distils Wan 2.1 T2V 1.3B to 1 to 4 network
+passes. The checkpoint is `rCM_Wan2.1_T2V_1.3B_480p.pt` of [worstcoder/rcm-Wan](https://huggingface.co/worstcoder/rcm-Wan)
+(model card: licence apache-2.0, base model Wan-AI/Wan2.1-T2V-1.3B, "unofficial rCM models for Wan, reproduced by
+Tsinghua University"), at revision `142d77a3`, 2,838,262,729 bytes, sha256 `3baa20e8...7370a`; the code it links,
+[NVlabs/rcm](https://github.com/NVlabs/rcm), is Apache-2.0. `--fetch` downloads it, checks the size and the sha256,
+reads it through a memory map and writes the base part of diffusers' `WanVACETransformer3DModel` in its key layout to
+`<model>/transformer_rcm/` (2.84 GB, bfloat16, with `source.json`), then deletes the download. The conversion
+(`rcm_to_diffusers`): the names lose the checkpoint's `net.` and are renamed by diffusers' own Wan table
+(`scripts/convert_wan_to_diffusers.py` of 0.43.0, `TRANSFORMER_KEYS_RENAME_DICT`, the text-to-video entries: the time
+and text embedders, the attention layers, the feed-forward, the head, and Wan's norm3 as diffusers' norm2); the patch
+embedding, which rCM runs as a Linear over patches flattened channel first, goes back into the Conv3d it equals
+(1536 x 64 to 1536 x 16 x 1 x 2 x 2); the training's four tallies (`accum_*`) are left out, as the official loader
+leaves them. Every base name of the model must be there, no other, every shape the same, or it stops. Once, outside
+the tests, the real file was mapped onto the real 1.3B configuration built on the meta device: 829 entries, the 4 tallies
+left out, 825 tensors for 825 base names (1,418,996,800 weights), none missing, none unexpected, every shape equal;
+the 439 VACE names stay the model's. A painting with `rcm` loads them over VACE's base; without them it stops and says
+to run `--fetch`.
+
+**The sampler** (`RcmSampler`) is the official loop's behaviour (NVlabs/rcm `rcm/inference/wan2pt1_t2v_rcm_infer.py`,
+the sampling loop of its `__main__`; TurboDiffusion's `turbodiffusion/inference/wan2.1_t2v_infer.py`, Apache-2.0, has
+the same): the times are TrigFlow's `atan(sigma_max)` (80, the script's default), then 1.5, 1.4, 1.0 for as many as the
+steps need (1 to 4 steps), then 0, each turned into rectified flow's `sin t / (cos t + sin t)`: for 4 steps 0.9877,
+0.9338, 0.8529, 0.6090, 0. The state starts as noise times the first time; each step gives the network `1000 t` in
+bfloat16 (988, 932, 852 and 608: the official loop casts the time with the latents) and sets
+`x = (1 - t_next) (x - t v) + t_next z`, the clean picture `x - t v` noised again to the next time with fresh noise.
+No guidance: one pass a step.
+
+**VACE on rCM's base** is not trained: VACE's blocks were trained beside the original base and now read rCM's
+embedded picture, time and text. That they can drive a distilled base without retraining is evidence from
+[arXiv 2602.14381](https://arxiv.org/abs/2602.14381) (pretrained VACE weights on five Wan 2.1 distilled pipelines,
+inpainting and outpainting), not proof; the benchmark decides.
+
+### The benchmark (`eval/imagined/`)
+
+How good and how fast is each setting? `paint.py --bench REQUEST OUT --settings NAME,...` paints one request under the
+named settings (`paint.BENCH`) one after another, each in `OUT/NAME/` with its `run.json`, `painted.npy` and an
+unbadged `painted.mp4` (for scoring; the sheets below mark it as imagined); a setting that fails leaves `error.txt`
+and the next runs. The settings: `legacy` (`request.LEGACY`), `rcm4` (the default), `rcm2`, and `rcm4-640`, rCM in 4
+steps at 640 x 368: a pass is dominated by attention, which grows with the square of the tokens, and this size has 59%
+of 832 x 480's (19,320 of 32,760), so about 35% of its attention, keeps the aspect within 0.4% and both sides
+multiples of 16; it is painted small and scaled up, so the score shows what the speed costs in sharpness. A test
+checks that `legacy` and `rcm4` are the request's.
+
+- **`truth.py SIM MOMENT REQUEST`** (`uv run python eval/imagined/truth.py`): for a request made from the simulated
+  walk's scan (`eval/videoscan/town.py`'s walk), what the simulator truly shows from each request camera. The scan is
+  carried onto the simulator as `behind.py` carries it (its fit on what the cameras saw; the walk's time at the video's
+  0 from the keyframes matched to its pictures), and Blender renders town.py's square from there, its people posed at
+  that moment: `truth/NNNN.png`, and `NNNN.valid.png`, 0 where one of the people stands (a scan is made without them,
+  so what is painted is the place alone). About 15 s a view on two processor cores at 16 samples.
+- **`score.py REQUEST [RESULTS]`** (numpy and Pillow only, so it runs in the painter's environment): over the frames with
+  a truth and where it is the place, PSNR (all pixels and channels at once) and SSIM (Wang et al.'s 11-tap Gaussian
+  window, sigma 1.5, each channel, averaged over the pixels) of each setting's painted pixels against the truth;
+  the same for the real pixels (`render`: the real-only render's own error, which no painting changes) and for the
+  painted pixels left grey (`grey`: what a painting must beat); `painted_share`; and a contact sheet a setting
+  (truth | real-only render | painting, the painting marked "Imagined"). `score.json` holds them with each run's
+  seconds, steps, size, `peak_gb` and `offload`.
+- **The launcher** for the owner's PC is delivered outside the repository (it holds a real walk): it unpacks
+  `requests.zip` into `requests\` the first time (each request's `request.json`, `src.npy` and `mask.npy`, and the
+  simulated walk's `truth\NNNN.png` and `NNNN.valid.png`: what `--bench` and `score.py` read; 77.5 MB packed, 302 MB
+  unpacked), finds the installed app's painter pack and `paint.py`, runs `--fetch` (the rCM weights, once), `--bench` on
+  each request folder under `rcm4,rcm2,rcm4-640,legacy` (the fast ones first) and `score.py` where a request has a
+  truth, and writes `results\` with `log.txt` (UTF-8) and `bench.json`. Two requests: the simulated walk with its
+  truth, and a real walk without.
+
+**Reading the results.** Speed: `paint_s` and `step_s` of each setting against `legacy`'s (and against request 67's
+914.5 s); `load_s` and `decode_s` beside them, `peak_gb` and `offload` for the card. Quality, on the simulated walk:
+a setting's painted PSNR and SSIM against `grey`'s (above it: the painting is closer to the place than leaving it grey)
+and against `legacy`'s (the old painter's); `render` is the ceiling the real pixels set; the sheets show what the
+numbers mean. The real walk has no truth: its sheets and clips are looked at. The simulated walk's request made here
+(81 views, the fit's scale 0.949, the walk 0.2 s ahead of the video), scored without a painting:
+
+| simulated walk, 81 frames | PSNR | SSIM |
+| --- | --- | --- |
+| real pixels, the real-only render against the truth (`render`) | 13.28 dB | 0.182 |
+| painted pixels left grey (`grey`) | 11.81 dB | 0.552 |
+| painted share of the place (people left out) | 69.0% | |
+
+The real pixels' own error is large. It is not their colour (the scan's frames are the walk's pictures to 2.6 grey
+levels on average): it is the render from a place no frame stood, where each surface takes the colour of the frame
+that saw it from the nearest direction, poles and edges smear, and the fit is good to centimetres, not to pixels.
+`grey`'s SSIM is higher than `render`'s because flat grey against a flat sky has no structure to get wrong. So a
+painting is read against both: above `grey`'s PSNR it is closer to the place than nothing; near `render`'s it is as
+good as the real pixels around it; and SSIM is read on the sheets, not alone.
+
+**Tests.** `tests/test_painter_rcm.py` (in the painter's environment, skipped without it; the reference numbers are
+`tests/rcm_reference.json`, from a transcription in plain torch of the official network and loop, files and lines in
+it, run once outside the repository; not from a run of the official code):
+a checkpoint in rCM's layout converts into every base name and no other, and one short of a weight is refused by
+name; the converted network gives the reference network's output within 1e-4 (VACE's hints scaled to 0), and not with
+the patch embedding's axes swapped; the sampler's times, the network's times and every state equal the reference loop's
+for 1, 2 and 4 steps. `tests/test_painter.py` paints with both samplers, at a smaller size, without the rCM weights and
+through `--bench`; it reads every phase's line in `progress.txt`; and, with the pipeline made to run out of card memory
+once, it paints again offloaded before the first step (the same pixels as a painting never stopped) and fails after it. `tests/test_eval_imagined.py` scores fictional paintings whose errors are known.
 
 ## One card, and a video that is dropped
 
-The painter needs about 9.4 GB and the warm depth models about 3 GB of a 12 GB card, so they take turns
-(`imagined.job.imagine`):
+The painter needs about 8.2 GB at the default 832 x 480 without offload (derived, `card_need`, not measured; the old
+settings peaked at 9.35 GB with offload, measured) and the warm depth models about 3 GB of a 12 GB card, too close to
+share, so they take turns (`imagined.job.imagine`):
 
 1. The request is made first, on the processor, with the depth models still loaded: a drop in those minutes is served
    at once, and the painting is asked about between views (`stopped`).
 2. `Depth.close()`. How long it took is `depth_close_s` in the log.
 3. `paint.py` runs as a child in the pack's environment. The job reads `progress.txt` once a second and tells each new
-   step.
+   step. A painter whose `progress.txt` has not changed for `STALL_S` (below) is stuck: it is ended as for a drop and the
+   painting fails.
 4. `Depth.start()`, whichever way the painter ended, and the job waits for the models (at most 300 s) so that what
    the hand-over cost is on record: `depth_restart` is their `load_s` and `warm_s`.
-5. `lift.write`.
+5. `lift.write`, which asks the depth models, now loaded again, for the painted pixels that met no mesh (below).
 
 **A drop wins.** Scans are ahead of paintings in the queue, and a painting that is running asks once a second whether
 a video waits (`Jobs.dropped`). If one does: the painter is terminated (killed after 10 s if it does not leave), the
@@ -133,19 +305,63 @@ depth models are started again, the job is queued again behind the scan with `pr
 that is stopped has none. What it costs the drop is the painter's exit (seconds) and then the depth models' load
 and warm-up: on the RTX 5070, 9.9 s and 19.8 s to load the two (docs/splat.md), and a warm-up that has not been
 timed (its first call took 6.1 s for 6 pictures). So a dropped video waits about 30 s and more for its first frame
-where it would have waited none, and the painting it stopped loses its minutes (up to about 20).
+where it would have waited none, and the painting it stopped loses its minutes (up to about 20 with the old settings;
+with the default, a few, not measured).
+
+**A painter that stops making progress.** `paint.py` writes `progress.txt` as each phase starts (the prompt, the load, the
+encoding, each step, the decoding, the end). Where it has not changed (its time and size, `job.heartbeat`) for `STALL_S` =
+600 s, the painter is ended as on a drop (terminated, killed after 10 s), the depth models are started again, the job ends
+`failed` with "The painter made no progress for 10 minutes and was stopped; the world is trained without what it would have
+painted", the log's line says so (`error`), and the moment's training runs next without painted views. The limit is about six
+and a half times the longest silent phase measured on the RTX 5070 (reading the prompt, 92.4 s; loading the painter 72.4 s,
+decoding 66.2 s, a step of the old settings 29.1 s), for a slower card or disk, an interpreter that imports torch before its
+first line, and a decode tried again in tiles after running out of memory. A painter that hangs holds the card, and every job
+behind it, ten minutes at most. Not measured: how long the phases are on other cards; the test uses a stand-in painter that
+writes one step and then nothing, with a limit of 1 s.
+
+**A drop during the lift.** Once the painter has finished, its painting is not thrown away for a drop: the lift asks
+`stopped` before each frame it sends to the depth models, and a video that waits ends the lift there. The frames lifted so
+far are kept, the rest of the painted pixels that met no mesh stay in the clip alone, `lifted.stopped` says so, and the job
+completes; the video waits at most one frame's call to the metric model (not timed on a GPU) and the writing of the files.
 
 Every painting, whichever way it ends, appends a line to `vault/logs/imagined.jsonl`: `status` (`complete`, `failed` or
 `preempted`), `moment`, `preempted`, the request's `real_share` and seconds, `depth_close_s`, `depth_restart`, the
-painter's `run.json` (steps, the times above, peak card memory), and the points made. The working folder
+painter's `run.json` (steps, the times above, peak card memory), the points made, the `views` kept and what was `lifted`
+(below), and for a painting that failed its `error`. The working folder
 `derived/imagined/<date>/<moment>/` is removed when the painting ends or is stopped; one that failed keeps `paint.log`,
 `error.txt` and `request.json`, not the arrays.
 
 ## Written back (`ingest/imagined/lift.py`)
 
-A painted pixel (mask true) whose ray met the mesh becomes a point: the mesh point of `hits.npy`, in the colour the
-model gave the pixel. Points are merged per voxel of the mesh (`scene.json` `mesh.voxel_m`): one point a voxel, at the
-mean of the places its pixels met the mesh, in the mean of their colours.
+A painted pixel (mask true) becomes a point, in the colour the model gave it:
+
+- **Its ray met the mesh:** the mesh point of `hits.npy`.
+- **Its ray met nothing** (what lies beyond the mesh, above it, behind the walk): the depth models place it (`depth_lift`).
+  - **The call.** Each painted frame (unbadged, at the request's size) goes to `Depth.metric`, one picture a call, as
+    `videoscan.settle.metres` asks it: the API's warm worker, started again after the painter (step 4 above), so no model is
+    loaded for it. The metric model also says where the sky is.
+  - **The scale.** The model's depth is resampled to the frame and scaled to the mesh: the median, over the frame's pixels
+    whose ray met the mesh (the real ones and the painted ones), of the mesh's depth along the camera's look over the
+    model's. A frame where fewer than `MIN_HIT_SHARE` (2%) of the pixels meet the mesh with a depth of the model's is left
+    out (`skipped`): at 832 x 480 that is 7,987 pixels, a patch about 90 px across, and neighbouring pixels err together, so
+    a frame that sees less of the real place than that cannot set the scale of the rest. One scale a frame, because the
+    metric model's own scale moves from frame to frame and the mesh is what the painted pixels must meet.
+  - **Left out.** Pixels the model calls sky (above `SKY`, 0.3: `settle.metres`' threshold), silhouettes (depth changing
+    faster than `join.EDGE`, 6%, from one of the model's own pixels to the next: the flying pixels between two surfaces),
+    and pixels farther along the painted camera's look than the capture's `reach_m` (the 98th percentile of the depths the
+    scan trusts, to which its mesh is fused; 13.5 m on a real 23.5 s walk). Past it the model's depth meets nothing the walk
+    measured: the sky and far haze, which a depth model places worst and where the scale fitted on the mesh is not checked.
+    A capture that names no reach (a LiDAR scan's) uses `dataset.FAR_DEPTH_M`, 15 m, the range to which `dataset.build`
+    takes ARKit's estimates as starting points (`dataset.reach`, which the trained splat's split uses too).
+  - **Its back-projection** is `videoscan.join.lift` with the request's own camera (C1's `K` and `c2w`, in OpenCV's axes).
+  - **Not run** (`lifted.not` says why) for a request without `cameras`, cameras whose `convention` is not the token
+    `"opencv"` (`dataset.imagined_cameras`: a pose read in the wrong axes would place a pixel, and train a view, looking the
+    wrong way), a capture whose reach cannot be read, or depth models that are not ready.
+
+Points are merged per voxel of the mesh (`scene.json` `mesh.voxel_m`): one point a voxel, at the mean of the places its
+pixels stand for, in the mean of their colours. They are at most `MOST_POINTS` (650,000), the voxel growing until they fit,
+because they join the training's starting cloud: a video scan's real starting cloud is at most 1.2 M depth points and
+150,000 on the sky, and it trains at most 2 M splats (`VIDEO_MAX_SPLATS`).
 
 Into the moment, `imagined/`:
 
@@ -153,7 +369,17 @@ Into the moment, `imagined/`:
 | --- | --- |
 | `points.bin` | little-endian, 16 bytes a point: x, y, z as float32 (metres, the frame of `mesh/scene.glb`, y up), r, g, b as uint8, one pad byte |
 | `chase.mp4` | `filled.mp4` of the painter: the view with the badge |
-| `imagined.json` | `made`, `model`, `steps`, `seconds`, `real_share`, `painted_share`, `points`, `pixels` (how many painted pixels the points stand for), `voxel_m`, `layout` (the words above), `preempted` if it was stopped before |
+| `views/NNNNN.jpg` | each painted frame, unbadged (`painted.npy`), JPEG at FFmpeg's `-q:v 2` (the training pictures' quality) |
+| `views/NNNNN.png` | its mask, 8-bit grey: 255 where the model painted, 0 where the pixel is real (Brush's polarity: 255 is learned) |
+| `views/cameras.json` | the request's `cameras` (C1: `size`, `K`, `c2w` per frame, `t`, `convention`), in the frame of `mesh/scene.glb` |
+| `imagined.json` | `made`, `model`, `sampler`, `steps`, `seconds`, `real_share`, `painted_share`, `points`, `pixels` (how many painted pixels the points stand for), `voxel_m` (the one used), `layout` (the words above), `views` (how many were kept), `lifted` (`frames`, `skipped`, `pixels`, `reach_m`; `stopped` or `error` where it ended early; `not` and why where it did not run), `preempted` if it was stopped before |
+
+The views are what the training learns the painted pixels from ([splat.md](splat.md#painted-views-in-the-training-set)).
+One clip's views are about 4 to 8 MB, not measured on painted frames: 3.5 MB of pictures (44 KB each) for a real walk's 57
+keyframes cropped to 16:9, scaled to 832 x 480 and written 81 times at `-q:v 2`, and 7.1 MB (88 KB each) for the real walk's
+own request frames (the mesh drawn from the Live stand, grey where nothing real is), with 0.3 to 0.7 MB of masks (3.8 to
+8.5 KB each) and 13 to 14 KB of cameras. A request without `cameras` (one made before they were written) keeps no views, and its pixels that met no mesh
+are not lifted.
 
 and `scene.json` gets `imagined: {points, chase, painted_share}` (names in the moment's folder, as `mesh` has its `file`).
 The moment endpoint (`GET /moment/{id}?date=`) carries `imagined: {points, count, voxel_m, chase, painted_share, made}`
@@ -164,14 +390,15 @@ with the other derived files, and importing the same capture again keeps `imagin
 
 **Not done.**
 
-- **No hit, no point.** A pixel whose ray met nothing (the sky, what lies beyond the mesh) stays in the clip alone: it
-  makes no point, and the clip is the only place it is seen.
+- **Not every pixel that met nothing becomes a point.** The sky, silhouettes, what lies past the reach, the frames that
+  meet too little of the mesh and, after a drop or without the depth models, the frames not lifted stay in the clip alone.
 - **Real wins, now.** Points are made only from mask pixels, which by construction no frame saw. A real frame that
   sees such a place later does not take its points away (v1): a moment is made once, and the viewer draws the mesh over
-  the points.
+  the points. In the trained splat a real frame does win: [splat.md](splat.md#which-splats-are-imagined-ingestsplatexportpy).
 - A painting is not resumed after a drop; it begins again.
 - Not measured: the hand-over of the card on a GPU (`depth_close_s`, `depth_restart`), a first painting on the
-  Linux CUDA environment, other prompts.
+  Linux CUDA environment, other prompts, the lift on real painted frames (no depth model ran for this change: its tests
+  answer with a box room's true depth), and how far the metric model's depth of a painted picture is right.
 
 ## Tests
 
@@ -182,9 +409,17 @@ with the other derived files, and importing the same capture again keeps `imagin
 - `tests/test_imagined_request.py` on a box room (`tests/imagined_room.py`): the stand's offsets, read from the viewer's
   source, the even spread, the mask exactly where no frame sees, hits NaN off the mesh.
 - `tests/test_imagined_lift.py`: voxel merging, colours, the files, a second painting, no points, the moment
-  endpoint's `imagined`.
+  endpoint's `imagined`; the views kept (pictures, masks in Brush's polarity, cameras) and none without cameras; the
+  lift with a stand-in metric model that answers the box room's true depth, with a ceiling, at an unknown scale and at a
+  finer size: the lifted points on the ceiling, joined to the mesh's points, none for the sky, past the reach or from a
+  frame that meets too little of the mesh, a drop or a model that stops ending it with the painting kept, and the
+  points merged coarser past `MOST_POINTS`; cameras in another convention than `"opencv"` keep the views and lift nothing.
 - `tests/test_imagined_job.py`: queued only with the pack and a GPU, `Depth.close` and `start` around it, a drop ending a
   sleeping stand-in painter and the job queued again behind the scan, a failing painter, the step messages and
-  `GET /jobs?kind=&moment=`.
+  `GET /jobs?kind=&moment=`, the job's result (sampler, steps, peak memory, seconds, views); a stand-in painter that stops
+  writing `progress.txt` ended at the stall limit (the card back, the process gone, the line `failed` with its reason), and a
+  painting that fails followed by its moment's training, which completes without painted views.
+- `tests/test_imagined_training.py` and `tests/test_splat_job.py`: the painting before the training, also after it gave
+  way to a video ([splat.md](splat.md#tests)).
 - `cargo test` in `apps/desktop/src-tauri`: the pack, `DAYCUBE_PAINTER_PYTHON` always set, the model fetched after the
   sync into the same log, and a fetch that fails.

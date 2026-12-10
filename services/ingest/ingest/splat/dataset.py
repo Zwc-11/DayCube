@@ -49,6 +49,13 @@ splat holds the place and no person at any of the places they stood. Brush 0.3.0
   (``gt_rgb``, the picture's own, the mask only in its alpha, which is dropped) for the PSNR and the SSIM, so a held-out
   picture's people count as error against a splat that is trained without them (docs/splat.md).
 
+**Painted views.** A video scan whose moment has an imagined layer with its views (``ingest.imagined.lift``: the frames a
+model painted where the video saw nothing, each with its mask and camera) is trained on them too (``add_imagined``): each is a
+training picture with its own intrinsics, its pose in the set's OpenGL convention, and a mask that learns its painted pixels
+only. Brush 0.3.0 holds out frames by their index in ``transforms.json`` unless the set has a ``transforms_val.json``, and then
+holds out exactly that file's frames (``crates/brush-dataset/src/formats/nerfstudio.rs:233-272``); so the real frames that
+``--eval-split-every`` would hold out are written there, and the held-out score stays the real frames' alone.
+
 **Check.** Points seen from one frame are projected into the next kept frame with that frame's
 pose and intrinsics; their colours must match the frame's far better than at a pose turned by
 5 degrees (``check``), or the conventions are wrong and training would waste the GPU.
@@ -67,6 +74,7 @@ from __future__ import annotations
 
 import csv
 import json
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -81,6 +89,7 @@ import numpy as np
 from ..moments.media import executable
 from ..videoscan import movers, people
 from ..videoscan.join import EDGE, edges
+from .export import read_ply
 
 DEPTH_W, DEPTH_H = 256, 192  # Stray Scanner's depth maps; any other capture's are read from its PNGs
 ASPECT_TOL = 0.02  # how far (relative) a capture's depth maps' aspect may differ from its video's
@@ -89,6 +98,7 @@ LIDAR_DEPTH_BOUND = 0.03  # relative depth error the pose check tolerates of a L
 # A depth model's own depth is good to a few percent of the distance (0.3% indoors and 2.9% outdoors on the
 # check itself), while a wrong pose or convention gave 49% and 60%.
 MODEL_DEPTH_BOUND = 0.10
+FAR_DEPTH_M = 15.0  # how far ``build`` takes ARKit's estimates past the LiDAR as starting points (its far tier)
 SELECT_CHARS = 8000  # the longest frame selection handed to the decoder (a Windows command line holds 32,767)
 SCORE_W = 480
 MASKS = (
@@ -104,6 +114,18 @@ MASKS = (
 # leaves 44.0% of the walking people's pixels in against 56.5% ungrown and throws out 5.3% of the other pixels against 1.1%
 # (2: 51.2% and 2.4%; 4: 47.1% and 3.8%; 8: 41.2% and 6.8%; 12: 35.8% and 10.1%).
 MASK_GROW = 6
+# Painted views in the training set (``add_imagined``). Their pictures and masks are named with this stem, beside the real ones.
+IMAGINED = "imagined_"
+VIEWS = "views"  # the imagined layer's folder of painted views (``ingest.imagined.lift``)
+HELD_OUT = "transforms_val.json"  # Brush's own name for the held-out frames (``nerfstudio.rs:234-241``)
+REAL = ".real"  # ``build``'s own ``transforms.json`` and ``init.ply``, kept under this suffix while painted views are in the set
+# At most this many painted views for each real frame trained on. Brush takes the training views in shuffled passes, one a step
+# (``crates/brush-dataset/src/scene_loader.rs:81-100``), so the share of the views that are painted is the share of the steps
+# spent on them: at one for one, the real frames keep at least half of the steps (and the 81 painted frames of a clip are more
+# than the 57 keyframes of a 23 s walk). A painted view learns its painted pixels alone, the share the painter reports (66% of
+# the one clip measured), so a painted view counts for less than a real one in the loss. Chosen, not measured: no training with
+# painted views has run on a GPU.
+IMAGINED_PER_REAL = 1.0
 
 
 @dataclass
@@ -135,6 +157,15 @@ def read_source(capture: Path) -> Source:
     if not isinstance(reach, int | float) or reach <= 0:
         raise ValueError(f"{path}: a depth model's capture needs a positive reach_m, got {reach!r}")
     return Source(0.0, float(reach), MODEL_DEPTH_BOUND)
+
+
+def reach(capture: Path) -> float:
+    """How far the capture's depth says what its frames saw: a depth model's ``reach_m`` (``read_source``: the 98th percentile of
+    the depths it trusts, to which its mesh is fused), else ``FAR_DEPTH_M``, the farthest ``build`` takes ARKit's estimates.
+    Past it lie the sky and far haze: the painted points stop there (``imagined.lift``) and a frame's untrusted depth there is
+    taken as a ray seen to its end (``export.real``)."""
+    found = read_source(capture).reach_m
+    return FAR_DEPTH_M if found is None else found
 
 
 def frame_rate(t: np.ndarray) -> float:
@@ -657,7 +688,7 @@ def build(
     min_confidence: int = 1,
     voxel_m: float = 0.02,
     max_points: int = 1_200_000,
-    far_depth_m: float = 15.0,
+    far_depth_m: float = FAR_DEPTH_M,
     far_voxel_m: float = 0.10,
     far_points: int = 300_000,
     sky_points: int = 150_000,
@@ -811,3 +842,98 @@ def build(
         "check": verdict,
         "masks": masks,  # None: the capture has no movers
     }
+
+
+# Painted views (``add_imagined``): what an imagined layer (``ingest.imagined.lift``) adds to the training set ``build`` wrote.
+
+CONVENTION = "opencv"  # C1's ``cameras.convention``: camera axes x right, y down, looking along +z
+
+
+def imagined_cameras(cameras: dict) -> np.ndarray:
+    """The camera-to-world matrices (n, 4, 4) of an imagined request's ``cameras`` (``request.json``, kept as the views'
+    ``cameras.json``) in OpenGL's convention, the training set's: ``convention`` must be the token ``CONVENTION`` (OpenCV's
+    axes), whose y and z axes are flipped as Stray Scanner's are (``read_odometry``). ValueError, saying what it found, for
+    anything else: a pose read in the wrong axes trains a painted view looking the wrong way."""
+    if cameras.get("convention") != CONVENTION:
+        raise ValueError(f"the painted views' cameras.convention is {cameras.get('convention')!r}, not {CONVENTION!r}")
+    return np.asarray(cameras["c2w"], np.float64).reshape(-1, 4, 4) @ MIRROR
+
+
+def add_imagined(out: Path, layer: Path, every: int, say: Callable[[str], None] = print) -> dict | None:
+    """Put the painted views of an imagined layer ``layer`` (``moments/<id>/imagined``: ``views/`` and ``points.bin``) into the
+    training set ``out`` that ``build`` wrote, with Brush's held-out frames written by hand (the module's docstring):
+
+    - held out: the real frames whose index is a multiple of ``every`` (those ``--eval-split-every`` holds out of the set without
+      painted views) go to ``HELD_OUT``; Brush then splits nothing off ``transforms.json``, so no painted view is held out;
+    - painted views: at most ``IMAGINED_PER_REAL`` for each real frame left to train on, evenly through the clip, as
+      ``images/imagined_NNNNN.jpg`` with the request's intrinsics and their poses in OpenGL's convention (``imagined_cameras``),
+      each with ``"imagined": true`` and its mask, 255 where painted and 0 where real, as ``masks/imagined_NNNNN.png``;
+    - starting points: the layer's points (painted pixels on the mesh and lifted by the depth models) added to ``init.ply``.
+
+    ``build``'s ``transforms.json`` and ``init.ply`` are kept beside them (``REAL``) for ``drop_imagined``. Returns ``views`` (how
+    many went in), ``of`` (how many the layer has), ``held_out`` and ``points``; None, said, where the layer has no views (painted
+    before they were kept) or its cameras cannot be read."""
+    from ..imagined.lift import RECORD  # the points' layout: ``imagined.lift`` imports this module
+
+    views = layer / VIEWS
+    try:
+        cameras = json.loads((views / "cameras.json").read_text(encoding="utf-8"))
+        c2w = imagined_cameras(cameras)
+        (w, h), K, times = cameras["size"], np.asarray(cameras["K"], np.float64), cameras["t"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        say(f"The painted views are not trained on: {error}")
+        return None
+    if not all((views / f"{k:05d}.jpg").is_file() and (views / f"{k:05d}.png").is_file() for k in range(len(c2w))):
+        say(f"The painted views are not trained on: {views} lacks a picture or a mask of one of its {len(c2w)} cameras")
+        return None
+    transforms = json.loads((out / "transforms.json").read_text(encoding="utf-8"))
+    real = transforms["frames"]
+    held, kept = [f for k, f in enumerate(real) if k % every == 0], [f for k, f in enumerate(real) if k % every]
+    count = min(len(c2w), int(IMAGINED_PER_REAL * len(kept)))
+    picks = np.unique(np.linspace(0, len(c2w) - 1, count).round().astype(int)) if count else np.zeros(0, int)
+    painted = []
+    for k in picks.tolist():
+        stem = f"{IMAGINED}{k:05d}"
+        (out / MASKS).mkdir(exist_ok=True)
+        shutil.copyfile(views / f"{k:05d}.jpg", out / "images" / f"{stem}.jpg")
+        shutil.copyfile(views / f"{k:05d}.png", out / MASKS / f"{stem}.png")
+        painted.append({
+            "file_path": f"images/{stem}.jpg", "transform_matrix": [[round(float(v), 7) for v in row] for row in c2w[k]],
+            "fl_x": float(K[0, 0]), "fl_y": float(K[1, 1]), "cx": float(K[0, 2]), "cy": float(K[1, 2]), "w": int(w), "h": int(h),
+            "t": times[k], "imagined": True,
+        })  # fmt: skip
+    for name in ("transforms.json", "init.ply"):
+        if (out / name).is_file():
+            shutil.copyfile(out / name, out / f"{name}{REAL}")
+    points = np.frombuffer((layer / "points.bin").read_bytes(), RECORD) if (layer / "points.bin").is_file() else None
+    if points is not None and len(points) and (out / "init.ply").is_file():
+        init = read_ply(out / "init.ply")
+        xyz = np.concatenate([np.stack([init["x"], init["y"], init["z"]], 1), points["xyz"]])
+        rgb = np.concatenate([np.stack([init["red"], init["green"], init["blue"]], 1), points["rgb"]])
+        write_ply(out / "init.ply", xyz, rgb)
+    for name, frames in ((HELD_OUT, held), ("transforms.json", kept + painted)):
+        (out / name).write_text(json.dumps({**transforms, "frames": frames}, indent=1), encoding="utf-8")
+    added = 0 if points is None or not (out / "init.ply").is_file() else len(points)
+    say(f"Painted views: {len(picks)} of {len(c2w)} trained on beside {len(kept)} real frames, {len(held)} real frames "
+        f"held out, {added:,} starting points")  # fmt: skip
+    return {"views": len(picks), "of": len(c2w), "held_out": len(held), "points": added}
+
+
+def drop_imagined(out: Path) -> None:
+    """The training set ``out`` as ``build`` wrote it again, after ``add_imagined``: its own ``transforms.json`` and ``init.ply``,
+    no ``HELD_OUT`` and no painted view. Nothing where none were added."""
+    for name in ("transforms.json", "init.ply"):
+        if (out / f"{name}{REAL}").is_file():
+            (out / f"{name}{REAL}").replace(out / name)
+    (out / HELD_OUT).unlink(missing_ok=True)
+    for path in [*(out / "images").glob(f"{IMAGINED}*"), *(out / MASKS).glob(f"{IMAGINED}*")]:
+        path.unlink()
+
+
+def real_frames(out: Path, *, held_out: bool = True) -> list[dict]:
+    """The real frames of the training set ``out``, in ``build``'s order (by their pictures' names): those of ``transforms.json``
+    that are not painted views and, with ``held_out``, those of ``HELD_OUT``."""
+    files = ["transforms.json", HELD_OUT] if held_out else ["transforms.json"]
+    frames = [f for name in files if (out / name).is_file()
+              for f in json.loads((out / name).read_text(encoding="utf-8"))["frames"] if not f.get("imagined")]  # fmt: skip
+    return sorted(frames, key=lambda f: f["file_path"])

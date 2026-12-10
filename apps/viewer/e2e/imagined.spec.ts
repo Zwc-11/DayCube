@@ -1,7 +1,8 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 import { spawnSync } from 'node:child_process';
 import { DAY, MOMENT } from './fixtures/scanScene';
 import { TOLERANCE, away, drawnAt, flatQuadsGlb, halvesJpeg, srgb } from './fixtures/meshView';
+import { EYE as FRAME_EYE, IMAGINED, IMAGINED_ENTRY, IMAGINED_POINTS, key, makePresentFolder, servePresent, type PresentFolder } from './fixtures/present';
 
 // The Imagined layer (docs/imagined.md): what a model painted where a video's scan saw nothing, drawn in the mesh view
 // under the real picture, with its badge, a switch and a fly-through. The API is mocked: the e2e vault's scan moment is
@@ -329,4 +330,144 @@ test('a running imagine job shows how far it is, polls every two seconds until i
   const ended = answers.asked.job;
   await page.waitForTimeout(4500);
   expect(answers.asked.job).toBe(ended);
+});
+
+// The imagined part of a trained splat (docs/imagined.md, "The imagined world"): a training that used painted views writes the splats no real
+// frame saw in a file of their own, which the Splat view draws in the place's own pass, under its badge, with the Mesh view's switch; the day's
+// stage draws it with its badge and no switch; Live's present is drawn over both. The API is mocked as in present.spec.ts, the scan's trained
+// splat with the cyan patch of fixtures/present.ts as its imagined part, or with none.
+test.describe('the imagined part of a trained splat', () => {
+  let folder: PresentFolder;
+  test.beforeAll(async () => {
+    test.setTimeout(120_000);
+    folder = await makePresentFolder();
+  });
+  test.afterAll(() => folder?.dispose());
+
+  const PATCH = [(IMAGINED.x[0] + IMAGINED.x[1]) / 2, (IMAGINED.y[0] + IMAGINED.y[1]) / 2, IMAGINED.z] as const;
+  const DIALOG_VIEW = '[role="dialog"] [data-testid="splat-view"]';
+  const STAGE_VIEW = '[data-testid="scan-stage"] [data-testid="splat-view"]';
+  const isCyan = (c: number[]) => c[1] > 150 && c[2] > 150 && c[0] < 110;
+  /** The place's own wall (fixtures/present.ts ``PLACE_WALL``): green. */
+  const isPlace = (c: number[]) => c[1] > c[0] + 40 && c[1] > c[2] + 40;
+  /** The frames' wall, which Live draws over the place: blue. */
+  const isLiveWall = (c: number[]) => c[2] > c[0] + 30 && c[2] > c[1] + 30;
+  const patchAt = async (page: Page, view: string) => (await drawnAt(page, view, { patch: PATCH }, '__splat')).patch;
+  const imaginedDrawn = (page: Page) => page.evaluate(() => (window as unknown as { __splat: { imaginedDrawn: number } }).__splat.imaginedDrawn);
+  const present = (page: Page) => page.evaluate(() => (window as unknown as { __present?: { alive: string[] } }).__present?.alive ?? null);
+  const layer = (dialog: Locator, name: 'Live' | 'Memory') => dialog.getByRole('group', { name: 'Layer' }).getByRole('button', { name, exact: true });
+
+  /** The scan's dialog on its Splat view, in Memory, the camera held where the frames' camera stands, looking the way it looked. */
+  async function openHeld(page: Page): Promise<Locator> {
+    await page.goto(`/?date=${DAY}`);
+    await page.getByRole('button', { name: /Outdoors/ }).first().click();
+    await page.getByRole('main', { name: 'Diorama' }).getByRole('button', { name: 'Video and scenes' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByTestId('splat-view')).toHaveAttribute('data-state', 'ready', { timeout: 30000 });
+    await layer(dialog, 'Memory').click();
+    const box = (await dialog.getByTestId('splat-view').boundingBox())!;
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2); // stops following
+    await page.evaluate((eye) => {
+      const v = (window as any).__splat;
+      v.camera.position.set(...eye);
+      v.controls.target.set(eye[0], eye[1], eye[2] - 4);
+      v.controls.update();
+      v.touch(3000);
+    }, [...FRAME_EYE]);
+    return dialog;
+  }
+
+  /** The dialog's canvas as one number (FNV-1a over its pixels), once the view has stopped drawing. */
+  async function settledHash(page: Page): Promise<string> {
+    let frames = -1;
+    await expect.poll(async () => {
+      const now = await page.evaluate(() => (window as any).__splat.frames as number);
+      const still = now === frames;
+      frames = now;
+      return still;
+    }, { timeout: 30000, intervals: [1000] }).toBe(true);
+    return page.evaluate((view) => {
+      const canvas = document.querySelector(`${view} canvas`) as HTMLCanvasElement;
+      const copy = document.createElement('canvas');
+      [copy.width, copy.height] = [canvas.width, canvas.height];
+      const g = copy.getContext('2d')!;
+      g.drawImage(canvas, 0, 0);
+      let hash = 2166136261;
+      for (const byte of g.getImageData(0, 0, copy.width, copy.height).data) hash = Math.imul(hash ^ byte, 16777619);
+      return `${copy.width}x${copy.height}:${hash >>> 0}`;
+    }, DIALOG_VIEW);
+  }
+
+  test('in the Splat view it is drawn with the place under its badge, the switch hides it and shows it again, and Live is drawn over it', async ({ page }) => {
+    test.setTimeout(180_000);
+    const asked = await servePresent(page, folder, { imagined: IMAGINED_ENTRY });
+    const dialog = await openHeld(page);
+    const toggle = dialog.getByRole('button', { name: 'Imagined', exact: true });
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    await expect(toggle).toHaveAttribute('title', 'Show what the video never saw (imagined)');
+    await expect(dialog.getByText('Imagined 41%', { exact: true })).toBeVisible();
+    await expect.poll(() => imaginedDrawn(page), { timeout: 30000 }).toBe(IMAGINED_POINTS.length);
+    expect(asked.imagined).toBeGreaterThan(0);
+    await expect.poll(async () => isCyan(await patchAt(page, DIALOG_VIEW)), { message: 'the imagined patch, on', timeout: 30000 }).toBe(true);
+
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    await expect(dialog.getByText(/^Imagined \d+%$/)).toHaveCount(0);
+    expect(await imaginedDrawn(page)).toBe(0);
+    await expect.poll(async () => isPlace(await patchAt(page, DIALOG_VIEW)), { message: 'the place behind the patch, off', timeout: 30000 }).toBe(true);
+    const off = await settledHash(page);
+
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    await expect(dialog.getByText('Imagined 41%', { exact: true })).toBeVisible();
+    await expect.poll(() => imaginedDrawn(page)).toBe(IMAGINED_POINTS.length);
+    await expect.poll(async () => isCyan(await patchAt(page, DIALOG_VIEW)), { message: 'the imagined patch, on again', timeout: 30000 }).toBe(true);
+
+    // Live: the frame alive is drawn over the place and its imagined part, which stays shown under its badge.
+    await layer(dialog, 'Live').click();
+    await dialog.locator('video').evaluate((v: HTMLVideoElement) => { v.currentTime = 1; });
+    await expect.poll(() => present(page), { timeout: 30000 }).toEqual([key(2)]);
+    await expect.poll(async () => isLiveWall(await patchAt(page, DIALOG_VIEW)), { message: 'Live over the patch', timeout: 30000 }).toBe(true);
+    await expect(dialog.getByText('Imagined 41%', { exact: true })).toBeVisible();
+
+    // A trained splat without the entry: no switch, no badge, its file never asked for, and the very picture of the part switched off.
+    const none = await servePresent(page, folder);
+    const plain = await openHeld(page);
+    await expect.poll(async () => isPlace(await patchAt(page, DIALOG_VIEW)), { timeout: 30000 }).toBe(true);
+    await expect(plain.getByRole('button', { name: 'Imagined', exact: true })).toHaveCount(0);
+    await expect(page.getByText(/^Imagined \d+%$/)).toHaveCount(0);
+    expect(await imaginedDrawn(page)).toBe(0);
+    expect(none.imagined).toBe(0);
+    expect(await settledHash(page)).toBe(off);
+  });
+
+  // With no share nothing generated could be drawn with its badge's number; with no splats there is nothing to draw, and no badge either.
+  for (const [what, imagined] of [['no share', { file: IMAGINED_ENTRY.file, splats: IMAGINED_ENTRY.splats }], ['no splats', { ...IMAGINED_ENTRY, splats: 0 }]] as const) {
+    test(`an entry with ${what} is not drawn: no switch, no badge, its file not asked for`, async ({ page }) => {
+      test.setTimeout(90_000);
+      const asked = await servePresent(page, folder, { imagined });
+      const dialog = await openHeld(page);
+      await expect.poll(async () => isPlace(await patchAt(page, DIALOG_VIEW)), { timeout: 30000 }).toBe(true);
+      await expect(dialog.getByRole('button', { name: 'Imagined', exact: true })).toHaveCount(0);
+      await expect(page.getByText(/^Imagined \d+%$/)).toHaveCount(0);
+      expect(await imaginedDrawn(page)).toBe(0);
+      expect(asked.imagined).toBe(0);
+    });
+  }
+
+  test("the day's stage draws it with its badge and no switch", async ({ page }) => {
+    test.setTimeout(120_000);
+    await servePresent(page, folder, { imagined: IMAGINED_ENTRY });
+    await page.goto(`/?date=${DAY}`);
+    const stage = page.getByRole('main', { name: 'Diorama' });
+    await page.getByRole('button', { name: /Outdoors/ }).first().click();
+    await expect(stage.getByTestId('splat-view')).toHaveAttribute('data-state', 'ready', { timeout: 30000 });
+    // The scan's own card puts the playhead just before it: the place, whose camera stands where the frames' did.
+    await page.getByRole('button', { name: /^\d\d:\d\d LiDAR scan$/ }).first().click();
+    await expect(stage.getByTestId('scan-stage')).toHaveAttribute('data-live', 'false');
+    await expect(stage.getByText('Imagined 41%', { exact: true })).toBeVisible();
+    await expect(stage.getByRole('button', { name: 'Imagined', exact: true })).toHaveCount(0);
+    await expect.poll(() => imaginedDrawn(page), { timeout: 30000 }).toBe(IMAGINED_POINTS.length);
+    await expect.poll(async () => isCyan(await patchAt(page, STAGE_VIEW)), { message: 'the imagined patch on the stage', timeout: 30000 }).toBe(true);
+  });
 });

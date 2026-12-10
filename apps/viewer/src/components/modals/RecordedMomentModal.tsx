@@ -3,6 +3,7 @@ import { Footprints, X } from 'lucide-react';
 import type { MomentSpeech, SceneMesh, SceneSplat } from '@daycube/api-client';
 import { backendBridge } from '../../lib/backendBridge';
 import { meshSummary, pointsTab, splatSummary } from '../../lib/scanWording';
+import { imaginedSplats } from '../../lib/splatImagined';
 import type { Stand } from '../../lib/meshStand';
 import { DEFAULT_HISTORY_S } from '../../lib/lifetime';
 import { LIVE_STAND, MAX_FPS, historyLimitS } from '../../lib/trackPlayer';
@@ -293,6 +294,8 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   whichNow.current = which;
   const splatUrl = splat && which !== 'mesh' ? file(which === 'trained' && splat.trained ? splat.trained : splat.lidar) : null;
   const meshUrl = mesh && which === 'mesh' ? file(mesh.file) : null;
+  // The trained splat's imagined part (docs/imagined.md), in its Splat view with the place.
+  const imaginedPart = which === 'trained' && splat?.trained ? imaginedSplats(splat, (name) => file(name) ?? '') : null;
   // The ground as the cameras' pixels, when the scan made one (``mesh.ground.texture``): drawn under the splats or the mesh, with either.
   const groundTexture = mesh?.ground?.texture;
   // (``GroundLayer`` depends on the fields, not on this object, so that a new one at each render does not redraw it.)
@@ -393,6 +396,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                   track={track}
                   ground={ground}
                   present={which === 'trained'}
+                  imagined={imaginedPart}
                   onLookAround={() => setFollowing(false)}
                   label={`The scan in 3D: ${splat ? splatSummary(splat) : ''}`}
                 />

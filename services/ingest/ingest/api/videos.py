@@ -2,10 +2,11 @@
 removed. The scan is a job (``api.jobs``), followed at ``GET /jobs/{id}``; what it has seen so far is at
 ``/jobs/{id}/live`` (``api.live``). Each scan leaves a line in ``vault/logs/scans.jsonl``: its timeline. The video is
 copied into its moment first (``videoscan.original``: the moment keeps it as it was recorded), and a second job, the
-track (``videoscan.trackjob``), makes it play in the world's 3D; its line in the log is its own. Where the depth models run on
-a GPU and the trainer is installed, a third trains the world as a photographic splat (``splat.run.train_video``), after the track
-and before any painting; its line is its own too (``kind: "splat"``). At the API's start, a splat trained before its movers were
-masked is trained again, once, behind every other job (``retrain_later``)."""
+track (``videoscan.trackjob``), makes it play in the world's 3D; its line in the log is its own. Where the painter pack is
+installed and the depth models run on a GPU, a painting (``ingest.imagined``) imagines what the video never saw; where the trainer
+is installed too, a training makes the world a photographic splat (``splat.run.train_video``) after the painting, from the real
+frames and the painted ones; its line is its own too (``kind: "splat"``). At the API's start, a splat trained before its movers
+were masked, or without the painted views its moment has, is trained again, once, behind every other job (``retrain_later``)."""
 
 from __future__ import annotations
 
@@ -182,7 +183,8 @@ def splat_later(
     vault: Vault, jobs: Jobs, depth: Depth | None, day: str, moment: str, *, again: bool = False
 ) -> str | None:
     """Queue the training of the world ``moment`` of ``day`` as a photographic splat (``splat.run.train_video``): behind every
-    scan and track waiting and before any painting (with ``again``, a splat trained again, ``retrain_later``: behind every job);
+    scan, track and painting waiting (with ``again``, a splat trained again, ``retrain_later``: behind every job), so that it
+    trains on the moment's painted views where its painting completes and without them where it fails or was not queued;
     the job already queued or running for it, if there is one. Returns the job's id, or None, with one line in the log saying why
     (``splat_blocked``, or a registry with too many active jobs). A scan is done whatever this does; ``POST /moment/{id}/splat``
     asks for it again, as a training that failed is never queued again until it is asked."""
@@ -199,10 +201,11 @@ def splat_later(
 
 def retrain_later(vault: Vault, jobs: Jobs, depth: Depth | None, *, ready_s: float = READY_S) -> list[str]:
     """At the API's start (``create_app``'s lifespan, in a thread of its own): queue the training again of every depth model's scan
-    whose trained splat holds the people its capture has movers for (``splat.run.train_again``: trained before the masks), so that
-    the place is trained without them; the old splat stays until the new one is written (``splat.run``). Each is the same job as a
-    first training (``splat_later``, ``again``: it waits behind every job and gives way to a dropped video), queued once: one that
-    fails is ``failed``, not trained, and is not queued again at the next start. ``depth`` is the API's models: they are waited for
+    whose trained splat holds the people its capture has movers for, or was trained without the painted views its moment now has
+    (``splat.run.train_again``: trained before the masks, or before the painted views were kept), so that the place is trained
+    without its people and with what was imagined; the old splat stays until the new one is written (``splat.run``). Each is the
+    same job as a first training (``splat_later``, ``again``: it waits behind every job and gives way to a dropped video), queued
+    once: one that fails is ``failed``, not trained, and is not queued again at the next start. ``depth`` is the API's models: they are waited for
     while they load, up to ``ready_s`` or until the API stops (``jobs.halt``); none (an API that keeps no models), or models that do
     not run on a GPU, queue nothing (``splat_blocked`` says why in the log). Returns the jobs' ids."""
     from ..jobs.stages import scan_inputs
@@ -220,7 +223,7 @@ def retrain_later(vault: Vault, jobs: Jobs, depth: Depth | None, *, ready_s: flo
         if jobs.halt.wait(READY_POLL_S) or time.monotonic() > deadline:
             log.info("%d scans are not trained again: the depth models did not load in time", len(due))
             return []
-    log.info("%d scans were trained with their people in them: they are trained again without", len(due))
+    log.info("%d scans were trained with their people or without their painted views: they are trained again", len(due))
     queued = [splat_later(vault, jobs, depth, i["date"], i["moment"], again=True) for i in due]
     return [job for job in queued if job is not None]
 
@@ -250,8 +253,9 @@ def trained(vault: Vault, device: str | None, day: str, moment: str, step: Step,
 
 
 def paint_later(vault: Vault, jobs: Jobs, depth: Depth | None, day: str, moment: str) -> None:
-    """Queue the painting of what the new world never saw (``ingest.imagined``): behind every scan waiting, and only
-    where the painter pack is installed and the depth models run on a GPU. The scan is done, whatever this does."""
+    """Queue the painting of what the new world never saw (``ingest.imagined``): behind every scan and track waiting and before
+    the training, and only where the painter pack is installed and the depth models run on a GPU. The scan is done, whatever
+    this does."""
     if not imagined.wanted(depth, vault.day_path(day) / "moments" / moment):
         return
     try:
@@ -270,9 +274,8 @@ def timed(vault: Vault, store: LifeStore, jobs: Jobs, depth: Depth | None, job_i
         capture = done["capture"]
         jobs.stamp(job_id, "complete_ms")
         track_later(vault, jobs, depth, done["day"], done["moment"])  # before the painting: it needs the models
-        # after the track, before the painting: it needs the card
+        paint_later(vault, jobs, depth, done["day"], done["moment"])  # before the training: it trains on it
         splat_later(vault, jobs, depth, done["day"], done["moment"])
-        paint_later(vault, jobs, depth, done["day"], done["moment"])
         return {"day": done["day"], "moment": done["moment"]}
     finally:
         timeline = jobs.close_timeline(job_id)

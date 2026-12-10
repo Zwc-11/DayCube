@@ -9,6 +9,9 @@ import { ObjectLayer } from '../live/ObjectLayer';
 import { type PresentHost, PresentLayer } from '../live/PresentLayer';
 import { Receivers, ShadowRig } from '../live/shadowRig';
 import { TrackLayer, type TrackHost, type TrackProp } from '../live/TrackLayer';
+import { imaginedBadge } from '../../lib/scanWording';
+import type { ImaginedSplats } from '../../lib/splatImagined';
+import { ImaginedSwitch } from './ImaginedBar';
 export { poseAt } from '../../lib/cameraPose';
 import {
   type Budget,
@@ -41,6 +44,9 @@ import {
  *   ticks or the 4 Hz of a video's timeupdate;
  * - frames are drawn only while something changes (``DRAW_TAIL_MS`` after the camera, the time,
  *   the size or the scene's sort and detail last did), so a still view costs nothing.
+ *
+ * A trained splat whose training used painted views has an imagined part (``imagined``, docs/imagined.md): what no real frame saw, a second
+ * mesh in the place's own Spark pass, with its badge, and a switch in the scan's dialog.
  */
 
 /** How long frames keep being drawn after the last change: Spark sorts and fetches detail in its
@@ -73,6 +79,12 @@ interface SparkWork {
 
 const busy = (spark: SparkWork): boolean => spark.sorting || [spark.sortWorker, spark.lodWorker].some((worker) => !!worker && Object.keys(worker.messages).length > 0);
 
+/** The splats a mesh holds: with a splat tree, Spark keeps them in the tree (the base set reads 0). */
+function splatCount(mesh: import('@sparkjsdev/spark').SplatMesh): number {
+  const source = mesh.extSplats ?? mesh.packedSplats;
+  return Math.max(source?.numSplats ?? 0, source?.lodSplats?.numSplats ?? 0);
+}
+
 /** Calls ``then`` once none of ``sparks`` has work in flight, or after ``SPARK_IDLE_MS``. */
 function whenIdle(sparks: readonly SparkWork[], then: () => void): void {
   const until = performance.now() + SPARK_IDLE_MS;
@@ -103,6 +115,12 @@ interface SplatViewProps {
   /** The scene is the place's trained splat: Live draws the track's frame as splats (``PresentLayer``). Otherwise (the points of a depth model
    *  or a LiDAR), and where those splats cannot be built, as sheets (``TrackLayer``). Either is drawn over the place. */
   present?: boolean;
+  /** The trained splat's imagined part (``imaginedSplats``), drawn with the place, sorted among its splats, under its badge; none for a scene
+   *  without one, which draws as it did before there was one. */
+  imagined?: ImaginedSplats | null;
+  /** The person may switch the imagined part off (the scan's dialog: on whenever the view opens, as the Mesh view's Imagined switch); the
+   *  day's stage draws it always, with its badge. */
+  imaginedSwitch?: boolean;
 }
 
 type Live = {
@@ -127,6 +145,11 @@ type Live = {
   stalls?: number[];
   /** The scene as the budget last saw it. */
   scene?: { splats: number; lod: boolean };
+  /** The place's scene (the Spark pass the trained splat is drawn in), and a mesh of a ``.splat`` file for it, with a splat tree or without. */
+  place: import('three').Scene;
+  splatMesh: (url: string, lod: boolean) => import('@sparkjsdev/spark').SplatMesh;
+  /** The imagined part's mesh once it is in the place's scene. */
+  imagined: import('@sparkjsdev/spark').SplatMesh | null;
 };
 
 /** The camera where the phone was at ``t``, looking where it looked, kept level: by the keyframes' path, or, given the
@@ -157,10 +180,12 @@ function gpuHint(gpu: GpuInfo): string {
   return `${drawn} On a laptop with an NVIDIA GPU, set this browser to High performance: Windows Settings › System › Display › Graphics.`;
 }
 
-const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, following, onLookAround, label, track, ground, present = false }) => {
+const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, following, onLookAround, label, track, ground, present = false, imagined = null, imaginedSwitch = true }) => {
   const root = useRef<HTMLDivElement>(null);
   const live = useRef<Live | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [on, setOn] = useState(true); // the imagined part, on whenever there is one
+  const [imaginedIn, setImaginedIn] = useState(false); // its mesh is in the place's scene
   const [progress, setProgress] = useState(0);
   const [quality, setQuality] = useState<{ gpu: GpuInfo; budget: Budget } | null>(null);
   const [host, setHost] = useState<TrackHost | null>(null);
@@ -256,7 +281,12 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
       controls.target.set(at[0], at[1], at[2]);
       controls.update();
       controls.addEventListener('change', () => touch());
-      const v: Live = { camera, controls, touch, threeScene: overlay, frames: 0, pose: createCameraPose(), heading: FIRST_HEADING, gpu, budget, timed: Boolean(timer), frameMs: [], stalls: [] };
+      const splatMesh = (from: string, lod: boolean, onProgress?: (e: ProgressEvent) => void) =>
+        new SplatMesh({ url: from, fileType: SplatFileType.SPLAT, lod, lodAbove: LOD_ABOVE, extSplats: true, onProgress });
+      const v: Live = {
+        camera, controls, touch, threeScene: overlay, frames: 0, pose: createCameraPose(), heading: FIRST_HEADING, gpu, budget, timed: Boolean(timer), frameMs: [], stalls: [],
+        place: scene, splatMesh, imagined: null,
+      };
       live.current = v;
       setHost({ scene: overlay, touch, camera, receivers: new Receivers(), memory: scene, maxTexture: renderer.capabilities.maxTextureSize });
       // A new budget shows in the next frame drawn anyway; it does not draw one itself, so the
@@ -267,16 +297,13 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
         spark.lodSplatCount = next.splats;
         if (alive) setQuality({ gpu, budget: next });
       };
-      if (import.meta.env.DEV) (window as unknown as { __splat?: unknown }).__splat = v; // for the end-to-end tests
+      if (import.meta.env.DEV) {
+        // For the end-to-end tests: the view's own state, and the imagined splats drawn now (0 while switched off or not in).
+        Object.defineProperty(v, 'imaginedDrawn', { get: () => (v.imagined?.visible ? splatCount(v.imagined) : 0), configurable: true });
+        (window as unknown as { __splat?: unknown }).__splat = v;
+      }
       const load = (lod: boolean) => {
-        const mesh = new SplatMesh({
-          url,
-          fileType: SplatFileType.SPLAT,
-          lod,
-          lodAbove: LOD_ABOVE,
-          extSplats: true,
-          onProgress: (e: ProgressEvent) => alive && e.lengthComputable && setProgress(Math.round((100 * e.loaded) / e.total)),
-        });
+        const mesh = splatMesh(url, lod, (e: ProgressEvent) => alive && e.lengthComputable && setProgress(Math.round((100 * e.loaded) / e.total)));
         const release = resources.own(() => { scene.remove(mesh); mesh.dispose(); });
         return { mesh, release };
       };
@@ -340,10 +367,10 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
         if (loading) return;
         samples.push(...measured);
         if (import.meta.env.DEV && v.frameMs && v.frameMs.length < 20_000) v.frameMs.push(...measured);
-        const source = splats.extSplats ?? splats.packedSplats;
-        // With a splat tree, Spark keeps the splats in the tree (the base set reads 0).
-        const sceneSplats = Math.max(source?.numSplats ?? 0, source?.lodSplats?.numSplats ?? 0);
-        const measure = { timed: Boolean(timer), ceiling, sceneSplats, lod: Boolean(source?.lodSplats) };
+        // The pass's splats: the place's, and the imagined part's while it is shown.
+        const parts = v.imagined?.visible ? [splats, v.imagined] : [splats];
+        const sceneSplats = parts.reduce((sum, mesh) => sum + splatCount(mesh), 0);
+        const measure = { timed: Boolean(timer), ceiling, sceneSplats, lod: parts.some((mesh) => Boolean((mesh.extSplats ?? mesh.packedSplats)?.lodSplats)) };
         v.scene = { splats: measure.sceneSplats, lod: measure.lod };
         if (stalled) {
           // As far over the frame time as the page was blocked: the most a step cuts (half).
@@ -410,6 +437,49 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
     };
   }, [url, cameras, bounds]);
 
+  // The imagined part: loaded once the place is drawn, into the place's own pass (the same Spark renderer, sorted among the place's splats, under
+  // the same budget), and freed with the view or when the scene's entry changes. A part that cannot be loaded is left out; the place stays.
+  const imaginedUrl = imagined?.url ?? null;
+  useEffect(() => {
+    const v = live.current;
+    if (!v || !imaginedUrl || state !== 'ready') return;
+    let alive = true;
+    let mesh = v.splatMesh(imaginedUrl, true);
+    (async () => {
+      try {
+        await mesh.initialized;
+      } catch (error) {
+        if (!alive) return; // freed meanwhile
+        console.warn('The splat tree of the imagined part could not be built; drawing every splat:', error);
+        mesh.dispose();
+        mesh = v.splatMesh(imaginedUrl, false);
+        await mesh.initialized;
+      }
+      if (!alive) return;
+      v.place.add(mesh);
+      v.imagined = mesh;
+      setImaginedIn(true);
+    })().catch((error: unknown) => alive && console.warn('The imagined splats did not load:', error));
+    return () => {
+      alive = false;
+      mesh.removeFromParent();
+      mesh.dispose();
+      v.imagined = null;
+      setImaginedIn(false);
+      v.touch();
+    };
+  }, [imaginedUrl, state]);
+
+  // On whenever a view opens or the scene's entry changes; the switch hides it and shows it again.
+  useEffect(() => setOn(true), [imaginedUrl]);
+  const shown = imaginedSwitch ? on : true;
+  useEffect(() => {
+    const v = live.current;
+    if (!v?.imagined) return;
+    v.imagined.visible = shown;
+    v.touch(2000);
+  }, [imaginedIn, shown]);
+
   // Following without a clock: the camera moves when ``t`` does.
   const source = track?.live ? track.index : null;
   useEffect(() => {
@@ -418,24 +488,34 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
     follow(v, cameras, t, source, bounds);
   }, [t, following, cameras, bounds, state, clock, source]);
 
+  const gpuLine = state === 'ready' && quality && (quality.gpu.kind !== 'discrete' || quality.budget.splats < LOD_SPLATS);
+  // The corner is beside the picture, not in it: what is inside a ``role="img"`` is not reached by assistive technology.
   return (
-    <div className="splat" aria-label={label} role="img">
-      <div
-        ref={root}
-        className="splat__canvas"
-        data-testid="splat-view"
-        data-state={state}
-        onPointerDown={() => followRef.current && onLookAround()}
-        onWheel={() => followRef.current && onLookAround()}
-      />
-      {state !== 'ready' && (
-        <div className="splat__status" role="status">
-          {state === 'failed' ? 'This browser could not draw the scene (it needs WebGL 2).' : `Loading the scene… ${progress}%`}
-        </div>
-      )}
-      {state === 'ready' && quality && (quality.gpu.kind !== 'discrete' || quality.budget.splats < LOD_SPLATS) && (
-        <div className="splat__gpu num" data-testid="splat-gpu" data-kind={quality.gpu.kind} title={gpuHint(quality.gpu)}>
-          {budgetLabel(quality.gpu, quality.budget)}
+    <>
+      <div className="splat" aria-label={label} role="img">
+        <div
+          ref={root}
+          className="splat__canvas"
+          data-testid="splat-view"
+          data-state={state}
+          onPointerDown={() => followRef.current && onLookAround()}
+          onWheel={() => followRef.current && onLookAround()}
+        />
+        {state !== 'ready' && (
+          <div className="splat__status" role="status">
+            {state === 'failed' ? 'This browser could not draw the scene (it needs WebGL 2).' : `Loading the scene… ${progress}%`}
+          </div>
+        )}
+      </div>
+      {state === 'ready' && (gpuLine || imagined) && (
+        <div className="splat__corner">
+          {imagined && imaginedIn && shown && <span className="imagined__badge">{imaginedBadge(imagined.share)}</span>}
+          {imagined && imaginedSwitch && <ImaginedSwitch on={on} onToggle={() => setOn((was) => !was)} />}
+          {gpuLine && quality && (
+            <div className="splat__gpu num" data-testid="splat-gpu" data-kind={quality.gpu.kind} title={gpuHint(quality.gpu)}>
+              {budgetLabel(quality.gpu, quality.budget)}
+            </div>
+          )}
         </div>
       )}
       {ground && <GroundLayer host={host} ground={ground} />}
@@ -446,7 +526,7 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
           <TrackLayer host={host} {...track} />
         ))}
       {track?.objects && <ObjectLayer host={host} objects={track.objects} live={track.live} clock={track.clock} />}
-    </div>
+    </>
   );
 };
 

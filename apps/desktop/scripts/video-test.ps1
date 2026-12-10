@@ -50,7 +50,14 @@ $scanLimitMinutes = 20
 # 25 % for a slower card: 1500 s. The app is held open that long more (--hold).
 $splatWaitS = 1500
 $splatPollS = 5
-$holdSeconds = ($installLimitMinutes + $scanLimitMinutes + 5) * 60 + $splatWaitS
+# The painting (step 6a) runs after the track and before the training, where the "Imagined views" pack is installed; it is
+# followed up to IMAGINE_WAIT_S. An ESTIMATE: the one painting measured, with the legacy settings (UniPC, 30 steps with
+# guidance) on the RTX 5070, spent 1145 s in the painter (92.4 s reading the prompt, 72.4 s loading, 914.5 s painting, 66.2 s
+# decoding; docs/imagined-server.md). The rCM default paints 4 network passes in place of 60 and is not measured yet. Add the
+# request on the processor, the hand-over of the card to the painter and back (the depth models' load, about 30 s) and the
+# lift through the depth models: 1800 s holds even a legacy painting. The app is held open that long more (--hold).
+$imagineWaitS = 1800
+$holdSeconds = ($installLimitMinutes + $scanLimitMinutes + 5) * 60 + $imagineWaitS + $splatWaitS
 # The worlds check (step 6) asks GET /api/worlds again every WORLDS_POLL_S seconds, for up to WORLDS_WAIT_S seconds, before it
 # fails: the API lists a scan only where it can read the moment's scene.json and meta.json, and the track job that starts right
 # after a scan on a GPU rewrites scene.json. 60 s is an estimate of that job's length with a margin, not a measurement: the walk is
@@ -1048,8 +1055,56 @@ try {
     }
   }
 
+  # 6a. The painting. Where the "Imagined views" pack is installed (GET /api/packs/painter) and the depth models run on a GPU, the
+  # scan queued a painting (kind imagine) that runs after the track and before the training, which trains on what it painted; it is
+  # followed to its end, up to $imagineWaitS s. Without the pack it is recorded as "no pack". Not a failure: no job (no GPU, as on
+  # CI), and a job still running at the limit (said in the result). A job that fails is.
+  $imagine = [ordered]@{ status = 'no pack' }
+  $painterPack = Get-JsonOrNull '/api/packs/painter'
+  if ($painterPack -and $painterPack.installed) {
+    $imagine = [ordered]@{ status = 'none'; seconds = $null; sampler = $null; steps = $null; painted_share = $null; peak_gb = $null
+      waited_s = 0; wait_limit_s = $imagineWaitS }
+    $imagineJob = Get-JsonOrNull ("/api/jobs?kind=imagine&moment=" + [uri]::EscapeDataString($world.Moment))
+    if ($imagineJob) {
+      $imagineClock = [Diagnostics.Stopwatch]::StartNew()
+      $lastSaid = $null
+      while ($true) {
+        $imagineJob = Get-JsonOrNull ("/api/jobs/" + $imagineJob.id)
+        if (-not $imagineJob) { Fail 'GET /api/jobs/<imagine job> did not answer' }
+        if ($imagineJob.message -ne $lastSaid) {
+          $lastSaid = $imagineJob.message
+          Write-Host ('{0,6:N0} s  imagine {1}  {2}' -f $imagineClock.Elapsed.TotalSeconds, $imagineJob.status, $imagineJob.message)
+        }
+        if ($imagineJob.status -eq 'complete' -or $imagineJob.status -eq 'failed') { break }
+        if ($imagineClock.Elapsed.TotalSeconds -ge $imagineWaitS) { break }
+        if ($app.HasExited) { Fail "DayCube exited (code $($app.ExitCode)) while the painting ran" }
+        Start-Sleep -Seconds $splatPollS
+      }
+      $imagine['status'] = [string]$imagineJob.status
+      $imagine['waited_s'] = Get-Seconds $imagineClock
+      $imagine['preempted'] = $imagineJob.preempted
+      if ($imagineJob.status -eq 'complete' -and $imagineJob.result) {
+        foreach ($name in @('seconds', 'sampler', 'steps', 'painted_share', 'peak_gb')) { $imagine[$name] = $imagineJob.result.$name }
+      } elseif ($imagineJob.status -eq 'failed') {
+        $imagine['message'] = [string]$imagineJob.message
+      } else {
+        $imagine['message'] = "still running after $imagineWaitS s: " + [string]$imagineJob.message
+      }
+    }
+  }
+  $result['imagine'] = $imagine
+  Save-Result
+  $imagineLine = 'imagine: status {0}, {1} s, sampler {2}, {3} steps, {4} painted, peak {5} GB' -f $imagine['status'],
+    $(if ($null -eq $imagine['seconds']) { 'n/a' } else { $imagine['seconds'] }), $(if ($imagine['sampler']) { $imagine['sampler'] } else { 'n/a' }),
+    $(if ($null -eq $imagine['steps']) { 'n/a' } else { $imagine['steps'] }),
+    $(if ($null -eq $imagine['painted_share']) { 'n/a' } else { '{0:P0}' -f [double]$imagine['painted_share'] }),
+    $(if ($null -eq $imagine['peak_gb']) { 'n/a' } else { $imagine['peak_gb'] })
+  if ($imagine['message']) { $imagineLine += ': ' + $imagine['message'] }
+  Write-Host $imagineLine
+  if ($imagine['status'] -eq 'failed') { Fail "the painting failed: $($imagine['message'])" }
+
   # 6b. The trained splat. On a GPU, where Brush is installed, the scan queued a training job (kind splat) that runs after the
-  # track and before any painting; it is followed to its end, up to $splatWaitS s. Not a failure: no job (no GPU, as on CI, or no
+  # track and the painting; it is followed to its end, up to $splatWaitS s. Not a failure: no job (no GPU, as on CI, or no
   # trainer), and a job still running at the limit (said in the result). A job that fails is.
   $splat = [ordered]@{ queued = $false; status = 'none'; seconds = $null; psnr_db = $null; splats = $null; steps = $null; device = $null
     masked = $null; masked_share = $null; waited_s = 0; wait_limit_s = $splatWaitS; reason = $null }
@@ -1096,7 +1151,9 @@ try {
         if ($trainedScene.splat.training) {
           $splat['masked'] = $trainedScene.splat.training.masked
           $splat['masked_share'] = $trainedScene.splat.training.masked_share
+          $splat['imagined_views'] = $trainedScene.splat.training.imagined_views   # the painted views it trained on
         }
+        $splat['imagined'] = $trainedScene.splat.imagined   # the splats no real frame saw (docs/splat.md), null without
       } catch { }
     } elseif ($splatJob.status -eq 'failed') {
       $splat['message'] = [string]$splatJob.message
@@ -1167,6 +1224,7 @@ $lines = @(
   $gpuLine,
   "drop: $($result['os_drop'])",
   $latencyLine,
+  $imagineLine,
   $splatLine,
   ("world: {0:N0} s from the start of the scan, {1:N0} triangles, {2} fused frames, {3} keyframes, closed normally: {4}" -f `
       $result['world'].seconds, $result['world'].triangles, $result['world'].fused_frames, $result['world'].keyframes, $result['end'].closed_normally)

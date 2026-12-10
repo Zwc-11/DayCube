@@ -162,8 +162,8 @@ def test_brush_says_how_many_frames_it_trains_on_and_holds_out() -> None:
 # The queue.
 
 
-def test_a_training_waits_for_every_scan_and_track_and_goes_before_a_painting() -> None:
-    assert (RANK["video"], RANK["track"], RANK["splat"], RANK["imagine"]) == (0, 1, 2, 3)
+def test_a_training_waits_for_every_scan_track_and_painting() -> None:
+    assert (RANK["video"], RANK["track"], RANK["imagine"], RANK["splat"]) == (0, 1, 2, 3)
     jobs, order, hold = Jobs(), [], threading.Event()
 
     def scan(job_id: str, step: Callable) -> dict:
@@ -173,14 +173,14 @@ def test_a_training_waits_for_every_scan_and_track_and_goes_before_a_painting() 
 
     jobs.admit_video(scan, Path("."), time.monotonic())
     wait_until(lambda: order == ["scan"])
-    painting = jobs.admit_imagine(DAY, MOMENT, lambda step, stopped, preempted: order.append("paint") or {})
+    jobs.admit_imagine(DAY, MOMENT, lambda step, stopped, preempted: order.append("paint") or {})
     training = jobs.admit_splat(DAY, MOMENT, lambda step, stopped, preempted: order.append("splat") or {"splats": 1})
     jobs.admit_track(DAY, MOMENT, lambda step, stopped, preempted: order.append("track") or {})
     assert jobs.admit_splat(DAY, MOMENT, lambda *a: {}) == training  # one job a moment
     jobs.admit_video(lambda job_id, step: order.append("second") or {}, Path("."), time.monotonic())
     hold.set()
-    wait_until(lambda: (jobs.get(painting) or {})["status"] == "complete")
-    assert order == ["scan", "second", "track", "splat", "paint"]
+    wait_until(lambda: (jobs.get(training) or {})["status"] == "complete")
+    assert order == ["scan", "second", "track", "paint", "splat"]  # the training trains on what was painted
     found = jobs.latest("splat", MOMENT)
     assert found is not None and found["id"] == training and found["result"] == {"splats": 1}
     assert WORDS["splat"][1] == "The photographic 3D could not be trained"
@@ -204,7 +204,7 @@ def test_a_training_gives_way_to_a_video_and_begins_again_after_it() -> None:
     assert order == ["splat 0", "video", "splat 1"] and (jobs.get(job) or {})["preempted"] == 1
 
 
-def test_a_scan_on_a_gpu_queues_the_track_then_the_training_then_the_painting_and_a_processor_queues_no_training(
+def test_a_scan_on_a_gpu_queues_the_track_then_the_painting_then_the_training_and_a_processor_queues_no_training(
     vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     video_world(vault, tmp_path)
@@ -234,8 +234,8 @@ def test_a_scan_on_a_gpu_queues_the_track_then_the_training_then_the_painting_an
         return [j["kind"] for j in jobs.jobs.values()]
 
     with caplog.at_level(logging.INFO, logger="daycube.api"):
-        assert scanned("Stand-in GPU") == ["video", "track", "splat", "imagine"]
-        assert order == ["track", "splat", "paint"]
+        assert scanned("Stand-in GPU") == ["video", "track", "imagine", "splat"]
+        assert order == ["track", "paint", "splat"]
         assert not any("is not trained" in r.getMessage() for r in caplog.records)
         assert scanned("cpu") == ["video", "track", "imagine"]  # no training, and one line that says why
         assert order == ["track", "paint"]
@@ -674,7 +674,7 @@ def test_at_the_apis_start_a_splat_trained_with_its_people_is_trained_again_once
     jobs.admit_splat(DAY, "mo_scan_c", lambda *a: order.append("first training") or {})
     hold.set()
     wait_until(lambda: (jobs.get(again) or {})["status"] == "complete")
-    assert order == ["scan", "first training", "paint", "again mo_scan_a"] and max(RANK.values()) < AGAIN
+    assert order == ["scan", "paint", "first training", "again mo_scan_a"] and max(RANK.values()) < AGAIN
 
 
 def test_a_training_again_that_gives_way_to_a_video_is_queued_again_behind_every_other_job() -> None:

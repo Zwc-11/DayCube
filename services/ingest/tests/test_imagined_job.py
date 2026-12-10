@@ -34,7 +34,8 @@ OFF = {"state": "off", "device": None, "load_s": None, "warm_s": None, "error": 
 PAINT = (250, 120, 20)
 
 # Stands in for services/painter/paint.py: the same arguments (the request folder, the model), the files it leaves.
-# STAND_IN: ``paints`` fills the mask, ``sleeps`` stops at step 2 until ended, ``fails`` ends with an error.
+# STAND_IN: ``paints`` fills the mask, ``sleeps`` stops at step 2 until ended, ``stalls`` writes step 1 and then nothing (alive,
+# but stuck), ``fails`` ends with an error.
 STAND_IN = """
 import json, os, sys, time
 from pathlib import Path
@@ -49,7 +50,7 @@ if mode == "fails":
     sys.exit(1)
 for step in (1, 2, 3):
     (folder / "progress.txt").write_text(f"step {step}/3\\n")
-    if mode == "sleeps" and step == 2:
+    if mode == "sleeps" and step == 2 or mode == "stalls":
         time.sleep(120)
     time.sleep(0.25)
 src, mask = np.load(folder / "src.npy"), np.load(folder / "mask.npy")
@@ -79,6 +80,11 @@ class Card:
         if self.fail_to_start:
             raise RuntimeError("The pose models' environment is not installed")
         self.shown = GPU
+
+    def metric(self, pictures: np.ndarray) -> dict[str, np.ndarray]:
+        """The metric model, for the lift of the painted pixels that met no mesh: sky everywhere, so nothing is lifted."""
+        self.events.append("metric")
+        return {"depth": np.ones(pictures.shape[:3], np.float32), "sky": np.ones(pictures.shape[:3], np.float32)}
 
 
 @pytest.fixture
@@ -176,13 +182,16 @@ def test_a_painting_hands_over_the_card_paints_and_takes_the_card_back(
 ) -> None:
     steps: list[tuple[str, int, int]] = []
     result = imagine(vault, Card(events), steps, preempted=0)
-    assert events == ["close", "paint", "start"]  # the models are closed before the painter runs, started when it ends
+    lifts = ["metric"] * events.count("metric")  # the lift asks the models after they start (not without the cameras)
+    assert events == ["close", "paint", "start", *lifts]  # closed before the painter runs, started when it ends
     assert [step for step in steps if step[2]] == [(job.STEP, k, 3) for k in (1, 2, 3)]
     assert steps[0] == (job.IMAGINING, 0, 0) and steps[-1] == (job.IMAGINED, 0, 0)
     points = np.frombuffer((scan / "imagined" / "points.bin").read_bytes(), lift.RECORD)
     assert len(points) > 0 and (points["rgb"] == PAINT).all()
+    assert result.pop("seconds") > 0
     assert result == {
-        "day": DAY, "moment": MOMENT, "points": len(points), "painted_share": read_json(scan / "scene.json")["imagined"]["painted_share"]
+        "day": DAY, "moment": MOMENT, "points": len(points), "painted_share": read_json(scan / "scene.json")["imagined"]["painted_share"],
+        "views": read_json(scan / "imagined" / "imagined.json")["views"], "sampler": None, "steps": 3, "peak_gb": 1.5,
     }  # fmt: skip
     assert read_json(scan / "scene.json")["imagined"]["points"] == "imagined/points.bin"
     assert not (vault.root / "derived" / "imagined" / DAY / MOMENT).exists()  # the working folder is gone
@@ -192,6 +201,7 @@ def test_a_painting_hands_over_the_card_paints_and_takes_the_card_back(
     assert line["depth_restart"] == {"load_s": 31.5, "warm_s": 6.25}  # what the hand-over cost the next drop
     assert line["run"]["peak_gb"] == 1.5 and "prompt" not in line["run"]
     assert line["request"]["real_share"] > 0
+    assert line["views"] == result["views"] and line["lifted"]["frames"] == 0  # the stand-in's models see only sky
 
 
 def test_the_painter_is_asked_for_the_pinned_model_in_its_own_folder(
@@ -248,6 +258,38 @@ def test_the_painter_that_was_stopped_is_gone_when_the_stop_returns(
         os.kill(seen[0], 0)  # its card memory is free: the process is not there, nor a zombie that holds it
 
 
+def test_a_painter_that_writes_no_progress_for_the_stall_limit_is_ended_and_the_painting_fails(
+    vault: Vault, scan: Path, painter: Path, events: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STAND_IN", "stalls")
+    monkeypatch.setattr(job, "STALL_S", 1.0)
+    folder = vault.root / "derived" / "imagined" / DAY / MOMENT
+    began = time.monotonic()
+    with pytest.raises(RuntimeError, match=job.STALLED):
+        imagine(vault, Card(events), [])
+    assert time.monotonic() - began < WAIT_S  # not the stand-in's two minutes
+    assert events == ["close", "paint", "start"]  # ended as for a drop: the card comes back
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((folder / "pid.txt").read_text()), 0)  # the painter is gone
+    (line,) = lines(vault)
+    assert (line["status"], line["error"]) == ("failed", job.STALLED) and not (scan / "imagined").exists()
+
+
+def test_a_painting_that_fails_is_followed_by_its_moments_training_without_painted_views(
+    vault: Vault, scan: Path, painter: Path, events: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ingest.splat import run
+
+    monkeypatch.setenv("STAND_IN", "stalls")
+    monkeypatch.setattr(job, "STALL_S", 1.0)
+    jobs, order = Jobs(), []
+    painting = jobs.admit_imagine(DAY, MOMENT, lambda *a: order.append("paint") or imagine(vault, Card(events), []))
+    training = jobs.admit_splat(DAY, MOMENT, lambda *a: order.append("splat") or {"views": run.has_views(scan)})
+    wait_until(lambda: (jobs.get(training) or {})["status"] == "complete")
+    assert ((jobs.get(painting) or {})["status"], (jobs.get(painting) or {})["message"]) == ("failed", job.STALLED)
+    assert order == ["paint", "splat"] and (jobs.get(training) or {})["result"] == {"views": False}
+
+
 def test_a_painter_that_fails_is_a_message_for_a_person_and_the_card_still_comes_back(
     vault: Vault,
     scan: Path,
@@ -282,7 +324,7 @@ def test_a_depth_that_will_not_start_does_not_lose_the_painting(
     card = Card(events)
     card.fail_to_start = True
     result = imagine(vault, card, [])
-    assert result["points"] > 0 and events == ["close", "paint", "start"]
+    assert result["points"] > 0 and events == ["close", "paint", "start"]  # nothing lifted: the models are not there
     assert lines(vault)[0]["depth_restart"] == {"load_s": None, "warm_s": None}  # off: the next scan says why
 
 

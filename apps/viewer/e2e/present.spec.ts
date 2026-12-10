@@ -1,8 +1,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test, expect, type Locator, type Page } from '@playwright/test';
-import { DAY } from './fixtures/scanScene';
-import { BETWEEN, BLOCK, BLOCK_ID, DEPTH, EYE, GHOST, GROUND_Y, STAND, STAND_AT, STAND_T, V, blockX, depthFiles, key, makePresentFolder, servePresent, timeOf, type PresentFolder } from './fixtures/present';
+import { DAY, MOMENT } from './fixtures/scanScene';
+import { BETWEEN, BLOCK, BLOCK_ID, DEPTH, EYE, FRAMES_JSON, GHOST, GROUND_Y, STAND, STAND_AT, STAND_T, V, blockX, depthFiles, key, makePresentFolder, servePresent, timeOf, type PresentFolder } from './fixtures/present';
 
 // Present-only replay (docs/live.md, "Present splats"): in the Splat view's Live the track frame alive at the video's time is drawn as splats
 // over the place and the ground's picture, a followed thing's pixels moving with its velocity; history is none until the person asks for some;
@@ -301,4 +301,78 @@ test('the day view\'s scan stage plays the scan\'s Live inside its span, with no
   await expect(scan).toHaveAttribute('data-live', 'false');
   await expect(stage.getByText('Live · depth estimate')).toHaveCount(0);
   await expect.poll(async () => present(page), { timeout: 30000 }).toMatchObject({ alive: [] });
+});
+
+test('where the worker cannot start, the page builds the frames and Live draws them as before', async ({ page }) => {
+  test.setTimeout(120_000);
+  // The worker's script does not load: the builder lets the worker go and builds its frames, and every later one, on the page.
+  let asked = 0;
+  await page.route(/presentBuild\.worker/, (route) => {
+    asked += 1;
+    return route.fulfill({ status: 404, body: '' });
+  });
+  const dialog = await open(page);
+  await seek(dialog, 1.0);
+  await expect.poll(async () => (await present(page))?.alive, { timeout: 30000 }).toEqual([key(2)]);
+  const movers = depthFiles(2).mask.reduce((sum, value) => sum + value, 0);
+  expect(await present(page)).toMatchObject({ mode: 'splats', splats: DEPTH.w * DEPTH.h - movers, builder: 'page' });
+  expect(asked).toBeGreaterThan(0);
+  await seek(dialog, 2.0);
+  await expect.poll(async () => present(page), { timeout: 30000 }).toMatchObject({ mode: 'splats', alive: [key(4)], builder: 'page' });
+});
+
+interface TraceEvent { name: string; cat?: string; ph: string; pid: number; tid: number; ts: number; dur?: number; args?: { name?: string } }
+
+/** The milliseconds each of ``count`` frames marked ``<tag>-<k>-start`` and ``-end`` (``fixtures/presentBuilds.ts``) took of the page's thread
+ *  (``CrRendererMain``) and of the worker's (``DedicatedWorker thread``): the time of their top-level tasks (``RunTask``) between the marks. */
+function threadMs(events: TraceEvent[], tag: string, count: number): { main: number[]; worker: number[] } {
+  const marks = new Map(events.filter((e) => e.cat?.includes('blink.user_timing') && e.name.startsWith(`${tag}-`)).map((e) => [e.name, e]));
+  const pid = marks.get(`${tag}-0-start`)!.pid;
+  const thread = (name: string) => events.find((e) => e.ph === 'M' && e.name === 'thread_name' && e.pid === pid && e.args?.name === name)?.tid;
+  const tasks = (tid: number | undefined) => events.filter((e) => e.pid === pid && e.tid === tid && e.ph === 'X' && e.name === 'RunTask');
+  const [main, worker] = [tasks(thread('CrRendererMain')), tasks(thread('DedicatedWorker thread'))];
+  const within = (list: TraceEvent[], a: number, b: number) => list.reduce((sum, e) => sum + Math.max(0, Math.min(b, e.ts + (e.dur ?? 0)) - Math.max(a, e.ts)), 0) / 1000;
+  const out = { main: [] as number[], worker: [] as number[] };
+  for (let k = 0; k < count; k++) {
+    const [a, b] = [marks.get(`${tag}-${k}-start`)!.ts, marks.get(`${tag}-${k}-end`)!.ts];
+    out.main.push(within(main, a, b));
+    out.worker.push(within(worker, a, b));
+  }
+  return out;
+}
+
+const median = (values: number[]) => {
+  const sorted = [...values].sort((a, b) => a - b);
+  return (sorted[(sorted.length - 1) >> 1] + sorted[sorted.length >> 1]) / 2;
+};
+
+test('the worker builds the arrays the page builds, word for word, and leaves the page\'s thread the meshes to make', async ({ page, browser }, testInfo) => {
+  test.setTimeout(180_000);
+  await servePresent(page, folder);
+  await page.goto('/e2e/fixtures/scene-lifecycle.html'); // a page of the viewer's that draws nothing
+  await page.waitForFunction(() => (window as unknown as { sceneProfile?: unknown }).sceneProfile);
+  const url = `/api/vault/${DAY}/moments/${MOMENT}/track/frames.json`;
+  const frames = FRAMES_JSON.frames;
+  const build = (where: 'worker' | 'page', tag: string) =>
+    page.evaluate(async ({ where, url, frames, tag }) => (await import('/e2e/fixtures/presentBuilds.ts')).buildFrames(where, url, frames, tag), { where, url, frames, tag });
+  // Once each first, untimed: the modules, the worker's start, the first compilations.
+  expect(await build('worker', 'warm-worker')).toBe('worker');
+  await build('page', 'warm-page');
+  await browser.startTracing(page, { categories: ['disabled-by-default-devtools.timeline', 'blink.user_timing'] });
+  await build('page', 'page');
+  await build('worker', 'worker');
+  const events = (JSON.parse((await browser.stopTracing()).toString()) as { traceEvents: TraceEvent[] }).traceEvents;
+  expect(await page.evaluate(async () => (await import('/e2e/fixtures/presentBuilds.ts')).differences('page', 'worker'))).toEqual([]);
+
+  const [onPage, inWorker] = [threadMs(events, 'page', frames.length), threadMs(events, 'worker', frames.length)];
+  const line = (ms: number[]) => `median ${median(ms).toFixed(2)} ms (${ms.map((v) => v.toFixed(1)).join(' ')})`;
+  const report = [
+    `${frames.length} frames of ${DEPTH.w} x ${DEPTH.h} samples, built and made meshes one after another`,
+    `on the page: page's thread ${line(onPage.main)}`,
+    `in the worker: page's thread ${line(inWorker.main)}; worker's thread ${line(inWorker.worker)}`,
+  ].join('\n');
+  console.log(report);
+  await testInfo.attach('main-thread ms per present frame', { body: report, contentType: 'text/plain' });
+  expect(median(inWorker.main)).toBeLessThan(median(onPage.main));
+  expect(median(inWorker.worker)).toBeGreaterThan(0);
 });

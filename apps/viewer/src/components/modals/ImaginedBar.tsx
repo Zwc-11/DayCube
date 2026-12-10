@@ -29,6 +29,13 @@ const ImaginedClip: React.FC<{ src: string; onClose: () => void }> = ({ src, onC
     document.body
   );
 
+/** The Imagined switch, a sparkle: on while what a model painted is shown. The Mesh view's (here) and the Splat view's. */
+export const ImaginedSwitch: React.FC<{ on: boolean; onToggle: () => void }> = ({ on, onToggle }) => (
+  <button type="button" className="icon-btn icon-btn--sm" aria-label="Imagined" title="Show what the video never saw (imagined)" aria-pressed={on} onClick={onToggle}>
+    <Sparkles size={15} aria-hidden />
+  </button>
+);
+
 interface ImaginedBarProps {
   imagined: ImaginedProp;
   /** The layer is switched on. */
@@ -56,9 +63,7 @@ export const ImaginedBar: React.FC<ImaginedBarProps> = ({ imagined, on, drawn, o
       {layer && drawn && <span className="imagined__badge">{imaginedBadge(layer.painted_share)}</span>}
       {layer && (
         <>
-          <button type="button" className="icon-btn icon-btn--sm" aria-label="Imagined" title="Show what the video never saw (imagined)" aria-pressed={on} onClick={onToggle}>
-            <Sparkles size={15} aria-hidden />
-          </button>
+          <ImaginedSwitch on={on} onToggle={onToggle} />
           <button type="button" className="icon-btn icon-btn--sm" aria-label="Fly-through" title="Play the imagined fly-through" onClick={() => setPlaying(true)}>
             <Clapperboard size={15} aria-hidden />
           </button>

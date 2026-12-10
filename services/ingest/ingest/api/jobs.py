@@ -40,13 +40,14 @@ Work = Callable[
 # ``imagine(step, stopped, preempted)``: a painting (``ingest.imagined.job``), which asks ``stopped()`` as it goes. A track
 # (``ingest.videoscan.trackjob``) and a training (``ingest.splat.run.train_video``) are the same call.
 Imagine = Callable[[Step, Callable[[], bool], int], Record]
-# What waiting work is ranked by, the lower first: every scan goes before any track, every track before any training and every
-# training before any painting. A track needs the depth models, which a painting takes off the card (``imagined.job``); a
-# training needs the card, and the painting's 9.4 GB of its 12 do not fit beside Brush's. A splat trained again because it was
-# trained with its people in it (``api.videos.retrain_later``) is a training too, but waits behind every other job: what a new
-# video makes is wanted first.
-VIDEO, TRACK, SPLAT, IMAGINE, AGAIN = 0, 1, 2, 3, 4
-RANK = {"video": VIDEO, "track": TRACK, "splat": SPLAT, "imagine": IMAGINE}
+# What waiting work is ranked by, the lower first: every scan goes before any track, every track before any painting and every
+# painting before any training. A track needs the depth models, which a painting takes off the card (``imagined.job``); a
+# training trains on what the painting made (its painted views, ``splat.dataset.add_imagined``), and the painting's card memory
+# (docs/imagined-server.md, "What it costs") does not fit beside Brush's. A painting that gives way to a video is queued again at its rank, so it still runs before
+# its moment's training. A splat trained again (``api.videos.retrain_later``: trained with its people in it, or without the
+# painted views its moment has now) is a training too, but waits behind every other job: what a new video makes is wanted first.
+VIDEO, TRACK, IMAGINE, SPLAT, AGAIN = 0, 1, 2, 3, 4
+RANK = {"video": VIDEO, "track": TRACK, "imagine": IMAGINE, "splat": SPLAT}
 WORDS = {  # what the log says and what the job says (a failure that is not meant for people) when work fails
     "video": ("Video scan failed", "The video could not be scanned"),
     "track": ("Track failed", "The video could not be made to play with its 3D"),
@@ -188,19 +189,20 @@ class Jobs:
         return job_id
 
     def admit_imagine(self, date: str, moment: str, imagine: Imagine) -> str:
-        """The painting of what the scan ``moment`` of ``date`` never saw (``admit_moment``): it waits behind every scan, track
-        and training."""
+        """The painting of what the scan ``moment`` of ``date`` never saw (``admit_moment``): it waits behind every scan and
+        track and goes before every training, which trains on what it paints."""
         return self.admit_moment("imagine", date, moment, imagine)
 
     def admit_track(self, date: str, moment: str, track: Imagine) -> str:
         """The track of the scan ``moment`` of ``date`` (its video playing in its 3D; ``admit_moment``): it waits behind every
-        scan and goes before every training and painting."""
+        scan and goes before every painting and training."""
         return self.admit_moment("track", date, moment, track)
 
     def admit_splat(self, date: str, moment: str, train: Imagine, *, again: bool = False) -> str:
-        """The training of the scan ``moment`` of ``date`` as a photographic splat (``admit_moment``): it waits behind every scan
-        and track and goes before every painting; ``again`` (a splat trained again, ``AGAIN``), behind every job. A training that
-        gives way to a video begins again after it: Brush has nothing to go on from."""
+        """The training of the scan ``moment`` of ``date`` as a photographic splat (``admit_moment``): it waits behind every scan,
+        track and painting, so that it trains on its moment's painted views where the painting completes; ``again`` (a splat
+        trained again, ``AGAIN``), behind every job. A training that gives way to a video begins again after it: Brush has nothing
+        to go on from."""
         return self.admit_moment("splat", date, moment, train, AGAIN if again else None)
 
     def start(self) -> None:

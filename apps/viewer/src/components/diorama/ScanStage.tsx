@@ -4,6 +4,7 @@ import type { MeshFramesIndex, MomentImagined, SceneMesh, SceneSplat, SplatCamer
 import { backendBridge } from '../../lib/backendBridge';
 import { DEFAULT_HISTORY_S } from '../../lib/lifetime';
 import { meshCaption, pointsCaption } from '../../lib/scanWording';
+import { type ImaginedSplats, imaginedSplats } from '../../lib/splatImagined';
 import type { Stand } from '../../lib/meshStand';
 import { LIVE_STAND } from '../../lib/trackPlayer';
 import { useObjectTracks } from '../../lib/useObjectTracks';
@@ -31,6 +32,8 @@ export interface ScanScene {
   kind: 'splat' | 'mesh';
   /** The splat is the trained one, whose Live draws the present as splats (``SplatView``'s ``present``). */
   trained: boolean;
+  /** The trained splat's imagined part, drawn with it under its badge (no switch on the stage); null without one. */
+  imagined: ImaginedSplats | null;
   url: string;
   bounds: { min: [number, number, number]; max: [number, number, number] } | null;
   label: string;
@@ -67,12 +70,13 @@ export function bestScene(
   const mesh = scene.mesh && typeof scene.mesh === 'object' ? (scene.mesh as SceneMesh) : null;
   if (splat?.trained) {
     const psnr = splat.training?.psnr_db ? `, ${splat.training.psnr_db.toFixed(1)} dB` : '';
-    return { kind: 'splat', trained: true, url: file(splat.trained), bounds: splat.bounds, label: `trained splat, ${(splat.splats ?? 0).toLocaleString()} splats${psnr}` };
+    const imagined = imaginedSplats(splat, file);
+    return { kind: 'splat', trained: true, imagined, url: file(splat.trained), bounds: splat.bounds, label: `trained splat, ${(splat.splats ?? 0).toLocaleString()} splats${psnr}` };
   }
   if (mesh?.file) {
-    return { kind: 'mesh', trained: false, url: file(mesh.file), bounds: mesh.bounds, label: meshCaption(mesh) };
+    return { kind: 'mesh', trained: false, imagined: null, url: file(mesh.file), bounds: mesh.bounds, label: meshCaption(mesh) };
   }
-  if (splat?.lidar) return { kind: 'splat', trained: false, url: file(splat.lidar), bounds: splat.bounds, label: pointsCaption(splat) };
+  if (splat?.lidar) return { kind: 'splat', trained: false, imagined: null, url: file(splat.lidar), bounds: splat.bounds, label: pointsCaption(splat) };
   return null;
 }
 
@@ -216,7 +220,7 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
         {loaded.scene.kind === 'mesh' ? (
           <MeshView {...view} frames={loaded.frames} pictures={loaded.pictures} stand={stand} trail={!live} imagined={{ moment: momentId, layer: loaded.imagined, onMade: readImagined }} />
         ) : (
-          <SplatView {...view} present={loaded.scene.trained} />
+          <SplatView {...view} present={loaded.scene.trained} imagined={loaded.scene.imagined} imaginedSwitch={false} />
         )}
       </Suspense>
       <div className="scan-stage__bar">
