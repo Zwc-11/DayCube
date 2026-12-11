@@ -252,75 +252,183 @@ def test_the_benchmark_paints_each_setting_into_its_own_folder(tiny: Path, hub: 
     assert refused.returncode != 0 and "rcm4" in refused.stderr + refused.stdout
 
 
-# Run in the painter's environment: paint.py's own main, with the pipeline made to run out of card memory once, before
-# any step (``first``) or after the first (``later``), and model offload recorded instead of done (it needs a card).
-OUT_OF_MEMORY = """
+# Run in the painter's environment: paint.py's own main with, as the test's plan asks, a pretend card (its free, total
+# and allocated bytes; the budget it is held to is recorded), the pipeline out of card memory once before any step
+# (``first``) or after the first (``later``), the decode out of card memory once, and model offload recorded instead of
+# done (it needs a card). Each decode records whether it was in tiles and where the network's weights were.
+PRETEND = """
+import json
 import sys
+
 import torch
 from diffusers import WanVACEPipeline
 
 sys.path.insert(0, sys.argv[1])
 import paint
 
-when, real, tries, offloads = sys.argv[2], WanVACEPipeline.__call__, [], []
+plan, seen, pipes = json.loads(sys.argv[2]), {"tries": 0, "offloads": 0, "holds": [], "decodes": []}, []
+real_call, real_load, real_decode = WanVACEPipeline.__call__, paint.load_painter, paint.decode
+short = torch.OutOfMemoryError("CUDA out of memory (made up by a test)")
 
 
-def short_of_memory(self, *args, **kwargs):
-    tries.append(1)
-    if len(tries) == 1 and when == "first":
-        raise torch.OutOfMemoryError("CUDA out of memory (made up by a test)")
-    if len(tries) == 1 and when == "later":
+class PretendCard:
+    def free(self):
+        return plan["card"]["free"]
+
+    def total(self):
+        return plan["card"]["total"]
+
+    def allocated(self):
+        return plan["card"]["allocated"]
+
+    def hold(self, budget):
+        seen["holds"].append(budget)
+
+    def clear(self):
+        pass
+
+
+def load(*args):
+    pipes.append(real_load(*args))
+    return pipes[-1]
+
+
+def call(self, *args, **kwargs):
+    seen["tries"] += 1
+    if seen["tries"] == 1 and plan.get("short") == "first":
+        raise short
+    if seen["tries"] == 1 and plan.get("short") == "later":
         told = kwargs["callback_on_step_end"]
 
         def then_short(pipe, step, timestep, values):
             told(pipe, step, timestep, values)
-            raise torch.OutOfMemoryError("CUDA out of memory (made up by a test)")
+            raise short
 
         kwargs["callback_on_step_end"] = then_short
-    return real(self, *args, **kwargs)
+    return real_call(self, *args, **kwargs)
 
 
-WanVACEPipeline.__call__ = short_of_memory
-paint.offload = lambda pipe: offloads.append(1)
+def decode(processor, vae, latents, skip):
+    network = str(next(pipes[0][0].transformer.parameters()).device)
+    seen["decodes"].append({"tiles": vae.use_tiling, "network": network})
+    if plan.get("decode_short") and len(seen["decodes"]) == 1:
+        raise short
+    return real_decode(processor, vae, latents, skip)
+
+
+def offload(pipe):
+    seen["offloads"] += 1
+
+
+WanVACEPipeline.__call__ = call
+paint.load_painter, paint.decode, paint.offload = load, decode, offload
+if plan.get("card"):
+    paint.card = PretendCard
 try:
     paint.main(sys.argv[3:])
 finally:
-    print(len(tries), len(offloads))
+    print(json.dumps(seen))
 """
+GB = 10**9
+ROOMY = {"free": 2 * GB, "total": 3 * GB, "allocated": 0}  # a budget of 1.5 GB holds the tiny painting and its decode
+SMALL = {"free": int(0.9 * GB), "total": 3 * GB, "allocated": 0}  # 0.4 GB: under the VAE's 0.43 GB at 192 x 112
 
 
-def run_short_of_memory(when: str, *args: object, hub: Path) -> subprocess.CompletedProcess[str]:
+def pretend(plan: dict[str, Any], *args: object, hub: Path) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
     assert PYTHON is not None
     environment = {**os.environ, "HF_HOME": str(hub), "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
-    command = [str(PYTHON), "-c", OUT_OF_MEMORY, str(PAINT.parent), when, *map(str, args)]
-    return subprocess.run(command, env=environment, capture_output=True, text=True, timeout=RUN_S)
+    command = [str(PYTHON), "-c", PRETEND, str(PAINT.parent), json.dumps(plan), *map(str, args)]
+    done = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=RUN_S)
+    return done, json.loads(done.stdout.strip().splitlines()[-1])
 
 
-def test_out_of_card_memory_before_the_first_step_paints_again_offloaded(tiny: Path, hub: Path, tmp_path: Path) -> None:
+def test_the_card_is_held_below_its_free_memory_and_the_network_is_let_go_before_the_decode(
+    tiny: Path, hub: Path, tmp_path: Path
+) -> None:
+    folder = tmp_path / "roomy"
+    make_request(folder, sampler=RCM)
+    done, seen = pretend({"card": ROOMY}, folder, tiny, hub=hub)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert seen["holds"] == [ROOMY["free"] - 0.5 * GB]  # CARD_MARGIN_GB under the free memory, before anything loads
+    assert seen["decodes"] == [{"tiles": False, "network": "meta"}] and seen["offloads"] == 0
+    run_json = json.loads((folder / "run.json").read_text())
+    assert (run_json["card_budget_gb"], run_json["offload"], run_json["decode"], run_json["retries"]) == (
+        1.5,
+        False,
+        "whole",
+        [],
+    )
+    assert run_json["need_gb"]["coding"] == pytest.approx(19_880 * SIZE[0] * SIZE[1] / GB, abs=0.01)
+
+
+def test_a_card_too_small_for_both_offloads_and_decodes_in_tiles_from_the_start(
+    tiny: Path, hub: Path, tmp_path: Path
+) -> None:
+    folder = tmp_path / "small"
+    mask = make_request(folder, sampler=RCM)
+    done, seen = pretend({"card": SMALL}, folder, tiny, hub=hub)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert seen["offloads"] == 1 and seen["decodes"] == [{"tiles": True, "network": "meta"}]
+    run_json = json.loads((folder / "run.json").read_text())
+    assert run_json["offload"] is True and "over the card's budget" in run_json["offload_reason"]
+    assert run_json["decode"] == "tiles" and run_json["retries"] == []
+    assert np.array_equal(np.load(folder / "painted.npy")[~mask], np.load(folder / "src.npy")[~mask])
+
+
+def test_tiles_are_chosen_when_what_is_left_after_the_network_cannot_hold_the_decode(
+    tiny: Path, hub: Path, tmp_path: Path
+) -> None:
+    folder = tmp_path / "crowded"
+    make_request(folder, sampler=RCM)
+    done, seen = pretend({"card": {**ROOMY, "allocated": int(1.2 * GB)}}, folder, tiny, hub=hub)  # 0.3 GB left
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert seen["offloads"] == 0 and seen["decodes"] == [{"tiles": True, "network": "meta"}]
+    run_json = json.loads((folder / "run.json").read_text())
+    assert run_json["decode"] == "tiles" and "left" in run_json["decode_reason"]
+
+
+@pytest.mark.parametrize(("when", "where"), [("first", "before the first step"), ("later", "after step 1")])
+def test_out_of_card_memory_in_the_painting_starts_again_offloaded_and_paints_the_same(
+    when: str, where: str, tiny: Path, hub: Path, tmp_path: Path
+) -> None:
     short, plain = tmp_path / "short", tmp_path / "plain"
     mask = make_request(short, sampler=RCM)
     make_request(plain, sampler=RCM)
-    done = run_short_of_memory("first", short, tiny, hub=hub)
+    done, seen = pretend({"card": ROOMY, "short": when}, short, tiny, hub=hub)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert done.stdout.strip().splitlines()[-1] == "2 1"  # two tries of the pipeline, one offload between them
+    assert (seen["tries"], seen["offloads"]) == (2, 1)  # two tries of the pipeline, one offload between them
     run_json = json.loads((short / "run.json").read_text())
-    assert run_json["offload"] is True and run_json["offload_reason"] == "out of card memory before the first step"
+    assert run_json["offload"] is True and run_json["offload_reason"] == f"out of card memory {where}"
+    assert run_json["retries"] == [{"phase": "paint", "where": where, "then": "model offload, from the start"}]
     lines = (short / "progress.txt").read_text().splitlines()
-    retry = lines.index("out of card memory before the first step: again, with model offload")
-    assert lines[retry - 1].startswith("encode") and lines[retry + 1].startswith("encode") and lines[-1] == "done"
-    # The second try is a painting from the start: the same sampler, the same noise, the same pixels as one never stopped.
+    again = lines.index(f"out of card memory {where}: from the start again, with model offload")
+    assert lines[again + 1].startswith("encode") and lines[-1] == "done"
+    assert lines[again + 2 :].count("step 1/2") == 1 and "step_s" in run_json
+    # The second try paints from the start: the same sampler, the same noise, the same pixels as one never stopped.
     run(plain, tiny, hub=hub)
     assert np.array_equal(np.load(short / "painted.npy"), np.load(plain / "painted.npy"))
     assert np.array_equal(np.load(short / "painted.npy")[~mask], np.load(short / "src.npy")[~mask])
 
 
-def test_out_of_card_memory_after_a_step_fails_without_a_second_try(tiny: Path, hub: Path, tmp_path: Path) -> None:
+def test_out_of_card_memory_in_the_decode_decodes_again_in_tiles(tiny: Path, hub: Path, tmp_path: Path) -> None:
+    folder = tmp_path / "decode"
+    make_request(folder, sampler=RCM)
+    done, seen = pretend({"card": ROOMY, "decode_short": True}, folder, tiny, hub=hub)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert seen["decodes"] == [{"tiles": False, "network": "meta"}, {"tiles": True, "network": "meta"}]
+    run_json = json.loads((folder / "run.json").read_text())
+    assert run_json["decode"] == "tiles" and run_json["retries"] == [
+        {"phase": "decode", "where": "whole frames", "then": "tiles"}
+    ]
+    assert "out of card memory in the decode: in tiles" in (folder / "progress.txt").read_text().splitlines()
+
+
+def test_out_of_card_memory_when_offloaded_already_fails(tiny: Path, hub: Path, tmp_path: Path) -> None:
     folder = tmp_path / "late"
     make_request(folder, sampler=RCM)
-    done = run_short_of_memory("later", folder, tiny, hub=hub)
-    assert done.returncode != 0 and done.stdout.strip().splitlines()[-1] == "1 0"
+    done, seen = pretend({"card": SMALL, "short": "later"}, folder, tiny, hub=hub)
+    assert done.returncode != 0 and (seen["tries"], seen["offloads"]) == (1, 1)
     assert "OutOfMemoryError" in (folder / "error.txt").read_text() and not (folder / "run.json").exists()
-    assert "step 1/2" in (folder / "progress.txt").read_text().splitlines()
 
 
 def test_the_lift_takes_what_a_painting_leaves(painted: tuple[Path, np.ndarray]) -> None:

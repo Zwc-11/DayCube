@@ -116,13 +116,27 @@ SIGMA_MAX = 80.0
 MID_T = (1.5, 1.4, 1.0)
 TIME_SCALE = 1000  # the network is given the rectified-flow time t in [0, 1] as 1000 t, as Wan's own sampler does
 
-# What the painter holds on the card while it paints, past its weights (``card_need``): the VACE hints (one per VACE
+# What the painter holds on the card while it paints, past its weights (``needs``): the VACE hints (one per VACE
 # layer, kept from the first block to the last) with the hidden and control states, and the widest step of a block,
 # its feed-forward's two activations. Attention runs in a fused kernel whose memory grows with the tokens, not their
 # square. Each is tokens x width x the element size.
 HELD_STATES = 2  # the hidden states and the control states, beside the hints
 FFN_ACTIVATIONS = 2  # the feed-forward's first projection and its GELU, alive at once
 WORK_ROOM = 1.25  # what the caching allocator keeps beyond what is live: a quarter more, for fragmentation
+
+# The card's memory. On Windows the driver's system-memory fallback lets an allocation past the card's physical memory
+# spill into the computer's memory and run many times slower instead of failing: on the first RTX 5070 run a painting
+# peaked at 12.50 GB with 11.51 GB free, and the old settings' steps slowed from 46 s to 652 s. So PyTorch's allocator
+# is held to the memory free when the painter starts, less ``CARD_MARGIN_GB`` (``Card.hold``): past that an allocation
+# raises out-of-memory, which the painter answers (model offload, tiles), in every phase.
+CARD_MARGIN_GB = 0.5  # not measured, a round half gigabyte: what the process takes outside PyTorch's allocator after
+# the start (kernels the libraries load at first use, cuBLAS and cuDNN handles) and what the desktop may add meanwhile
+# The VAE's working memory to encode or decode the clip at w x h, a pixel of the frame at a time: calibrated on that run.
+# rcm4 at 832 x 480 peaked at 12.50 GB with the network and the VAE on the card (4.31 + 0.25 GB): 7.94 GB left, 19,880
+# bytes a pixel. At 640 x 368 the rate predicts 9.24 GB where the run peaked at 8.88 GB (4% high). Which of the encode
+# and the decode set the peak is not known; the encoder mirrors the decoder's channels at each resolution, so both are
+# taken at this rate.
+VAE_BYTES_PER_PIXEL = 19_880
 
 # The benchmark's settings, each applied over the request's (docs/imagined-server.md, "The benchmark"). ``legacy`` and
 # ``rcm4`` are ``ingest.imagined.request``'s LEGACY and default (a test checks they agree). ``rcm4-640`` paints at
@@ -151,11 +165,12 @@ def prompt_cache() -> Path:
     return Path(constants.HF_HOME) / PROMPTS
 
 
-def read_prompt(model: Path, prompt: str, notes: dict[str, Any]) -> tuple[Any, Any]:
+def read_prompt(model: Path, prompt: str, notes: dict[str, Any], room: int | None = None) -> tuple[Any, Any]:
     """The prompt and the negative prompt as the text model reads them (embeddings, float32, on the processor). The
     text model is several times the size of the painter, so it is alone on the card (whole if it fits, else fed
-    through a layer at a time) and then let go. What it made of a prompt is kept by a hash of the prompt and the model,
-    so a prompt is read once for every request after it."""
+    through a layer at a time) and then let go. ``room`` is the card's budget in bytes (``Card``), None without a card.
+    What it made of a prompt is kept by a hash of the prompt and the model, so a prompt is read once for every request
+    after it."""
     import torch
     from diffusers import WanVACEPipeline
 
@@ -171,12 +186,8 @@ def read_prompt(model: Path, prompt: str, notes: dict[str, Any]) -> tuple[Any, A
     size = sum(p.numel() * p.element_size() for p in words.text_encoder.parameters())
     notes["text_model_gb"] = round(size / 1e9, 2)
     if cuda:
-        free = torch.cuda.mem_get_info()[0]
-        whole = free > size * TEXT_ROOM
-        notes["text_model"], notes["card_free_gb_at_start"] = (
-            "whole on the card" if whole else "a layer at a time",
-            round(free / 1e9, 2),
-        )
+        whole = room is not None and room > size * TEXT_ROOM
+        notes["text_model"] = "whole on the card" if whole else "a layer at a time"
         if whole:
             words.to("cuda")
         else:
@@ -415,15 +426,70 @@ def tokens(pipe: Any, frames: int, width: int, height: int) -> int:
     return ((frames - 1) // temporal + 1) * (height // (spatial * ph)) * (width // (spatial * pw))
 
 
-def card_need(transformer: Any, vae: Any, count: int) -> int:
-    """Bytes the painter needs on the card with no model offload: both models' weights as they are held, and the
-    working memory of a pass over ``count`` tokens (``HELD_STATES``, ``FFN_ACTIVATIONS``, ``WORK_ROOM``)."""
-    weights = sum(p.numel() * p.element_size() for model in (transformer, vae) for p in model.parameters())
-    config, size = transformer.config, transformer.dtype.itemsize
-    width = config.num_attention_heads * config.attention_head_dim
-    held = (len(config.vace_layers) + HELD_STATES) * count * width * size
+def weight_bytes(model: Any) -> int:
+    """Bytes of ``model``'s weights as they are held (some of diffusers' Wan modules stay in float32)."""
+    return sum(p.numel() * p.element_size() for p in model.parameters())
+
+
+def needs(pipe: Any, vae: Any, frames: int, width: int, height: int, guided: bool) -> dict[str, int]:
+    """Bytes the painting needs on the card, by part (``network`` and ``vae`` weights; a network ``pass`` over its
+    tokens: ``HELD_STATES``, ``FFN_ACTIVATIONS``, ``WORK_ROOM``, and with guidance the conditional prediction kept
+    through the unconditional pass; the VAE's ``coding``, ``VAE_BYTES_PER_PIXEL``), and by phase plan: ``whole`` (the
+    network and the VAE on the card through the encoding and the steps), ``offloaded`` (each on the card only while it
+    works) and ``decode`` (the VAE alone: the network is let go first)."""
+    config = pipe.transformer.config
+    count, size = tokens(pipe, frames, width, height), pipe.transformer.dtype.itemsize
+    width_ = config.num_attention_heads * config.attention_head_dim
+    held = (len(config.vace_layers) + HELD_STATES) * count * width_ * size
     widest = FFN_ACTIVATIONS * count * config.ffn_dim * size
-    return int(weights + (held + widest) * WORK_ROOM)
+    latent = config.in_channels * count * math.prod(config.patch_size) * 4  # one prediction, float32
+    network, coder = weight_bytes(pipe.transformer), weight_bytes(vae)
+    work = int((held + widest) * WORK_ROOM) + (latent if guided else 0)
+    coding = VAE_BYTES_PER_PIXEL * width * height
+    return {
+        "network": network, "vae": coder, "pass": work, "coding": coding,
+        "whole": network + coder + max(work, coding), "offloaded": max(coder + coding, network + work),
+        "decode": coder + coding,
+    }  # fmt: skip
+
+
+class Card:
+    """The graphics card as the painter plans with it (``torch.cuda``); ``card`` gives one where there is a card, and
+    the tests stand a pretend one in its place."""
+
+    def free(self) -> int:
+        import torch
+
+        return torch.cuda.mem_get_info()[0]
+
+    def total(self) -> int:
+        import torch
+
+        return torch.cuda.mem_get_info()[1]
+
+    def allocated(self) -> int:
+        import torch
+
+        return torch.cuda.memory_allocated()
+
+    def hold(self, budget: int) -> None:
+        """No more than ``budget`` bytes for PyTorch's allocator: past it an allocation raises out-of-memory."""
+        import torch
+
+        torch.cuda.set_per_process_memory_fraction(budget / self.total())
+
+    def clear(self) -> None:
+        import torch
+
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def card() -> Card | None:
+    """The card the painter runs on, or None on the processor."""
+    import torch
+
+    return Card() if torch.cuda.is_available() else None
 
 
 def offload(pipe: Any) -> None:
@@ -437,21 +503,26 @@ def offload(pipe: Any) -> None:
     pipe.enable_model_cpu_offload()
 
 
-def place(pipe: Any, vae: Any, count: int, notes: dict[str, Any]) -> bool:
-    """Put the painter where it runs, and say whether it is offloaded: on a card, whole when the free memory at the
-    start holds ``card_need``, else offloaded (the free and needed memory, and the reason, go into ``notes``); on the
-    processor, as it is."""
-    import torch
+def let_go(pipe: Any) -> None:
+    """The network off the card for good (its weights onto the meta device, which holds none), and the pipeline's
+    offload hooks removed: the decoder has the card without relying on the pipeline's last reference going."""
+    pipe.remove_all_hooks()
+    pipe.transformer.to("meta")
+    gc.collect()
 
-    if not torch.cuda.is_available():
-        return False
-    free, need = torch.cuda.mem_get_info()[0], card_need(pipe.transformer, vae, count)
-    notes["card_free_gb"], notes["card_need_gb"] = round(free / 1e9, 2), round(need / 1e9, 2)
-    if free < need:
-        notes["offload_reason"] = "the card's free memory at the start is under the painter's need"
+
+def place(pipe: Any, vae: Any, device: str, plan: dict[str, int], budget: int | None, notes: dict[str, Any]) -> bool:
+    """Put the painter where it runs and say whether it is offloaded: whole when the ``budget`` holds ``plan``'s
+    ``whole``, else offloaded; the VAE in tiles from the start when even its own part does not fit (``notes`` gets the
+    reasons). Without a card (``budget`` None), as it is."""
+    if budget is not None and plan["whole"] > budget:
+        notes["offload_reason"] = f"the painting's need, {plan['whole'] / 1e9:.2f} GB, is over the card's budget"
         offload(pipe)
+        if plan["decode"] > budget:
+            vae.enable_tiling()
+            notes["decode"], notes["decode_reason"] = "tiles", "the VAE's need is over the card's budget"
         return True
-    pipe.to("cuda")
+    pipe.to(device)
     return False
 
 
@@ -548,15 +619,27 @@ def paint(request: Path, model_name: str, out: Path | None = None, changes: Mapp
     times: dict[str, float] = {}
     notes: dict[str, Any] = {}
 
+    gpu = card()
+    budget = None
+    if gpu:  # held below the free memory before anything is on the card (``CARD_MARGIN_GB``)
+        free, total = gpu.free(), gpu.total()
+        budget = free - int(CARD_MARGIN_GB * 1e9)
+        gpu.hold(budget)
+        notes["card_total_gb"], notes["card_free_gb"] = round(total / 1e9, 2), round(free / 1e9, 2)
+        notes["card_budget_gb"] = round(budget / 1e9, 2)
+
     t = time.time()
     say(out, "prompt")
-    said, unsaid = read_prompt(model, settings["prompt"], notes)
+    said, unsaid = read_prompt(model, settings["prompt"], notes, budget)
     times["prompt_s"] = round(time.time() - t, 1)
 
     t = time.time()
     say(out, "load")
     pipe, vae = load_painter(model, settings)
-    offloaded = place(pipe, vae, tokens(pipe, n, width, height), notes)
+    guided = settings["guidance"] > 1.0
+    plan = needs(pipe, vae, n, width, height, guided)
+    notes["need_gb"] = {key: round(value / 1e9, 2) for key, value in plan.items()}
+    offloaded = place(pipe, vae, device, plan, budget, notes)
     times["load_s"] = round(time.time() - t, 1)
     if cuda:
         torch.cuda.reset_peak_memory_stats()
@@ -573,6 +656,7 @@ def paint(request: Path, model_name: str, out: Path | None = None, changes: Mapp
         height // pipe.vae_scale_factor_spatial, width // pipe.vae_scale_factor_spatial,
     )  # fmt: skip
     ticks: list[float] = []
+    retries: list[dict[str, str]] = []
 
     def tick(_pipe: Any, step: int, _timestep: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
         ticks.append(time.time())
@@ -580,14 +664,14 @@ def paint(request: Path, model_name: str, out: Path | None = None, changes: Mapp
         return kwargs
 
     def attempt(pipe: Any) -> Any:
-        """One painting from the start: an rCM sampler of its own (its generator's first draw is the start's)."""
+        """One painting from the start: an rCM sampler of its own (its generator's first draw is the start's), the
+        pipeline's noise from the same seed: a second try paints what the first would have."""
         say(out, f"encode {n} frames at {width}x{height}")  # VACE's context is made first, inside the pipeline
         latents = None
         if settings["sampler"] == "rcm":
             pipe.scheduler = RcmSampler(settings["sigma_max"], torch.Generator().manual_seed(settings["seed"]))
             pipe.scheduler.set_timesteps(steps)
             latents = pipe.scheduler.start(shape)
-        guided = settings["guidance"] > 1.0
         return pipe(
             video=video, mask=holes, reference_images=reference, latents=latents,
             prompt_embeds=said.to(device, dtype), negative_prompt_embeds=unsaid.to(device, dtype) if guided else None,
@@ -596,20 +680,21 @@ def paint(request: Path, model_name: str, out: Path | None = None, changes: Mapp
         ).frames  # fmt: skip
 
     t = time.time()
-    try:
-        painted_latents = attempt(pipe)
-    except torch.OutOfMemoryError:
-        # ``card_need`` leaves out what VACE's encoding of the view needs beside the network: out of memory before the
-        # first step, the painter is offloaded and painted once more; after it, or offloaded already, it fails.
-        if offloaded or ticks:
-            raise
-        say(out, "out of card memory before the first step: again, with model offload")
-        offload(pipe)
-        offloaded = True
-        notes["offload_reason"] = "out of card memory before the first step"
-        if cuda:
-            torch.cuda.reset_peak_memory_stats()
-        painted_latents = attempt(pipe)
+    painted_latents = None
+    while painted_latents is None:
+        try:
+            painted_latents = attempt(pipe)
+        except torch.OutOfMemoryError:
+            if offloaded:  # offloaded already: nothing smaller to try
+                raise
+        if painted_latents is None:  # out of the handler: the failed try's tensors are let go with its traceback
+            where = f"after step {len(ticks)}" if ticks else "before the first step"
+            say(out, f"out of card memory {where}: from the start again, with model offload")
+            retries.append({"phase": "paint", "where": where, "then": "model offload, from the start"})
+            notes["offload_reason"] = f"out of card memory {where}"
+            ticks.clear()
+            offload(pipe)
+            offloaded = True
     times["paint_s"] = round(time.time() - t, 1)
     if len(ticks) > 1:
         times["step_s"] = round((ticks[-1] - ticks[0]) / (len(ticks) - 1), 2)
@@ -617,23 +702,36 @@ def paint(request: Path, model_name: str, out: Path | None = None, changes: Mapp
     config = pipe.transformer.config
     kernel = attention_kernel(device, dtype, config.num_attention_heads, config.attention_head_dim)
     processor = pipe.video_processor
-    del pipe  # the network is done: the card is the decoder's
-    gc.collect()
-    if cuda:
-        torch.cuda.empty_cache()
+    let_go(pipe)  # the network is done: the card is the decoder's
+    del pipe
+    if gpu:
+        gpu.clear()
 
     say(out, "decode")
     t = time.time()
     vae.to(device)
-    try:
-        frames_out = decode(processor, vae, painted_latents, len(reference or []))
-    except torch.OutOfMemoryError:  # not enough card memory for whole frames: in tiles
-        gc.collect()
-        torch.cuda.empty_cache()
-        vae.enable_tiling()
-        notes["decoded"] = "in tiles"
-        say(out, "out of card memory; decoding in tiles")
-        frames_out = decode(processor, vae, painted_latents, len(reference or []))
+    if gpu and not vae.use_tiling:
+        room = budget - gpu.allocated()
+        notes["card_allocated_gb_before_decode"] = round(gpu.allocated() / 1e9, 2)
+        if plan["coding"] > room:
+            vae.enable_tiling()
+            notes["decode"] = "tiles"
+            notes["decode_reason"] = f"the decode's {plan['coding'] / 1e9:.2f} GB is over the {room / 1e9:.2f} GB left"
+    frames_out = None
+    while frames_out is None:
+        try:
+            frames_out = decode(processor, vae, painted_latents, len(reference or []))
+        except torch.OutOfMemoryError:
+            if vae.use_tiling:  # in tiles already: nothing smaller to try
+                raise
+        if frames_out is None:
+            say(out, "out of card memory in the decode: in tiles")
+            retries.append({"phase": "decode", "where": "whole frames", "then": "tiles"})
+            notes["decode"], notes["decode_reason"] = "tiles", "out of card memory decoding whole frames"
+            if gpu:
+                gpu.clear()
+            vae.enable_tiling()
+    notes.setdefault("decode", "whole")
     times["decode_s"] = round(time.time() - t, 1)
     generated = to_view((np.clip(frames_out, 0, 1) * 255).round().astype(np.uint8), real.shape[1:3])
     assert generated.shape == real.shape, f"the model answered {generated.shape}, asked for {real.shape}"
@@ -652,9 +750,10 @@ def paint(request: Path, model_name: str, out: Path | None = None, changes: Mapp
         "model": model_name, "prompt": settings["prompt"], "frames": n, "size": [width, height],
         "view": [real.shape[2], real.shape[1]], "fps": settings["fps"], **chosen, "seed": settings["seed"],
         "reference": reference is not None, "painted_share": round(share, 3), **times, **notes,
-        "clip_s": round(n / settings["fps"], 2), "offload": offloaded, "sdpa": kernel,
+        "clip_s": round(n / settings["fps"], 2), "offload": offloaded, "retries": retries, "sdpa": kernel,
         "device": torch.cuda.get_device_name(0) if cuda else "cpu",
         "peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2) if cuda else None,
+        "peak_reserved_gb": round(torch.cuda.max_memory_reserved() / 1e9, 2) if cuda else None,
         "torch": torch.__version__, "diffusers": diffusers.__version__, "seconds": round(time.time() - began, 1),
     }  # fmt: skip
     (out / "run.json").write_text(json.dumps(run, indent=1, ensure_ascii=False), encoding="utf-8")

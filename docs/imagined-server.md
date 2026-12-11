@@ -2,8 +2,8 @@
 
 A dropped video's scan is the world the camera saw. A diffusion model can paint what it did not: the walls beyond
 the last frame, the ground behind the camera. That is slow: about 20 minutes on the owner's RTX 5070 with the settings
-measured so far (30 guided steps, request 67); the default since request 79 (rCM, 4 network passes) is derived to paint
-in about a minute, with loading and decoding on top, and is not measured yet ("What it costs", below). So it runs
+measured so far (30 guided steps, request 67); the default since request 79 (rCM, 4 network passes) painted a real walk
+in 129 s on that card (2026-12-10), with loading and decoding on top ("What it costs", below). So it runs
 after the world is built, in the background, before the world's training, and what it makes never replaces a real
 frame: it is kept apart, with the badge "Imagined N% of this view". What the person sees of it is in [imagined.md](imagined.md); the scan it
 starts from is in [splat.md](splat.md#a-plain-video-as-a-scan).
@@ -32,31 +32,57 @@ network passes a step), the model on the card only while it works (model offload
 The prompt is read once: its embeddings are kept (below), so a later painting skips the 92.4 s and the text model
 (several times the painter's size) is not loaded again.
 
-**The fast painter (rCM, the default since request 79): not measured.** The speed and the quality of the rCM path are
-not known until the owner's PC runs the benchmark (below): nothing on this page was run on a GPU by the change that
-wrote it. What can be said from the numbers above: a network pass over the clip's 32,760 tokens is about half of a
-guided step, some 14.5 s, and rCM paints in 4 passes where the old settings took 60, so the painting itself would be
-about 60 s instead of 914.5 s; loading (with rCM's base weights read after VACE's) and decoding (now in bfloat16) are
-not estimated. Whether VACE's blocks, trained beside the original base, steer rCM's base well enough is the
-benchmark's question too (`paint.py`'s docstring, "The painter" below).
+**The first run of the fast painter** (the benchmark below, on the owner's RTX 5070: 12,227 MiB, Windows, torch
+2.9.1+cu128, attention `efficient_attention`; a real walk, 43% painted). It is the build before the memory fixes below:
 
-**Card memory, derived** (`paint.card_need`; the painter is whole on the card when the free memory at its start holds
-this, else offloaded as before):
+| setting | painted at | paint | a step | decode | all | peak | |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| rcm4 | 832 x 480 | 129.3 s | 19.2 s | 218.2 s | 385.9 s | 12.50 GB | past the 11.51 GB free: spilled |
+| rcm2 | 832 x 480 | 78.4 s | 17.9 s | 203.5 s | 295.8 s | 12.51 GB | spilled |
+| rcm4-640 | 640 x 368 | 116.4 s | 22.2 s | 14.4 s | 144.1 s | 8.88 GB | |
+| legacy | 832 x 480 | stopped after 5 of 30 steps (38 min) | 46, 70, 100, 482, 652 s | | | | spilled |
+
+On Windows the driver's system-memory fallback lets an allocation past the card's physical memory spill into the
+computer's memory instead of failing: nothing raised out-of-memory, the work slowed many times over (the decodes at
+832 x 480 took 15 times the one at 640 x 368, the old settings' steps 14 times their first). Two causes: the plan
+counted the network's pass and not the VAE's encoding and decoding of the clip, and the steps of the old settings
+grew slower while nothing in their loop grows (UniPC keeps two latent-sized predictions, guidance one more, 8.4 MB
+each): the memory over the card is what the driver pages. The quality of these paintings is not scored (a real walk
+has no truth); the simulated walk is.
+
+**Card memory, now** (`paint.needs`, `paint.Card`). PyTorch's allocator is held to the memory free when the painter
+starts less `CARD_MARGIN_GB` = 0.5 GB (`torch.cuda.set_per_process_memory_fraction`; the margin, not measured, for what
+the process takes outside the allocator after the start, the libraries' kernels and handles, and what the desktop may
+add): past it an allocation raises out-of-memory in every phase instead of spilling. The plan, in bytes from the
+model's sizes and shapes:
 
 | | 832 x 480 (32,760 tokens) | 640 x 368 (19,320 tokens) |
 | --- | --- | --- |
 | the transformer, bfloat16: 2.154 billion weights (rCM's base 1.419, VACE's 0.735) | 4.31 GB | 4.31 GB |
 | the VAE, bfloat16 (127 million weights) | 0.25 GB | 0.25 GB |
-| a pass: 15 VACE hints with the hidden and control states, and the feed-forward's two activations, plus a quarter | 3.61 GB | 2.13 GB |
-| need | about 8.2 GB | about 6.7 GB |
+| a pass: 15 VACE hints with the hidden and control states, the feed-forward's two activations, plus a quarter; with guidance, the conditional prediction kept through the second pass (8.4 MB) | 3.61 GB | 2.13 GB |
+| the VAE's encoding or decoding of the clip: `VAE_BYTES_PER_PIXEL` 19,880 bytes a pixel of the frame, calibrated on rcm4's 12.50 GB peak at 832 x 480 less the two models' weights (7.94 GB); it predicts 9.24 GB for rcm4-640, which peaked at 8.88 GB | 7.94 GB | 4.68 GB |
+| whole: both models and the larger of a pass and the coding | 12.50 GB | 9.24 GB |
+| offloaded: each model with its own work, one at a time | 8.19 GB | 6.43 GB |
+| decode: the VAE and its coding, the network let go first | 8.19 GB | 4.94 GB |
 
-The depth models are closed before the painter starts (below), so on the 12 GB card the default runs without offload;
-the network is let go before decoding, so the decoder has the card to itself.
+With the 11.51 GB free of that run the budget is 11.01 GB. So every setting at 832 x 480 (legacy, rcm4, rcm2) is
+offloaded and peaks at about 8.19 GB, decoding whole frames; every setting at 640 x 368 runs whole and peaks at about
+9.24 GB. Model offload moves the network onto the card once, at its first pass, and it stays there through the steps:
+a few seconds, not a cost per step. Before the decode the network is moved off the card for good (`let_go`: its
+weights onto the meta device, the pipeline's hooks removed), whatever else still refers to the pipeline; the decode is
+in tiles when the coding is over what is left of the budget, or when the VAE's own part is over it from the start.
 
-**Not measured here.** The hand-off of the card, the real cost of a drop that stops a painting and the Linux or
-Windows CUDA environments are from the pieces' own sizes and the numbers above. Every painting writes what it
-measured (`run.json`: seconds a phase, `peak_gb`, `offload`, the attention kernel `sdpa`), so the first runs will give
-the numbers (`vault/logs/imagined.jsonl`, below).
+**Out of card memory, in any phase** (`run.json` `retries`): during the encoding or the steps, the painting starts again
+from the beginning with model offload (the same sampler, seed and noise: the same pixels); during the decode, it
+decodes again in tiles. Offloaded or in tiles already, it fails. `run.json` has `card_total_gb`, `card_free_gb`,
+`card_budget_gb`, `need_gb` (the plan above), `offload` and `offload_reason`, `decode` (`whole` or `tiles`) and
+`decode_reason`, `card_allocated_gb_before_decode`, `peak_gb` and `peak_reserved_gb`.
+
+**Not measured here.** The plan's coding rate rests on one run; the margin is not measured; nothing on this page after
+that run was run on a GPU. The hand-off of the card, the real cost of a drop that stops a painting and the Linux CUDA
+environment are from the pieces' own sizes and the numbers above. Every painting writes what it measured, so the next
+runs give the numbers (`vault/logs/imagined.jsonl`, below).
 
 ## When a scan is painted
 
@@ -78,8 +104,8 @@ queued (no pack, no GPU) or kept no views ([splat.md](splat.md#painted-views-in-
 the painter's own failure or a stall (below), ends its job `failed` and the training runs next, without painted views
 (`tests/test_imagined_job.py`). A painting that gives
 way to a dropped video is queued again at its own rank, so it still runs before its moment's training; the painter's card
-memory (9.35 GB measured at the peak with the old settings and model offload; about 8.2 GB derived for the default without
-offload, not measured) does not fit beside Brush's anyway.
+memory (9.35 GB measured at the peak with the old settings and model offload; about 8.2 GB derived for the default at
+832 x 480, which now runs offloaded, `needs`) does not fit beside Brush's anyway.
 
 An imagine job is a job like any other (`GET /jobs/{id}`): `kind` and `stage` are `imagine`, `date` and `moment` are the
 scan's, `preempted` counts how many times it gave way to a video, `message` is "Imagining what the video did not
@@ -151,10 +177,8 @@ A pack, as `services/poses` is: its own `pyproject.toml` and `uv.lock`, installe
 - **`paint.py REQUEST MODEL`.** The text model is read alone and let go; its embeddings are kept in
   `HF_HOME/daycube-prompts` by a hash of the prompt, the negative prompt and the model. The painter (and, for `rcm`, rCM's
   base weights over VACE's) and the VAE are loaded in bfloat16; they go on the card whole when the free memory at that
-  moment holds `card_need` (above), else with model offload as before. `card_need` leaves out what VACE's encoding of
-  the view needs inside the pipeline while the network is on the card, so a painting that runs out of card memory before
-  its first step is painted once more from the start with model offload (the same sampler, the same noise); after a
-  step, or offloaded already, it fails. The VACE context is built by diffusers' `WanVACEPipeline` as always (the sampler
+  moment holds the plan's `whole` (above), else with model offload; a painting that runs out of card memory is
+  recovered as "What it costs" says. The VACE context is built by diffusers' `WanVACEPipeline` as always (the sampler
   is handed to it in the shape of a scheduler). The latents are saved
   (`latents.pt`) before decoding, so a failure in decoding keeps the painting; the network is let go, and the VAE
   decodes in bfloat16, again in tiles on running out of card memory; real pixels are put back exactly (the model's are
@@ -165,8 +189,8 @@ A pack, as `services/poses` is: its own `pyproject.toml` and `uv.lock`, installe
   `prompt`, `load`, `encode N frames at WxH` (VACE's encoding of the view, then the first step), `step k/N` as each
   step ends, `decode`, `done` (and, before a second try, the reason for it). `run.json` has the settings (`sampler`,
   `steps`, `guidance`, `sigma_max` or `shift`, `size`, the view's size, `frames`, `seed`), the seconds of each phase
-  (`prompt_s`, `load_s`, `paint_s`, `step_s`, `decode_s`), `peak_gb`, `offload` and `offload_reason`, `card_free_gb`
-  and `card_need_gb`, `sdpa` (the kernel PyTorch's attention dispatcher picks for the painter's attention), `torch`,
+  (`prompt_s`, `load_s`, `paint_s`, `step_s`, `decode_s`), the card's plan and what happened ("What it costs"), `sdpa`
+  (the kernel PyTorch's attention dispatcher picks for the painter's attention), `torch`,
   `diffusers` and `device` (the GPU's name). The settings come from `request.json`, none from constants in the file.
   It never downloads: `MODEL` is a folder, or an id already in `HF_HOME`.
 - **`paint.py --fetch MODEL_ID`.** Downloads the model into `HF_HOME`, then the rCM weights beside it (below): what the
@@ -279,12 +303,16 @@ a checkpoint in rCM's layout converts into every base name and no other, and one
 name; the converted network gives the reference network's output within 1e-4 (VACE's hints scaled to 0), and not with
 the patch embedding's axes swapped; the sampler's times, the network's times and every state equal the reference loop's
 for 1, 2 and 4 steps. `tests/test_painter.py` paints with both samplers, at a smaller size, without the rCM weights and
-through `--bench`; it reads every phase's line in `progress.txt`; and, with the pipeline made to run out of card memory
-once, it paints again offloaded before the first step (the same pixels as a painting never stopped) and fails after it. `tests/test_eval_imagined.py` scores fictional paintings whose errors are known.
+through `--bench`; it reads every phase's line in `progress.txt`; and, with a pretend card (its free and allocated
+memory) and the pipeline or the decode made to run out of card memory once: the allocator held under the free memory,
+the network off the card at the decode, offload and tiles chosen for a small card, tiles for a crowded one, a painting
+that ran out of memory before or after its first step painted again offloaded (the same pixels as one never stopped), a
+decode that ran out done again in tiles, and a painting offloaded already failing. `tests/test_eval_imagined.py` scores fictional paintings whose errors are known.
 
 ## One card, and a video that is dropped
 
-The painter needs about 8.2 GB at the default 832 x 480 without offload (derived, `card_need`, not measured; the old
+The painter needs about 8.2 GB at the default 832 x 480, offloaded (derived, `needs`; it peaked at 12.5 GB whole on the
+owner's card, which is why it is offloaded now; the old
 settings peaked at 9.35 GB with offload, measured) and the warm depth models about 3 GB of a 12 GB card, too close to
 share, so they take turns (`imagined.job.imagine`):
 
