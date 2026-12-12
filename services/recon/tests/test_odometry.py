@@ -128,3 +128,45 @@ def test_estimate_ground_y_recovers_flat_road_plane() -> None:
     est = estimate_ground_y(depth, np.zeros((h, w), dtype=bool), hfov, np.eye(4))
     assert est is not None
     assert abs(est - true_ground_y) < 0.05
+
+
+def test_bad_pnp_holds_pose_and_flags_degraded_tracking() -> None:
+    """When feature matches are severely corrupted during motion, odometry holds pose and sets tracking_ok=False."""
+    h, w = 80, 120
+    rng = np.random.default_rng(123)
+    uv0 = np.column_stack([rng.uniform(10, w - 10, 30), rng.uniform(10, h - 10, 30)])
+    # Scrambled matches produce huge reprojection errors so PnP must reject and hold pose.
+    uv1 = np.column_stack([rng.uniform(10, w - 10, 30), rng.uniform(10, h - 10, 30)])
+    ys, xs = np.mgrid[0:h, 0:w].astype(np.float64)
+    rgb = np.stack([((xs * 3) % 255), ((ys * 4) % 255), np.full((h, w), 140)], axis=-1).astype(np.uint8)
+    depth = np.full((h, w), 10.0, dtype=np.float32)
+    no_dyn = np.zeros((h, w), dtype=bool)
+
+    vo = VisualOdometry(backend=_SyntheticBackend([uv0, uv1]))
+    u0 = vo.step(rgb, depth, no_dyn, hfov_deg=75.0, media_time_s=0.0)
+    assert u0.tracking_ok is True
+    u1 = vo.step(rgb, depth, no_dyn, hfov_deg=75.0, media_time_s=0.1)
+    assert u1.reset is False
+    assert u1.tracking_ok is False
+    assert u1.pose_quality == 0.0
+    np.testing.assert_allclose(u1.c2w_gl[:3, 3], [0.0, 0.0, 0.0], atol=1e-6)
+
+
+def test_residual_motion_mask_catches_unsegmented_mover() -> None:
+    """Unmasked moving object in a stationary scene is caught by residual motion without flagging static background."""
+    h, w = 80, 120
+    rng = np.random.default_rng(9)
+    static_pts = np.column_stack([rng.uniform(4, 30, 24), rng.uniform(4, 30, 24)])
+    vo = VisualOdometry(backend=_SyntheticBackend([static_pts, static_pts + 0.1]))
+    rgb0 = np.full((h, w, 3), 90, dtype=np.uint8)
+    rgb1 = rgb0.copy()
+    rgb1[36:56, 60:84] = (235, 235, 235)  # unmasked bright mover entering static scene
+    depth = np.full((h, w), 9.0, dtype=np.float32)
+    no_dyn = np.zeros((h, w), dtype=bool)
+
+    vo.step(rgb0, depth, no_dyn, hfov_deg=75.0, media_time_s=0.0)
+    u1 = vo.step(rgb1, depth, no_dyn, hfov_deg=75.0, media_time_s=0.1)
+    assert u1.tracking_ok is True
+    assert u1.residual_motion_mask is not None
+    assert int(u1.residual_motion_mask[40:52, 64:80].sum()) > 100
+    assert int(u1.residual_motion_mask[0:25, 0:40].sum()) == 0

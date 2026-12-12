@@ -5,6 +5,13 @@
 import * as THREE from "/three/three.module.js";
 import { buildLoftedAutomotiveGeometry } from "./actors.js";
 import { BEV_UPSERT_BYTES, DYNAMIC_PT_BYTES, UPSERT_BYTES, rolloutEgoPose, scrollBevRgba } from "./world-protocol.js";
+import {
+  DEFAULT_HISTORY_MAX_BYTES,
+  buildPhotographicGeometry,
+  carveHistorySlotAgainstLive,
+  createHistoryPolicy,
+  rebuildValidatedIndices,
+} from "./world-history.js";
 
 const ASPHALT_VERT = /* glsl */ `
 varying vec3 vWorldPos;
@@ -89,6 +96,8 @@ uniform float uOpacity;
 uniform float uNightTint;
 uniform float uBraking;
 uniform float uMaskOnly;
+uniform float uLayerMode;
+uniform float uSlotKind; // 0 = live observed, 1 = past history fill, 2 = buffered +0.5s fill
 
 varying vec2 vUv;
 varying vec3 vWorldPos;
@@ -104,13 +113,36 @@ void main() {
   if (fade <= 0.01) discard;
 
   // Soft vignette fade on frame borders so projected 3D photographic street keyframes blend cleanly.
-  float edgeX = smoothstep(0.0, 0.045, vUv.x) * smoothstep(0.0, 0.045, 1.0 - vUv.x);
-  float edgeY = smoothstep(0.0, 0.05, vUv.y) * smoothstep(0.0, 0.04, 1.0 - vUv.y);
+  float edgeX = smoothstep(0.0, 0.035, vUv.x) * smoothstep(0.0, 0.035, 1.0 - vUv.x);
+  float edgeY = smoothstep(0.0, 0.04, vUv.y) * smoothstep(0.0, 0.035, 1.0 - vUv.y);
   float borderA = edgeX * edgeY;
   if (borderA <= 0.02) discard;
 
   vec3 texRgb = texture2D(uMap, vUv).rgb;
   vec3 col = texRgb;
+
+  // Explicit layer inspection modes: 1 = observed, 2 = filled highlight, 3 = unknown gap map.
+  if (uLayerMode > 1.5 && uLayerMode < 2.5) {
+    if (uSlotKind < 0.5) {
+      float luma = dot(col, vec3(0.299, 0.587, 0.114));
+      col = vec3(luma * 0.28);
+    } else if (uSlotKind < 1.5) {
+      col = mix(col, vec3(0.20, 0.85, 1.0), 0.28);
+    } else {
+      col = mix(col, vec3(0.22, 1.0, 0.58), 0.35);
+    }
+    gl_FragColor = vec4(col, borderA * fade);
+    #include <colorspace_fragment>
+    return;
+  }
+  if (uLayerMode > 2.5) {
+    // Unknown inspection: covered static evidence renders muted cool grey so uncovered voids stand out clearly.
+    vec3 tagCol = uSlotKind < 0.5 ? vec3(0.24, 0.30, 0.36) : (uSlotKind < 1.5 ? vec3(0.18, 0.42, 0.48) : vec3(0.18, 0.46, 0.30));
+    gl_FragColor = vec4(tagCol, 1.0);
+    #include <colorspace_fragment>
+    return;
+  }
+
   if (uNightTint > 0.01) {
     // Preserve sharp photographic detail (windows, crosswalks, trees, curbs) in moody Tesla night lighting.
     float luma = dot(col, vec3(0.299, 0.587, 0.114));
@@ -413,32 +445,41 @@ function createRadialGlowCanvas(stops) {
 }
 
 /**
- * 5-slot GPU ring buffer of world-locked photographic 3D street frustum meshes.
- * Slot 0 always holds the live current-frame static-masked depth mesh textured with the full-res video frame;
- * Slots 1..4 snapshot persistent world-space keyframes as ego drives, replacing coarse confetti surfels.
+ * Validated, byte-bounded GPU ring buffer of world-locked photographic 3D frustum meshes (configurable 1/3/5/8 slots)
+ * plus optional +500 ms buffered gap-fill slots.
+ * - Slot 0 always holds the primary target-time static-masked depth mesh (live observed priority via depth offset).
+ * - Historical slots 1..7 store pose-verified, sharpness-gated keyframes continuously free-space carved against live depth
+ *   so stale sky walls and missed moving objects are erased rather than lingering.
+ * - Buffered slots (kind 2) render strictly behind observed + past history to fill remaining gaps without overwriting past pixels.
  */
-function createPhotographicFrustumRing(slotCount = 5, horizonHex = 0x07070c) {
+function createPhotographicFrustumRing(initialSlots = 5, horizonHex = 0x07070c, maxBytes = DEFAULT_HISTORY_MAX_BYTES) {
   const group = new THREE.Group();
-  const maxCols = 196;
-  const maxRows = 128;
-  const maxVerts = maxCols * maxRows;
-  const maxIndices = (maxCols - 1) * (maxRows - 1) * 6;
-  const texW = 480;
-  const texH = 224;
+  const maxPoolSlots = 8;
+  const maxBufferedSlots = 2;
+  const maxVerts = 200 * 200; // Covers both landscape (192x108) and portrait (144x192) without truncation!
+  const maxIndices = 199 * 199 * 6;
+  const maxTexLongSide = 448;
+
+  const policy = createHistoryPolicy({
+    maxSlots: initialSlots,
+    maxBytes,
+    maxRenderHistory: 3,
+  });
 
   const sharedUniforms = {
     uEgoPos: new THREE.Vector3(),
     uEgoFwd: new THREE.Vector2(0, -1),
     uHorizonColor: new THREE.Color(horizonHex),
     uBraking: { value: 0.0 },
-    uNightTint: { value: 0.62 },
+    uNightTint: { value: 0.55 },
     uMaskOnly: { value: 0.0 },
+    uLayerMode: { value: 0.0 },
   };
 
-  const slots = Array.from({ length: slotCount }, (_, idx) => {
+  function createGpuSlot(slotId, slotKind) {
     const canvas = document.createElement("canvas");
-    canvas.width = texW;
-    canvas.height = texH;
+    canvas.width = 448;
+    canvas.height = 252;
     const ctx = canvas.getContext("2d", { alpha: false });
     const tex = new THREE.CanvasTexture(canvas);
     tex.colorSpace = THREE.SRGBColorSpace;
@@ -449,6 +490,7 @@ function createPhotographicFrustumRing(slotCount = 5, horizonHex = 0x07070c) {
     const positions = new Float32Array(maxVerts * 3);
     const uvs = new Float32Array(maxVerts * 2);
     const indices = new Uint32Array(maxIndices);
+    const validMask = new Uint8Array(maxVerts);
     const geo = new THREE.BufferGeometry();
     const posAttr = new THREE.BufferAttribute(positions, 3).setUsage(THREE.DynamicDrawUsage);
     const uvAttr = new THREE.BufferAttribute(uvs, 2).setUsage(THREE.DynamicDrawUsage);
@@ -458,6 +500,8 @@ function createPhotographicFrustumRing(slotCount = 5, horizonHex = 0x07070c) {
     geo.setIndex(idxAttr);
     geo.setDrawRange(0, 0);
 
+    const isLive = slotKind === 0;
+    const isBufferedFill = slotKind === 2;
     const mat = new THREE.ShaderMaterial({
       vertexShader: FRUSTUM_VERT,
       fragmentShader: FRUSTUM_FRAG,
@@ -467,29 +511,38 @@ function createPhotographicFrustumRing(slotCount = 5, horizonHex = 0x07070c) {
         uEgoFwd: { value: sharedUniforms.uEgoFwd },
         uHorizonColor: { value: sharedUniforms.uHorizonColor },
         uMaxDist: { value: 48.0 },
-        uOpacity: { value: idx === 0 ? 0.98 : 0.88 },
+        uOpacity: { value: isLive ? 0.99 : isBufferedFill ? 0.94 : 0.94 },
         uNightTint: sharedUniforms.uNightTint,
         uBraking: sharedUniforms.uBraking,
         uMaskOnly: sharedUniforms.uMaskOnly,
+        uLayerMode: sharedUniforms.uLayerMode,
+        uSlotKind: { value: slotKind },
       },
       transparent: true,
       depthWrite: true,
       depthTest: true,
+      polygonOffset: isLive || isBufferedFill,
+      polygonOffsetFactor: isLive ? -1.0 : isBufferedFill ? 1.5 : 0.0,
+      polygonOffsetUnits: isLive ? -1.0 : isBufferedFill ? 2.0 : 0.0,
       side: THREE.DoubleSide,
     });
     const mesh = new THREE.Mesh(geo, mat);
     mesh.frustumCulled = false;
     mesh.visible = false;
-    mesh.renderOrder = idx === 0 ? 1 : 0;
+    mesh.renderOrder = isLive ? 3 : isBufferedFill ? 1 : 2;
     group.add(mesh);
 
     return {
+      slotId,
+      slotKind,
       canvas,
       ctx,
       tex,
       positions,
       uvs,
       indices,
+      validMask,
+      cmCopy: null,
       geo,
       posAttr,
       uvAttr,
@@ -497,164 +550,341 @@ function createPhotographicFrustumRing(slotCount = 5, horizonHex = 0x07070c) {
       mat,
       mesh,
       active: false,
-      poseX: 0,
-      poseZ: 0,
-      poseYaw: 0,
       cols: 0,
       rows: 0,
+      srcW: 0,
+      c2w: null,
+      hfovDeg: 75,
+      byteSize: 0,
+      triangleCount: 0,
+      rejectedStretched: 0,
+      validVertexCount: 0,
     };
-  });
+  }
 
-  let nextKeySlot = 1;
-  let lastKeyX = 1e9;
-  let lastKeyZ = 1e9;
-  let lastKeyYaw = 0;
+  const slots = Array.from({ length: maxPoolSlots }, (_, idx) => createGpuSlot(idx, idx === 0 ? 0 : 1));
+  const fillSlots = Array.from({ length: maxBufferedSlots }, (_, idx) => createGpuSlot(100 + idx, 2));
+
   let hasAny = false;
+  let inspectLayer = "composite"; // "composite" | "observed" | "filled" | "unknown"
+  let lastLiveStats = {
+    triangleCount: 0,
+    rejectedStretched: 0,
+    validVertexCount: 0,
+    activeRenderedHistory: 0,
+    activeBufferedFill: 0,
+    lastCarvedVertices: 0,
+    coverageFraction: 0,
+    stretchFraction: 0,
+  };
 
-  function writeSlot(slot, meshMeta, cm, colorSource) {
-    const w = Math.min(meshMeta.width, maxCols);
-    const h = Math.min(meshMeta.height, maxRows);
-    if (w < 4 || h < 4 || cm.length < meshMeta.width * meshMeta.height) return false;
-    const c2w = meshMeta.c2w; // 12 floats row-major [r00,r01,r02,tx, r10,r11,r12,ty, r20,r21,r22,tz]
-    const r00 = c2w[0], r01 = c2w[1], r02 = c2w[2], tx = c2w[3];
-    const r10 = c2w[4], r11 = c2w[5], r12 = c2w[6], ty = c2w[7];
-    const r20 = c2w[8], r21 = c2w[9], r22 = c2w[10], tz = c2w[11];
+  function fitTexSize(colorSource) {
+    const sw = Math.max(32, colorSource.videoWidth || colorSource.width || 448);
+    const sh = Math.max(32, colorSource.videoHeight || colorSource.height || 252);
+    const scale = Math.min(1, maxTexLongSide / Math.max(sw, sh));
+    return [Math.max(32, Math.round(sw * scale)), Math.max(32, Math.round(sh * scale))];
+  }
 
-    const focal = w / (2 * Math.tan(THREE.MathUtils.degToRad((meshMeta.hfov_deg || 75) / 2)));
-    const cx = (w - 1) * 0.5;
-    const cy = (h - 1) * 0.5;
+  function clearGpuSlot(slot) {
+    slot.active = false;
+    slot.mesh.visible = false;
+    slot.geo.setDrawRange(0, 0);
+    slot.cmCopy = null;
+    slot.c2w = null;
+    slot.byteSize = 0;
+    slot.triangleCount = 0;
+    slot.validVertexCount = 0;
+  }
+
+  function writeSlot(slot, meshMeta, cm, colorSource, keepDepthCopy = false) {
     const srcW = meshMeta.width;
-    const pos = slot.positions;
-    const uvs = slot.uvs;
-    const idx = slot.indices;
-    const uvDirty = slot.cols !== w || slot.rows !== h;
+    const srcH = meshMeta.height;
+    if (srcW < 4 || srcH < 4 || cm.length < srcW * srcH || srcW * srcH > maxVerts) return null;
+    const uvDirty = slot.cols !== srcW || slot.rows !== srcH;
+    const built = buildPhotographicGeometry(
+      cm,
+      srcW,
+      srcH,
+      srcW,
+      meshMeta.c2w,
+      meshMeta.hfov_deg || 75,
+      slot.positions,
+      slot.uvs,
+      slot.indices,
+      slot.validMask,
+      { uvDirty },
+    );
 
-    // Back-project static pixels straight into world space via c2w_gl; invalid/masked pixels carry z=0.
-    for (let y = 0; y < h; y++) {
-      const rowOff = y * srcW;
-      for (let x = 0; x < w; x++) {
-        const i = y * w + x;
-        const z = cm[rowOff + x] * 0.01;
-        if (z > 0.05) {
-          const px = ((x - cx) * z) / focal;
-          const py = ((cy - y) * z) / focal;
-          const pz = -z;
-          pos[i * 3] = r00 * px + r01 * py + r02 * pz + tx;
-          pos[i * 3 + 1] = r10 * px + r11 * py + r12 * pz + ty;
-          pos[i * 3 + 2] = r20 * px + r21 * py + r22 * pz + tz;
-        } else {
-          pos[i * 3] = 0;
-          pos[i * 3 + 1] = -999;
-          pos[i * 3 + 2] = 0;
-        }
-        if (uvDirty) {
-          uvs[i * 2] = (x + 0.5) / w;
-          uvs[i * 2 + 1] = 1 - (y + 0.5) / h;
-        }
-      }
+    const [tw, th] = fitTexSize(colorSource);
+    if (slot.canvas.width !== tw || slot.canvas.height !== th) {
+      slot.canvas.width = tw;
+      slot.canvas.height = th;
+      slot.tex.dispose();
+      slot.tex = new THREE.CanvasTexture(slot.canvas);
+      slot.tex.colorSpace = THREE.SRGBColorSpace;
+      slot.tex.minFilter = THREE.LinearFilter;
+      slot.tex.magFilter = THREE.LinearFilter;
+      slot.tex.generateMipmaps = false;
+      slot.mat.uniforms.uMap.value = slot.tex;
     }
-
-    let cursor = 0;
-    function tri(a, b, c) {
-      const za = cm[Math.floor(a / w) * srcW + (a % w)] * 0.01;
-      const zb = cm[Math.floor(b / w) * srcW + (b % w)] * 0.01;
-      const zc = cm[Math.floor(c / w) * srcW + (c % w)] * 0.01;
-      const near = Math.min(za, zb, zc);
-      if (near <= 0.05) return;
-      const far = Math.max(za, zb, zc);
-      // Tear triangles strictly at depth jumps so poles/trees/curbs never rubber-stretch across voids.
-      if (far - near <= Math.max(0.45, near * 0.14)) {
-        idx[cursor++] = a;
-        idx[cursor++] = b;
-        idx[cursor++] = c;
-      }
-    }
-    for (let y = 1; y < h; y++) {
-      for (let x = 1; x < w; x++) {
-        const i = y * w + x;
-        tri(i - w - 1, i - 1, i);
-        tri(i - w - 1, i, i - w);
-      }
-    }
-
-    slot.cols = w;
-    slot.rows = h;
-    slot.ctx.drawImage(colorSource, 0, 0, texW, texH);
+    slot.ctx.drawImage(colorSource, 0, 0, tw, th);
     slot.tex.needsUpdate = true;
+
+    slot.cols = srcW;
+    slot.rows = srcH;
+    slot.srcW = srcW;
+    slot.c2w = meshMeta.c2w.slice();
+    slot.hfovDeg = meshMeta.hfov_deg || 75;
+    slot.cmCopy = keepDepthCopy ? new Uint16Array(cm) : null;
     slot.posAttr.needsUpdate = true;
     if (uvDirty) slot.uvAttr.needsUpdate = true;
     slot.idxAttr.needsUpdate = true;
-    slot.geo.setDrawRange(0, cursor);
-    slot.active = cursor > 0;
-    slot.mesh.visible = slot.active;
-    slot.poseX = tx;
-    slot.poseZ = tz;
-    slot.poseYaw = Math.atan2(r02, r22);
-    return slot.active;
+    slot.geo.setDrawRange(0, built.indexCount);
+    slot.active = built.indexCount > 0;
+    slot.triangleCount = built.triangleCount;
+    slot.rejectedStretched = built.rejectedStretched;
+    slot.validVertexCount = built.validVertexCount;
+    // Account for RGBA GPU texture + active position/UV/index/depth CPU+GPU footprint.
+    slot.byteSize = tw * th * 4 + srcW * srcH * 24 + built.indexCount * 4 + (keepDepthCopy ? cm.byteLength : 0);
+    return built;
   }
 
-  function update(meshMeta, cm, colorSource) {
-    const ok = writeSlot(slots[0], meshMeta, cm, colorSource);
-    if (!ok) return false;
-    hasAny = true;
-
-    // Live-only mode (slotCount === 1) skips persistent uncarved slots so stale sky walls never block driving.
-    if (slotCount <= 1) return true;
-
-    const tx = meshMeta.c2w[3];
-    const tz = meshMeta.c2w[11];
-    const yaw = Math.atan2(meshMeta.c2w[2], meshMeta.c2w[10]);
-    const distMoved = Math.hypot(tx - lastKeyX, tz - lastKeyZ);
-    const yawDiff = Math.abs(Math.atan2(Math.sin(yaw - lastKeyYaw), Math.cos(yaw - lastKeyYaw)));
-    if (distMoved >= 2.4 || yawDiff >= 0.18) {
-      writeSlot(slots[nextKeySlot], meshMeta, cm, colorSource);
-      nextKeySlot = 1 + (nextKeySlot % (slotCount - 1));
-      lastKeyX = tx;
-      lastKeyZ = tz;
-      lastKeyYaw = yaw;
-    }
-
-    // Evict stale world keyframes that are far behind the ego car (> 28 m).
-    const fx = -meshMeta.c2w[2];
-    const fz = -meshMeta.c2w[10];
-    for (let s = 1; s < slotCount; s++) {
+  function applyVisibility(selectedHistoryIds = null) {
+    const observedOnlyLayer = inspectLayer === "observed";
+    slots[0].mesh.visible = slots[0].active;
+    const renderSet = selectedHistoryIds ? new Set(selectedHistoryIds) : null;
+    let renderedHistory = 0;
+    for (let s = 1; s < maxPoolSlots; s++) {
       const slot = slots[s];
-      if (!slot.active) continue;
-      const along = (slot.poseX - tx) * fx + (slot.poseZ - tz) * fz;
-      const d = Math.hypot(slot.poseX - tx, slot.poseZ - tz);
-      if (d > 42 || along < -26) {
-        slot.active = false;
-        slot.mesh.visible = false;
-        slot.geo.setDrawRange(0, 0);
+      const show = !observedOnlyLayer && slot.active && (!renderSet || renderSet.has(s));
+      slot.mesh.visible = show;
+      if (show) renderedHistory++;
+    }
+    let renderedFill = 0;
+    for (const fSlot of fillSlots) {
+      const show = !observedOnlyLayer && fSlot.active;
+      fSlot.mesh.visible = show;
+      if (show) renderedFill++;
+    }
+    lastLiveStats.activeRenderedHistory = renderedHistory;
+    lastLiveStats.activeBufferedFill = renderedFill;
+  }
+
+  function update(meshMeta, cm, colorSource, frameMeta = null) {
+    const built = writeSlot(slots[0], meshMeta, cm, colorSource, false);
+    if (!built) return false;
+    hasAny = slots[0].active;
+
+    const totalGrid = Math.max(1, meshMeta.width * meshMeta.height);
+    const totalTriCand = Math.max(1, built.triangleCount + built.rejectedStretched);
+    lastLiveStats.triangleCount = built.triangleCount;
+    lastLiveStats.rejectedStretched = built.rejectedStretched;
+    lastLiveStats.validVertexCount = built.validVertexCount;
+    lastLiveStats.coverageFraction = Number((built.validVertexCount / totalGrid).toFixed(4));
+    lastLiveStats.stretchFraction = Number((built.rejectedStretched / totalTriCand).toFixed(4));
+
+    const trackingOk = frameMeta?.ego?.tracking_ok !== false;
+    const poseQuality = frameMeta?.ego?.pose_quality ?? 1.0;
+    const mediaTimeS = frameMeta?.media_time_s ?? meshMeta.media_time_s ?? 0;
+
+    // 1. Live free-space depth-contradiction carving on all stored historical keyframes.
+    let carvedThisFrame = 0;
+    if (trackingOk && policy.getMaxSlots() > 1) {
+      for (let s = 1; s < maxPoolSlots; s++) {
+        const slot = slots[s];
+        if (!slot.active || !slot.cmCopy || !slot.c2w) continue;
+        const carved = carveHistorySlotAgainstLive(
+          slot.positions,
+          slot.validMask,
+          slot.cols * slot.rows,
+          cm,
+          meshMeta.width,
+          meshMeta.height,
+          meshMeta.c2w,
+          meshMeta.hfov_deg || 75,
+        );
+        if (carved.carvedCount > 0) {
+          carvedThisFrame += carved.carvedCount;
+          policy.recordCarving(s, carved.carvedCount, carved.remainingValid);
+          const rebuilt = rebuildValidatedIndices(
+            slot.positions,
+            slot.cmCopy,
+            slot.validMask,
+            slot.cols,
+            slot.rows,
+            slot.srcW,
+            slot.c2w,
+            slot.hfovDeg,
+            slot.indices,
+          );
+          slot.idxAttr.needsUpdate = true;
+          slot.geo.setDrawRange(0, rebuilt.indexCount);
+          slot.triangleCount = rebuilt.triangleCount;
+          slot.validVertexCount = carved.remainingValid;
+          if (rebuilt.indexCount === 0) clearGpuSlot(slot);
+        }
       }
     }
-    return true;
+    lastLiveStats.lastCarvedVertices = carvedThisFrame;
+
+    // 2. Evict expired, behind-ego, heavily carved, or over-budget historical slots.
+    const evictedIds = policy.enforceBounds(meshMeta.c2w, mediaTimeS, slots[0].byteSize);
+    for (const id of evictedIds) {
+      if (id >= 1 && id < maxPoolSlots) clearGpuSlot(slots[id]);
+    }
+
+    // 3. Admit new keyframe only when pose quality, sharpness, and parallax checks pass.
+    const candidate = {
+      sessionId: meshMeta.session_id ?? frameMeta?.session_id ?? "local",
+      generation: meshMeta.generation ?? frameMeta?.generation ?? 1,
+      seq: meshMeta.seq ?? frameMeta?.seq ?? 0,
+      sourceFrameId: frameMeta?.source_frame_id ?? 0,
+      mediaTimeS,
+      c2w: meshMeta.c2w,
+      trackingOk,
+      poseQuality,
+      sharpness: meshMeta.sharpness ?? 2.0,
+      motionState: frameMeta?.ego?.motion_state ?? "moving",
+    };
+    const decision = policy.shouldAdmitKeyframe(candidate);
+    if (decision.admit) {
+      // Find first inactive pool slot 1..maxPoolSlots-1 (or evict lowest-utility slot if full).
+      let targetSlotIdx = -1;
+      for (let s = 1; s < maxPoolSlots; s++) {
+        if (!slots[s].active) {
+          targetSlotIdx = s;
+          break;
+        }
+      }
+      if (targetSlotIdx === -1) {
+        const currentEntries = policy.getEntries();
+        if (currentEntries.length > 0) {
+          currentEntries.sort((a, b) => a.mediaTimeS - b.mediaTimeS);
+          targetSlotIdx = currentEntries[0].slotId;
+        } else {
+          targetSlotIdx = 1;
+        }
+      }
+      if (targetSlotIdx >= 1 && targetSlotIdx < maxPoolSlots) {
+        const histBuilt = writeSlot(slots[targetSlotIdx], meshMeta, cm, colorSource, true);
+        if (histBuilt && slots[targetSlotIdx].active) {
+          policy.recordAdmitted(targetSlotIdx, candidate, {
+            byteSize: slots[targetSlotIdx].byteSize,
+            initialVertices: histBuilt.validVertexCount,
+          });
+          const postEvicted = policy.enforceBounds(meshMeta.c2w, mediaTimeS, slots[0].byteSize);
+          for (const id of postEvicted) {
+            if (id >= 1 && id < maxPoolSlots) clearGpuSlot(slots[id]);
+          }
+        }
+      }
+    }
+
+    // 4. Select top-K historical slots to render for this camera pose.
+    const selected = policy.selectRenderSlots(meshMeta.c2w, mediaTimeS);
+    applyVisibility(selected);
+    return hasAny;
+  }
+
+  /** Populate optional +500 ms buffered future static gap-fill slots (always drawn strictly behind observed + past). */
+  function setBufferedFillEntries(entries, primaryC2w, primaryCm, primaryMeta) {
+    for (const fSlot of fillSlots) clearGpuSlot(fSlot);
+    if (!Array.isArray(entries) || entries.length === 0) {
+      applyVisibility(primaryC2w ? policy.selectRenderSlots(primaryC2w, primaryMeta?.media_time_s ?? 0) : null);
+      return;
+    }
+    const count = Math.min(entries.length, fillSlots.length);
+    for (let i = 0; i < count; i++) {
+      const e = entries[i];
+      if (!e || !e.meshMeta || !e.meshCm || !e.colorCanvas) continue;
+      const built = writeSlot(fillSlots[i], e.meshMeta, e.meshCm, e.colorCanvas, true);
+      if (built && fillSlots[i].active && primaryC2w && primaryCm && primaryMeta) {
+        // Carve any future static geometry contradicted by the primary target-time depth view.
+        const carved = carveHistorySlotAgainstLive(
+          fillSlots[i].positions,
+          fillSlots[i].validMask,
+          fillSlots[i].cols * fillSlots[i].rows,
+          primaryCm,
+          primaryMeta.width,
+          primaryMeta.height,
+          primaryC2w,
+          primaryMeta.hfov_deg || 75,
+        );
+        if (carved.carvedCount > 0) {
+          const rebuilt = rebuildValidatedIndices(
+            fillSlots[i].positions,
+            fillSlots[i].cmCopy,
+            fillSlots[i].validMask,
+            fillSlots[i].cols,
+            fillSlots[i].rows,
+            fillSlots[i].srcW,
+            fillSlots[i].c2w,
+            fillSlots[i].hfovDeg,
+            fillSlots[i].indices,
+          );
+          fillSlots[i].idxAttr.needsUpdate = true;
+          fillSlots[i].geo.setDrawRange(0, rebuilt.indexCount);
+          if (rebuilt.indexCount === 0) clearGpuSlot(fillSlots[i]);
+        }
+      }
+    }
+    applyVisibility(primaryC2w ? policy.selectRenderSlots(primaryC2w, primaryMeta?.media_time_s ?? 0) : null);
+  }
+
+  function setMaxSlots(n) {
+    const evicted = policy.setMaxSlots(n);
+    for (const id of evicted) {
+      if (id >= 1 && id < maxPoolSlots) clearGpuSlot(slots[id]);
+    }
+    if (policy.getMaxSlots() <= 1) {
+      for (let s = 1; s < maxPoolSlots; s++) clearGpuSlot(slots[s]);
+    }
+    applyVisibility(slots[0].c2w ? policy.selectRenderSlots(slots[0].c2w, 0) : null);
+  }
+
+  function setInspectLayer(layer) {
+    inspectLayer = layer || "composite";
+    sharedUniforms.uLayerMode.value =
+      inspectLayer === "observed" ? 1.0 : inspectLayer === "filled" ? 2.0 : inspectLayer === "unknown" ? 3.0 : 0.0;
+    applyVisibility(slots[0].c2w ? policy.selectRenderSlots(slots[0].c2w, 0) : null);
   }
 
   function clear() {
     hasAny = false;
-    nextKeySlot = 1;
-    lastKeyX = 1e9;
-    lastKeyZ = 1e9;
-    lastKeyYaw = 0;
-    for (const slot of slots) {
-      slot.active = false;
-      slot.mesh.visible = false;
-      slot.geo.setDrawRange(0, 0);
-    }
+    policy.reset(null);
+    for (const slot of slots) clearGpuSlot(slot);
+    for (const fSlot of fillSlots) clearGpuSlot(fSlot);
+    lastLiveStats.activeRenderedHistory = 0;
+    lastLiveStats.activeBufferedFill = 0;
+  }
+
+  function getStats() {
+    let fillBytes = 0;
+    for (const f of fillSlots) fillBytes += f.byteSize;
+    const pStats = policy.getStats(slots[0].byteSize + fillBytes);
+    return {
+      ...pStats,
+      ...lastLiveStats,
+      inspectLayer,
+    };
   }
 
   return {
     group,
     sharedUniforms,
     update,
+    setBufferedFillEntries,
+    setMaxSlots,
+    getMaxSlots: () => policy.getMaxSlots(),
+    setInspectLayer,
+    getStats,
     clear,
     hasActive: () => hasAny,
     setVisible(show) {
       group.visible = show;
     },
     dispose() {
-      for (const slot of slots) {
+      for (const slot of [...slots, ...fillSlots]) {
         slot.tex.dispose();
         slot.geo.dispose();
         slot.mat.dispose();
@@ -1095,9 +1325,11 @@ export function createWorldLayer({
   let hasDiffusionBev = false;
   let showDiffusionBev = true;
   let observedOnlyMode = false;
+  let currentSceneType = "street"; // "street" | "indoor" | "general"
+  let currentInspectLayer = "composite";
 
-  // 1C. Live photographic textured 3D roadside frustum (crisp buildings/trees/barriers, zero stale sky walls).
-  const photoRing = createPhotographicFrustumRing(1, horizonHex);
+  // 1C. Validated multi-slot photographic 3D frustum history (default 5 slots, free-space carved & byte-bounded).
+  const photoRing = createPhotographicFrustumRing(5, horizonHex, DEFAULT_HISTORY_MAX_BYTES);
   group.add(photoRing.group);
 
   // 2. Rolling 3D structural surfel pool (shown in Observed-Only inspection & VACE mask capture, hidden when
@@ -1199,8 +1431,17 @@ export function createWorldLayer({
 
   function syncStructureVisibility() {
     const usePhoto = !observedOnlyMode && photoRing.hasActive();
+    const streetEnv = currentSceneType === "street";
+    const unknownInspect = currentInspectLayer === "unknown";
     photoRing.setVisible(usePhoto);
     surfelMesh.visible = !usePhoto;
+    // Use the road grid & procedural night asphalt only in street scenes (and hide procedural backdrops in unknown-gap inspect).
+    bevMesh.visible = streetEnv && !unknownInspect;
+    asphaltMesh.visible = !observedOnlyMode && streetEnv && !unknownInspect;
+    const night = observedOnlyMode || unknownInspect ? 0.0 : streetEnv ? 0.52 : currentSceneType === "indoor" ? 0.08 : 0.22;
+    bevMat.uniforms.uNightTint.value = observedOnlyMode ? 0.0 : 0.64;
+    surfelMat.uniforms.uNightTint.value = observedOnlyMode ? 0.0 : streetEnv ? 0.68 : 0.15;
+    photoRing.sharedUniforms.uNightTint.value = night;
   }
 
   function resizeBevIfNeeded(size, cellM) {
@@ -1276,14 +1517,35 @@ export function createWorldLayer({
     syncStructureVisibility();
   }
 
-  function updateLiveMesh(meshMeta, cm, colorSource) {
-    if (photoRing.update(meshMeta, cm, colorSource)) {
+  function updateLiveMesh(meshMeta, cm, colorSource, frameMeta = null, bufferedFillEntries = null) {
+    if (meshMeta?.scene_type) currentSceneType = meshMeta.scene_type;
+    if (photoRing.update(meshMeta, cm, colorSource, frameMeta)) {
+      if (bufferedFillEntries !== null) {
+        photoRing.setBufferedFillEntries(bufferedFillEntries, meshMeta.c2w, cm, meshMeta);
+      }
       syncStructureVisibility();
     }
   }
 
+  function setBufferedFillEntries(entries, primaryC2w, primaryCm, primaryMeta) {
+    photoRing.setBufferedFillEntries(entries, primaryC2w, primaryCm, primaryMeta);
+    syncStructureVisibility();
+  }
+
+  function setHistorySlots(n) {
+    photoRing.setMaxSlots(n);
+    syncStructureVisibility();
+  }
+
+  function setInspectLayer(layer) {
+    currentInspectLayer = layer || "composite";
+    photoRing.setInspectLayer(currentInspectLayer);
+    syncStructureVisibility();
+  }
+
   function applyDelta(delta, meta) {
     if (meta.reset) clear();
+    if (meta.ego?.scene_type) currentSceneType = meta.ego.scene_type;
     lastGroundY = meta.ego.ground_y;
     const {
       view,
@@ -1415,14 +1677,16 @@ export function createWorldLayer({
     const dtS = prevUpdateMs > 0 ? Math.min(0.1, Math.max(0.001, (nowMs - prevUpdateMs) * 0.001)) : 0.016;
     prevUpdateMs = nowMs;
 
+    const streetEnv = currentSceneType === "street";
+    const unknownInspect = currentInspectLayer === "unknown";
     egoCar.group.position.set(rolled.x, ego.ground_y, rolled.z);
     egoCar.group.rotation.set(0, rolled.yaw, 0);
     egoCar.setState(braking, ego.speed_mps ?? 0, dtS);
-    egoCar.group.visible = showAvatar;
+    egoCar.group.visible = showAvatar && streetEnv && !unknownInspect;
 
     const phase = nowMs * 0.001;
-    driveRibbon.mesh.visible = showAvatar && showPaths;
-    turnChevrons.mesh.visible = showAvatar && showPaths;
+    driveRibbon.mesh.visible = showAvatar && showPaths && streetEnv && !unknownInspect;
+    turnChevrons.mesh.visible = showAvatar && showPaths && streetEnv && !unknownInspect;
     if (driveRibbon.mesh.visible) {
       driveRibbon.update([rolled.x, ey, rolled.z], rolled.yaw, ego.ground_y, ego.speed_mps, ego.yaw_rate_rps ?? 0, phase);
       turnChevrons.update([rolled.x, ey, rolled.z], rolled.yaw, ego.ground_y, ego.speed_mps, ego.yaw_rate_rps ?? 0, phase);
@@ -1495,12 +1759,7 @@ export function createWorldLayer({
   function setShowObservedDynamic(show) {
     observedOnlyMode = Boolean(show);
     dynMesh.visible = observedOnlyMode;
-    asphaltMesh.visible = !observedOnlyMode;
     trailLine.visible = observedOnlyMode;
-    const night = observedOnlyMode ? 0.0 : 0.68;
-    bevMat.uniforms.uNightTint.value = night;
-    surfelMat.uniforms.uNightTint.value = night;
-    photoRing.sharedUniforms.uNightTint.value = observedOnlyMode ? 0.0 : 0.55;
     syncStructureVisibility();
   }
 
@@ -1565,6 +1824,12 @@ export function createWorldLayer({
     applyDelta,
     applyDiffusionBev,
     updateLiveMesh,
+    setBufferedFillEntries,
+    setHistorySlots,
+    getHistorySlots: () => photoRing.getMaxSlots(),
+    setInspectLayer,
+    getHistoryStats: () => photoRing.getStats(),
+    getSceneType: () => currentSceneType,
     updateEgo,
     updatePredictions,
     setShowObservedDynamic,

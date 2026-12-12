@@ -159,3 +159,29 @@ def test_binary_pack_round_trip() -> None:
         + n_dyn * DYNAMIC_PT_DTYPE.itemsize
         + n_bev * BEV_UPSERT_DTYPE.itemsize
     )
+
+
+def test_freeze_static_skips_persistent_writes_on_bad_pose() -> None:
+    world = RollingStaticWorld(max_surfels=500, sample_stride=2)
+    h, w = 64, 96
+    rgb = np.full((h, w, 3), 140, dtype=np.uint8)
+    depth = np.full((h, w), 8.0, dtype=np.float32)
+    dyn = np.zeros((h, w), dtype=bool)
+    dyn[20:40, 30:60] = True
+    d_frozen = world.integrate(rgb, depth, dyn, np.eye(4), hfov_deg=75.0, ground_y=-1.55, freeze_static=True)
+    assert d_frozen.active_surfels == 0
+    assert len(d_frozen.upserts) == 0
+    assert len(d_frozen.bev_upserts) == 0
+    assert len(d_frozen.dynamic_pts) > 0
+
+
+def test_indoor_scene_preserves_walls_and_skips_street_bev_grid() -> None:
+    world = RollingStaticWorld(max_surfels=1000, sample_stride=2)
+    h, w = 80, 64  # portrait indoor walk
+    rgb = np.full((h, w, 3), 160, dtype=np.uint8)
+    depth = np.full((h, w), 4.5, dtype=np.float32)
+    no_dyn = np.zeros((h, w), dtype=bool)
+    d = world.integrate(rgb, depth, no_dyn, np.eye(4), hfov_deg=65.0, ground_y=-1.35, scene_type="indoor")
+    assert d.active_surfels > 20
+    assert len(d.bev_upserts) == 0
+    assert d.bev.active_cells == 0

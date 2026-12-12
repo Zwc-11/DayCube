@@ -487,6 +487,9 @@ class RollingStaticWorld:
         c2w_gl: np.ndarray,
         hfov_deg: float,
         ground_y: float,
+        *,
+        freeze_static: bool = False,
+        scene_type: str = "street",
     ) -> WorldDelta:
         """Carve stale ghosts, update continuous BEV road plane, fuse 3D structures, and sample dynamic splats."""
         self._seq += 1
@@ -496,11 +499,16 @@ class RollingStaticWorld:
         edges = depth_edges(depth)
         dynamic_pixels_gated = int(np.count_nonzero(dynamic_mask))
 
-        # 1. Free-space ray carving + in-place refresh of agreeing 3D surfels.
-        carved, refreshed, covered = self._carve_free_space(rgb, depth, edges, dynamic_mask, c2w_gl, focal)
-
-        # 2. Sliding spatial window eviction behind / far from ego.
-        win_evicted = self._evict_window(c2w_gl)
+        # 1. Free-space ray carving + in-place refresh of agreeing 3D surfels (paused when pose tracking degraded).
+        if freeze_static:
+            carved = np.empty(0, dtype=np.uint32)
+            refreshed = np.empty(0, dtype=np.uint32)
+            covered = np.zeros((h, w), dtype=bool)
+            win_evicted = np.empty(0, dtype=np.uint32)
+        else:
+            carved, refreshed, covered = self._carve_free_space(rgb, depth, edges, dynamic_mask, c2w_gl, focal)
+            # 2. Sliding spatial window eviction behind / far from ego.
+            win_evicted = self._evict_window(c2w_gl)
 
         # 3. Back-project subsampled grid, compute normals, and reject ego hood & sky dome.
         s = self.sample_stride
@@ -560,72 +568,80 @@ class RollingStaticWorld:
         else:
             dynamic_pts = np.empty(0, dtype=DYNAMIC_PT_DTYPE)
 
-        # Full-resolution lower-half projection for the continuous BEV road plane (avoids oblique scanline holes
-        # and noisy finite-difference normal drop-outs on distant crosswalks).
-        v0 = int(h * 0.42)
-        z_g = depth[v0:, :].astype(np.float32)
-        rgb_g = rgb[v0:, :]
-        hood_g = np.zeros(z_g.shape, dtype=bool)
-        hood_r0 = max(v0, int(math.ceil(h * 0.77)))
-        if hood_r0 < h:
-            rel0 = hood_r0 - v0
-            rgb_h = rgb_g[rel0:]
-            luma_h = (0.299 * rgb_h[..., 0] + 0.587 * rgb_h[..., 1] + 0.114 * rgb_h[..., 2]).astype(np.float32)
-            gx_h = np.abs(np.diff(luma_h, axis=1, append=luma_h[:, -1:]))
-            gy_h = np.abs(np.diff(luma_h, axis=0, append=luma_h[-1:, :]))
-            hood_g[rel0:] = (luma_h < 56.0) & (np.maximum(gx_h, gy_h) < 12.0)
-        near_r0 = max(v0, int(math.ceil(h * 0.86)))
-        if near_r0 < h:
-            hood_g[near_r0 - v0 :] |= z_g[near_r0 - v0 :] < 12.0
-        road_cand = (
-            np.isfinite(z_g)
-            & (z_g >= 0.35)
-            & (z_g <= 55.0)
-            & (~dynamic_mask[v0:, :])
-            & (~hood_g)
-            & (edges[v0:, :] < 0.12)
-        )
+        # Full-resolution lower-half projection for the continuous BEV road plane (street scenes only;
+        # indoor/general scenes preserve floors, walls, and ceilings directly without street road-grid overdraw).
         bev_ground_pts = np.empty((0, 3), dtype=np.float32)
         bev_ground_rgb = np.empty((0, 3), dtype=np.float32)
-        if road_cand.any():
-            rv, ru = np.nonzero(road_cand)
-            rz = z_g[rv, ru]
-            ry_pix = rv.astype(np.float32) + float(v0)
-            rx_pix = ru.astype(np.float32)
-            inv_f = np.float32(1.0 / focal)
-            px = (rx_pix - cx) * rz * inv_f
-            py = (cy - ry_pix) * rz * inv_f
-            # Evaluate world Y first so non-road pixels skip X/Z transforms and RGB copies.
-            wy = rot[1, 0] * px + rot[1, 1] * py - rot[1, 2] * rz + eye[1]
-            on_road = (wy >= ground_y - 0.65) & (wy <= ground_y + 0.48)
-            if on_road.any():
-                px_r, py_r, rz_r = px[on_road], py[on_road], rz[on_road]
-                wx = rot[0, 0] * px_r + rot[0, 1] * py_r - rot[0, 2] * rz_r + eye[0]
-                wz = rot[2, 0] * px_r + rot[2, 1] * py_r - rot[2, 2] * rz_r + eye[2]
-                bev_ground_pts = np.column_stack([wx, wy[on_road], wz])
-                bev_ground_rgb = rgb_g[rv[on_road], ru[on_road]].astype(np.float32)
+        if not freeze_static and scene_type == "street":
+            v0 = int(h * 0.42)
+            z_g = depth[v0:, :].astype(np.float32)
+            rgb_g = rgb[v0:, :]
+            hood_g = np.zeros(z_g.shape, dtype=bool)
+            hood_r0 = max(v0, int(math.ceil(h * 0.77)))
+            if hood_r0 < h:
+                rel0 = hood_r0 - v0
+                rgb_h = rgb_g[rel0:]
+                luma_h = (0.299 * rgb_h[..., 0] + 0.587 * rgb_h[..., 1] + 0.114 * rgb_h[..., 2]).astype(np.float32)
+                gx_h = np.abs(np.diff(luma_h, axis=1, append=luma_h[:, -1:]))
+                gy_h = np.abs(np.diff(luma_h, axis=0, append=luma_h[-1:, :]))
+                hood_g[rel0:] = (luma_h < 56.0) & (np.maximum(gx_h, gy_h) < 12.0)
+            near_r0 = max(v0, int(math.ceil(h * 0.86)))
+            if near_r0 < h:
+                hood_g[near_r0 - v0 :] |= z_g[near_r0 - v0 :] < 12.0
+            road_cand = (
+                np.isfinite(z_g)
+                & (z_g >= 0.35)
+                & (z_g <= 55.0)
+                & (~dynamic_mask[v0:, :])
+                & (~hood_g)
+                & (edges[v0:, :] < 0.12)
+            )
+            if road_cand.any():
+                rv, ru = np.nonzero(road_cand)
+                rz = z_g[rv, ru]
+                ry_pix = rv.astype(np.float32) + float(v0)
+                rx_pix = ru.astype(np.float32)
+                inv_f = np.float32(1.0 / focal)
+                px = (rx_pix - cx) * rz * inv_f
+                py = (cy - ry_pix) * rz * inv_f
+                # Evaluate world Y first so non-road pixels skip X/Z transforms and RGB copies.
+                wy = rot[1, 0] * px + rot[1, 1] * py - rot[1, 2] * rz + eye[1]
+                on_road = (wy >= ground_y - 0.65) & (wy <= ground_y + 0.48)
+                if on_road.any():
+                    px_r, py_r, rz_r = px[on_road], py[on_road], rz[on_road]
+                    wx = rot[0, 0] * px_r + rot[0, 1] * py_r - rot[0, 2] * rz_r + eye[0]
+                    wz = rot[2, 0] * px_r + rot[2, 1] * py_r - rot[2, 2] * rz_r + eye[2]
+                    bev_ground_pts = np.column_stack([wx, wy[on_road], wz])
+                    bev_ground_rgb = rgb_g[rv[on_road], ru[on_road]].astype(np.float32)
 
-        # Suppress vehicle hood/dashboard strip (bottom ~22% dark smooth band) and smooth sky dome while
-        # preserving textured buildings and trees in the upper frame.
+        # Suppress vehicle hood/dashboard strip (street only) and smooth distant sky dome while
+        # preserving textured buildings, trees, and indoor walls/floors/ceilings.
         luma = (0.299 * c_sub[..., 0] + 0.587 * c_sub[..., 1] + 0.114 * c_sub[..., 2]).astype(np.float32)
         chroma = np.max(c_sub, axis=-1).astype(np.float32) - np.min(c_sub, axis=-1).astype(np.float32)
         gx_l = np.abs(np.diff(luma, axis=1, append=luma[:, -1:]))
         gy_l = np.abs(np.diff(luma, axis=0, append=luma[-1:, :]))
         luma_grad = np.maximum(gx_l, gy_l)
 
-        hood_mask = ((ys >= h * 0.77) & (luma < 56.0) & (luma_grad < 12.0)) | ((ys >= h * 0.86) & (z < 12.0))
-        sky_mask = (
-            ((ys < h * 0.48) & (z >= 10.5) & (luma_grad < 7.5) & (chroma < 26.0))
-            | ((ys < h * 0.48) & (z >= 14.5) & (luma_grad < 5.5))
-            | ((ys < h * 0.16) & (z >= 6.5) & (luma_grad < 15.0))
-        )
+        if scene_type == "indoor":
+            hood_mask = np.zeros(z.shape, dtype=bool)
+            sky_mask = np.zeros(z.shape, dtype=bool)
+        elif scene_type == "general":
+            hood_mask = np.zeros(z.shape, dtype=bool)
+            sky_mask = (ys < h * 0.36) & (z >= 24.0) & (luma_grad < 7.0) & (chroma < 28.0)
+        else:
+            hood_mask = ((ys >= h * 0.77) & (luma < 56.0) & (luma_grad < 12.0)) | ((ys >= h * 0.86) & (z < 12.0))
+            sky_mask = (
+                ((ys < h * 0.48) & (z >= 10.5) & (luma_grad < 7.5) & (chroma < 26.0))
+                | ((ys < h * 0.48) & (z >= 14.5) & (luma_grad < 5.5))
+                | ((ys < h * 0.16) & (z >= 6.5) & (luma_grad < 15.0))
+            )
 
-        # Transform clean static structural pixels to world frame (excluding road plane & floating ceilings).
+        # Transform clean static structural pixels to world frame (skip persistent writes when pose is unreliable).
         static_base = valid & (~dyn_sub) & (~hood_mask) & (~sky_mask) & (edge_sub < 0.09)
         budget_evicted = np.empty(0, dtype=np.uint32)
         dirty_slots: list[int] = refreshed.tolist() if len(refreshed) else []
 
-        if static_base.any():
+        if (not freeze_static) and static_base.any():
             p_cam_static = pts_cam[static_base]
             p_all = p_cam_static @ rot.T + eye
             n_all = n_cam[static_base] @ rot.T
@@ -634,24 +650,25 @@ class RollingStaticWorld:
             cov_all = cov_sub[static_base]
             vc_all = view_cos[static_base]
 
-            near_ground = (
-                (np.abs(n_all[:, 1]) > 0.35) & (p_all[:, 1] >= ground_y - 0.65) & (p_all[:, 1] <= ground_y + 0.45)
-            )
-            overhead_slab = (p_all[:, 1] > ground_y + 2.5) & (np.abs(n_all[:, 1]) > 0.52)
-            # Keep the driving corridor overhead open so sky/overcast clouds and high gantries never block Chase view.
-            corridor_canopy = (p_all[:, 1] > ground_y + 2.3) & (np.abs(p_cam_static[:, 0]) < 5.2)
-
-            # 3D structural surfels: vertical street facades, trees, bollards, curbs, poles up to 4.6 m
-            # above the road plane (keeps Chase/Overhead cameras unobstructed from sky domes and roofs).
-            struct_keep = (
-                (~near_ground)
-                & (~overhead_slab)
-                & (~corridor_canopy)
-                & (~cov_all)
-                & (vc_all >= 0.16)
-                & (p_all[:, 1] <= ground_y + 4.6)
-                & (p_all[:, 1] >= ground_y - 0.55)
-            )
+            if scene_type == "indoor":
+                struct_keep = (
+                    (~cov_all) & (vc_all >= 0.14) & (p_all[:, 1] <= ground_y + 4.2) & (p_all[:, 1] >= ground_y - 0.65)
+                )
+            else:
+                near_ground = (
+                    (np.abs(n_all[:, 1]) > 0.35) & (p_all[:, 1] >= ground_y - 0.65) & (p_all[:, 1] <= ground_y + 0.45)
+                )
+                overhead_slab = (p_all[:, 1] > ground_y + 2.5) & (np.abs(n_all[:, 1]) > 0.52)
+                corridor_canopy = (p_all[:, 1] > ground_y + 2.3) & (np.abs(p_cam_static[:, 0]) < 5.2)
+                struct_keep = (
+                    (~near_ground if scene_type == "street" else np.ones(len(p_all), dtype=bool))
+                    & (~overhead_slab)
+                    & (~corridor_canopy if scene_type == "street" else np.ones(len(p_all), dtype=bool))
+                    & (~cov_all)
+                    & (vc_all >= 0.16)
+                    & (p_all[:, 1] <= ground_y + 4.6)
+                    & (p_all[:, 1] >= ground_y - 0.55)
+                )
             if struct_keep.any():
                 p_world = p_all[struct_keep]
                 n_world = n_all[struct_keep]
@@ -731,8 +748,21 @@ class RollingStaticWorld:
                             key_to_slot[k_val] = s_val
                         dirty_slots.extend(ns.tolist())
 
-        # 4. Update continuous rolling BEV road-plane texture.
-        bev_upserts, bev_state = self._update_bev_ground(bev_ground_pts, bev_ground_rgb, c2w_gl)
+        # 4. Update continuous rolling BEV road-plane texture (paused on bad pose or non-street indoor scenes).
+        if freeze_static or scene_type != "street":
+            cell = self.bev_cell_m
+            bev_upserts = np.empty(0, dtype=BEV_UPSERT_DTYPE)
+            bev_state = BevState(
+                size=self.bev_size,
+                cell_m=cell,
+                origin_x=round(self._bev_origin_gx * cell, 3),
+                origin_z=round(self._bev_origin_gz * cell, 3),
+                shift_x=0,
+                shift_z=0,
+                active_cells=int(np.count_nonzero(self._bev_weight > 0.0)),
+            )
+        else:
+            bev_upserts, bev_state = self._update_bev_ground(bev_ground_pts, bev_ground_rgb, c2w_gl)
 
         all_evicted_parts = [arr for arr in (carved, win_evicted, budget_evicted) if len(arr)]
         if all_evicted_parts:

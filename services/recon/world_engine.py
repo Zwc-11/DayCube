@@ -110,6 +110,8 @@ class LiveWorldEngine:
         self._last_calibration_rev = 0
         self._last_media_time_s = 0.0
         self._last_target_time_s = 0.0
+        self._scene_type = "street"
+        self._scene_votes: dict[str, int] = {"street": 0, "indoor": 0, "general": 0}
         self._latest_live_mesh: tuple[dict[str, Any], bytes] | None = None
         self._warmup_report: dict[str, Any] | None = None
 
@@ -154,6 +156,8 @@ class LiveWorldEngine:
         self._prev_time = None
         self._last_shape = None
         self._last_ego_xz = (0.0, 0.0)
+        self._scene_type = "street"
+        self._scene_votes = {"street": 0, "indoor": 0, "general": 0}
         self._latest_live_mesh = None
         return self._generation
 
@@ -246,6 +250,36 @@ class LiveWorldEngine:
             return None
         return meta, payload
 
+    def _classify_scene_type(
+        self,
+        rgb: np.ndarray,
+        depth: np.ndarray,
+        observations: list[Any],
+    ) -> str:
+        """Causally classify street vs indoor/general scene with hysteresis inside the current generation."""
+        # Black fade-outs / blank end-cards must not misclassify a scene as indoor.
+        if float(np.mean(rgb)) < 12.0:
+            return self._scene_type
+        street_labels = {"car", "truck", "bus", "motorcycle", "traffic light"}
+        has_street_actor = any(getattr(o, "label", "") in street_labels for o in observations)
+        valid_z = depth[np.isfinite(depth) & (depth >= 0.3) & (depth <= 80.0)]
+        p80 = float(np.percentile(valid_z, 80)) if valid_z.size >= 32 else 12.0
+        h, w = depth.shape
+        if has_street_actor or (p80 >= 15.0 and w >= h):
+            vote = "street"
+        elif p80 <= 11.0 and not has_street_actor:
+            vote = "indoor"
+        else:
+            vote = "general"
+        self._scene_votes[vote] = self._scene_votes.get(vote, 0) + 1
+        if vote == "street" and has_street_actor:
+            # Explicit vehicle/traffic-light evidence immediately anchors street mode.
+            self._scene_votes["street"] += 1
+        # Choose the highest-voted scene type inside the current generation (ties prefer street).
+        best = max(("street", "indoor", "general"), key=lambda k: (self._scene_votes.get(k, 0), k == "street"))
+        self._scene_type = best
+        return best
+
     @staticmethod
     def _build_live_mesh(
         rgb: np.ndarray,
@@ -258,8 +292,9 @@ class LiveWorldEngine:
         *,
         session_id: str = "local",
         generation: int = 1,
+        scene_type: str = "street",
     ) -> tuple[dict[str, Any], bytes]:
-        """Pack a compact static-masked half-res uint16 cm depth map (movers, sky, hood, overhang zeroed)."""
+        """Pack a compact static-masked half-res uint16 cm depth grid (movers masked; indoor walls/floors preserved)."""
         s = 2 if min(depth.shape) >= 96 else 1
         z = depth[::s, ::s].astype(np.float32, copy=True)
         c = rgb[::s, ::s]
@@ -283,30 +318,50 @@ class LiveWorldEngine:
         eye = c2w_gl[:3, 3].astype(np.float32)
         world_y = rot[1, 0] * cam_x + rot[1, 1] * cam_y - rot[1, 2] * z + eye[1]
 
-        hood = ((ys >= mh * 0.77) & (luma < 56.0) & (luma_grad < 12.0)) | ((ys >= mh * 0.86) & (z < 12.0))
-        sky = (
-            ((ys < mh * 0.50) & (luma_grad < 10.5) & (chroma < 30.0))
-            | ((ys < mh * 0.48) & (z >= 13.0) & (luma_grad < 7.0))
-            | ((ys < mh * 0.18) & (z >= 5.5) & (luma_grad < 18.0))
-        )
-        # Keep the central driving corridor completely unobstructed and let the 0.15 m/cell rolling BEV own
-        # flat asphalt (prevents overlapping paper walls and Z-fighting over the road while preserving sharp
-        # photographic roadside facades, curbs, trees, signs, and barriers).
-        road_surface = world_y < ground_y + 0.14
-        lane_curtain = (world_y > ground_y + 0.85) & (np.abs(cam_x) < 4.4)
-        too_high = world_y > ground_y + 5.6
+        if scene_type == "indoor":
+            # Preserve indoor walls, railings, floors, and ceilings (up to 4.5 m above floor).
+            hood = np.zeros((mh, mw), dtype=bool)
+            sky = np.zeros((mh, mw), dtype=bool)
+            road_surface = np.zeros((mh, mw), dtype=bool)
+            sky_canopy = np.zeros((mh, mw), dtype=bool)
+            too_high = (world_y > ground_y + 4.5) | (world_y < ground_y - 0.65)
+            max_z = 26.0
+        elif scene_type == "general":
+            hood = np.zeros((mh, mw), dtype=bool)
+            sky = ((ys < mh * 0.44) & (z >= 14.0) & (luma_grad < 8.5) & (chroma < 28.0)) | (
+                (ys < mh * 0.18) & (z >= 7.0) & (luma_grad < 14.0)
+            )
+            road_surface = np.zeros((mh, mw), dtype=bool)
+            sky_canopy = np.zeros((mh, mw), dtype=bool)
+            too_high = world_y > ground_y + 9.0
+            max_z = 42.0
+        else:
+            # Street scenes: let the rolling 0.15 m/cell BEV own flat asphalt and suppress overcast monocular
+            # sky curtains / top watermarks over the central lane while preserving roadside facades, trees, and barriers.
+            hood = ((ys >= mh * 0.77) & (luma < 56.0) & (luma_grad < 12.0)) | ((ys >= mh * 0.86) & (z < 12.0))
+            sky = (
+                ((ys < mh * 0.50) & (luma_grad < 10.5) & (chroma < 30.0))
+                | ((ys < mh * 0.48) & (z >= 13.0) & (luma_grad < 7.0))
+                | ((ys < mh * 0.18) & (z >= 5.5) & (luma_grad < 18.0))
+            )
+            road_surface = world_y < ground_y + 0.14
+            sky_canopy = (world_y > ground_y + 0.85) & (np.abs(cam_x) < 4.4)
+            too_high = world_y > ground_y + 5.6
+            max_z = 44.0
+
         keep = (
             np.isfinite(z)
-            & (z >= 0.6)
-            & (z <= 44.0)
+            & (z >= 0.45)
+            & (z <= max_z)
             & (~dyn)
             & (~hood)
             & (~sky)
             & (~road_surface)
-            & (~lane_curtain)
+            & (~sky_canopy)
             & (~too_high)
             & (edges < 0.09)
         )
+        sharpness = float(np.mean(luma_grad[keep])) if keep.any() else 0.0
         cm = np.where(keep, np.clip(np.rint(z * 100.0), 1, 65000), 0).astype("<u2")
         payload = cm.tobytes()
         mesh_meta = {
@@ -322,6 +377,8 @@ class LiveWorldEngine:
             "hfov_deg": round(float(hfov_deg), 3),
             "ground_y": round(float(ground_y), 3),
             "c2w": [round(float(v), 5) for v in c2w_gl[:3, :4].ravel()],
+            "sharpness": round(sharpness, 3),
+            "scene_type": scene_type,
         }
         return mesh_meta, payload
 
@@ -414,6 +471,8 @@ class LiveWorldEngine:
             self._tracker.reset()
             self._seq = 0
             self._prev_time = None
+            self._scene_type = "street"
+            self._scene_votes = {"street": 0, "indoor": 0, "general": 0}
             need_reset = True
             if odom.motion_state == "cut":
                 reset_reason = "cut"
@@ -426,16 +485,25 @@ class LiveWorldEngine:
 
         # 3. Rescale lifted 3D observations by the stabilized depth scale without repeating pixel clustering.
         observations = rescale_observations(prelim_obs, depth_scale, w, h, hfov_deg)
+        scene_type = self._classify_scene_type(rgb, stable_depth, observations)
+
+        # Merge detector dynamic mask with camera-motion-compensated residual motion mask.
+        residual_mask = odom.residual_motion_mask
+        residual_motion_pixels = int(np.count_nonzero(residual_mask)) if residual_mask is not None else 0
+        combined_dynamic = (dynamic_mask | residual_mask) if residual_motion_pixels > 0 else dynamic_mask
+        map_frozen = not bool(odom.tracking_ok) and not need_reset
 
         # 4. Carve stale static ghosts, fuse static surfels, evict far-behind window, sample live dynamic pts.
         t_int = time.perf_counter()
         delta = self._world.integrate(
             rgb=rgb,
             depth=stable_depth,
-            dynamic_mask=dynamic_mask,
+            dynamic_mask=combined_dynamic,
             c2w_gl=odom.c2w_gl,
             hfov_deg=hfov_deg,
             ground_y=odom.ground_y,
+            freeze_static=map_frozen,
+            scene_type=scene_type,
         )
         integrate_ms = (time.perf_counter() - t_int) * 1000.0
 
@@ -474,13 +542,14 @@ class LiveWorldEngine:
         mesh_full_meta, mesh_bytes = self._build_live_mesh(
             rgb,
             stable_depth,
-            dynamic_mask,
+            combined_dynamic,
             odom.c2w_gl,
             hfov_deg,
             odom.ground_y,
             seq,
             session_id=session_id,
             generation=generation,
+            scene_type=scene_type,
         )
         mesh_ms = (time.perf_counter() - t_mesh) * 1000.0
         self._latest_live_mesh = (mesh_full_meta, mesh_bytes)
@@ -527,6 +596,8 @@ class LiveWorldEngine:
                 "hfov_deg": mesh_full_meta["hfov_deg"],
                 "ground_y": mesh_full_meta["ground_y"],
                 "c2w": mesh_full_meta["c2w"],
+                "sharpness": mesh_full_meta["sharpness"],
+                "scene_type": mesh_full_meta["scene_type"],
             },
             "ego": {
                 "position": [round(float(v), 4) for v in odom.c2w_gl[:3, 3]],
@@ -538,6 +609,10 @@ class LiveWorldEngine:
                 "inliers": int(odom.inliers),
                 "depth_scale": round(float(odom.depth_scale), 4),
                 "ground_y": round(float(odom.ground_y), 3),
+                "tracking_ok": bool(odom.tracking_ok),
+                "pose_quality": round(float(odom.pose_quality), 3),
+                "reproj_error_px": round(float(odom.reproj_error_px), 3),
+                "scene_type": scene_type,
             },
             "bev": {
                 "size": delta.bev.size,
@@ -564,6 +639,8 @@ class LiveWorldEngine:
                 "track_ms": round(track_ms, 2),
                 "mesh_ms": round(mesh_ms, 2),
                 "pack_ms": round(pack_ms, 2),
+                "residual_motion_pixels": residual_motion_pixels,
+                "map_frozen": map_frozen,
             },
         }
         return meta, delta_bytes

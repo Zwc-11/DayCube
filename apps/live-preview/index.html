@@ -76,6 +76,7 @@
         </div>
 
         <div class="hud-pills">
+          <button id="delay-pill" type="button" class="telemetry telemetry--delay" hidden title="Click to return immediately to Live"></button>
           <span id="diffusion-status" class="telemetry telemetry--diff" hidden></span>
           <span id="world-telemetry" class="telemetry" hidden></span>
         </div>
@@ -88,7 +89,10 @@
           <strong id="source">No source selected</strong>
           <span id="time"></span>
         </div>
-        <div class="input-frame"><video muted playsinline></video></div>
+        <div class="input-frame">
+          <video muted playsinline></video>
+          <canvas id="pip-buffered" hidden aria-label="Displayed buffered frame"></canvas>
+        </div>
         <div class="sources">
           <button id="example" hidden>Play example</button>
           <label class="button" for="file">Open video</label><input type="file" id="file" accept="video/*" />
@@ -127,6 +131,28 @@
                 <option value="traffic">Traffic model</option>
               </select></label
             >
+            <div class="views" aria-label="Timing">
+              <button data-timing="live" aria-pressed="true" title="Immediate Live view (0 ms lookahead)">Live</button>
+              <button data-timing="buffered" aria-pressed="false" title="Buffered +500 ms gap-fill view">+0.5s</button>
+            </div>
+            <label class="dock-select"
+              >History
+              <select id="history-slots">
+                <option value="1">1</option>
+                <option value="3">3</option>
+                <option value="5" selected>5</option>
+                <option value="8">8</option>
+              </select></label
+            >
+            <label class="dock-select"
+              >Layer
+              <select id="inspect-layer">
+                <option value="composite" selected>Composite</option>
+                <option value="observed">Observed</option>
+                <option value="filled">Filled</option>
+                <option value="unknown">Unknown</option>
+              </select></label
+            >
             <details id="calibration" class="calibration-pop">
               <summary>Distance calibration</summary>
               <div class="calibration-body">
@@ -159,6 +185,7 @@
             <button id="diffuse-view" type="button" disabled>Diffuse view</button>
             <label class="dock-toggle"><input id="diffusion-bev" type="checkbox" checked /> Diffusion BEV</label>
             <label class="dock-toggle"><input id="paths" type="checkbox" checked /> Predicted paths</label>
+            <label class="dock-toggle"><input id="adaptive-camera" type="checkbox" /> Adaptive cam</label>
             <label class="dock-toggle"><input id="traffic" type="checkbox" /> Traffic labels</label>
           </div>
           <div class="dock-row dock-row--sliders">

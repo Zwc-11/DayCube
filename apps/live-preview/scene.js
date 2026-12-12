@@ -2,6 +2,7 @@ import * as THREE from "/three/three.module.js";
 import { createActors } from "./actors.js";
 import { createWorldLayer } from "./world.js";
 import { createActorInterpolator, rolloutEgoPose } from "./world-protocol.js";
+import { selectAdaptiveCameraOffset } from "./world-history.js";
 
 function createNightEnvMap(renderer) {
   // Procedural night-city street reflection map baked via PMREMGenerator so metallic clearcoat
@@ -223,9 +224,29 @@ export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
   let paused = false;
   let rafId = 0;
   let renderFrames = 0;
+  let acceptedFrameDraws = 0;
+  let reprojectedDraws = 0;
+  let lastRenderWallMs = 0;
+  const drawIntervalsMs = [];
   let viewRev = 0;
   let firstDrawMs = null;
   let firstShaderCompileMs = null;
+  let inspectLayer = "composite";
+  let cameraFixedMode = true;
+  let customCameraOffset = null; // null | { heightM: number, backM: number }
+  let prevAdaptiveHeightM = null;
+  let prevAdaptiveBackM = null;
+  let lastCameraReport = {
+    fixedMode: true,
+    view: "chase",
+    sceneType: "street",
+    requestedHeightM: 5.2,
+    achievedHeightM: 5.2,
+    requestedBackM: 16.8,
+    achievedBackM: 16.8,
+    supportScore: 1,
+    chosenFraction: 1,
+  };
 
   function bumpView(reason) {
     viewRev += 1;
@@ -306,24 +327,111 @@ export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
       egoStreetLamp.position.set(egoPos.x + 4.5, lastEgo.ground_y + 10.5, egoPos.z + 5.5);
 
       camera.fov = driver ? 58 : 50;
-      if (driver) {
+      const sceneType = worldLayer.getSceneType();
+      const histStats = worldLayer.getHistoryStats();
+      const poseQuality = lastEgo.pose_quality ?? 1.0;
+
+      if (customCameraOffset) {
+        const orbitYaw = egoYaw + THREE.MathUtils.degToRad(angle);
+        const sel = selectAdaptiveCameraOffset({
+          requestedHeightM: customCameraOffset.heightM,
+          requestedBackM: customCameraOffset.backM,
+          fixedMode: cameraFixedMode,
+          coverageScore: Math.min(1, (histStats.coverageFraction || 0) * 1.6),
+          poseQuality,
+          stretchFraction: histStats.stretchFraction || 0,
+          prevAchievedHeightM: prevAdaptiveHeightM,
+          prevAchievedBackM: prevAdaptiveBackM,
+        });
+        prevAdaptiveHeightM = sel.achievedHeightM;
+        prevAdaptiveBackM = sel.achievedBackM;
+        lastCameraReport = { ...sel, view, sceneType };
+        const fx = -Math.sin(orbitYaw);
+        const fz = -Math.cos(orbitYaw);
+        camera.position.set(
+          egoPos.x - fx * sel.achievedBackM,
+          egoPos.y + sel.achievedHeightM,
+          egoPos.z - fz * sel.achievedBackM,
+        );
+        camTarget.set(
+          egoPos.x + fx * 6.0,
+          egoPos.y + sel.achievedHeightM * 0.25,
+          egoPos.z + fz * 6.0,
+        );
+        camera.lookAt(camTarget);
+      } else if (driver) {
+        lastCameraReport = {
+          fixedMode: true,
+          view: "driver",
+          sceneType,
+          requestedHeightM: 0,
+          achievedHeightM: 0,
+          requestedBackM: 0,
+          achievedBackM: 0,
+          supportScore: 1,
+          chosenFraction: 1,
+        };
         camera.position.copy(egoPos);
         camTarget.copy(egoPos).addScaledVector(egoFwd, 10);
+        camera.lookAt(camTarget);
+      } else if (sceneType !== "street" && view === "chase") {
+        // Walk / indoor follow view: just behind and above the camera path so railings, walls, and people stay close.
+        const orbitYaw = egoYaw + THREE.MathUtils.degToRad(angle);
+        const reqBack = Math.max(0.4, 2.2 * zoomScale);
+        const reqHeight = Math.max(0.1, 0.65 * zoomScale + pitchOffset * 0.08);
+        const sel = selectAdaptiveCameraOffset({
+          requestedHeightM: reqHeight,
+          requestedBackM: reqBack,
+          fixedMode: cameraFixedMode,
+          coverageScore: Math.min(1, (histStats.coverageFraction || 0) * 1.5),
+          poseQuality,
+          stretchFraction: histStats.stretchFraction || 0,
+          prevAchievedHeightM: prevAdaptiveHeightM,
+          prevAchievedBackM: prevAdaptiveBackM,
+        });
+        prevAdaptiveHeightM = sel.achievedHeightM;
+        prevAdaptiveBackM = sel.achievedBackM;
+        lastCameraReport = { ...sel, view, sceneType };
+        const lookAhead = 3.2;
+        camTarget.set(
+          egoPos.x - Math.sin(egoYaw) * lookAhead,
+          egoPos.y - 0.15,
+          egoPos.z - Math.cos(egoYaw) * lookAhead,
+        );
+        camera.position.set(
+          egoPos.x + Math.sin(orbitYaw) * sel.achievedBackM,
+          egoPos.y + sel.achievedHeightM,
+          egoPos.z + Math.cos(orbitYaw) * sel.achievedBackM,
+        );
         camera.lookAt(camTarget);
       } else {
         // Framed 1:1 with Tesla FSD V15 Chase perspective: full ego Tesla + glowing red tail wash comfortably
         // visible in lower-center third, vivid blue FSD path sweeping ahead, smooth 360° street-level drag orbit.
         const orbitYaw = egoYaw + THREE.MathUtils.degToRad(angle);
         const lookAhead = view === "overhead" ? 12.0 : 5.6;
-        const baseDist = (view === "overhead" ? 26.5 : 16.8) * zoomScale;
-        const baseHeight = (view === "overhead" ? 32.0 : 5.2) * zoomScale;
-        const clampedHeight = Math.max(1.15, baseHeight + pitchOffset * 0.28);
+        const reqBack = (view === "overhead" ? 26.5 : 16.8) * zoomScale;
+        const reqHeight = Math.max(1.15, (view === "overhead" ? 32.0 : 5.2) * zoomScale + pitchOffset * 0.28);
+        const sel = selectAdaptiveCameraOffset({
+          requestedHeightM: reqHeight,
+          requestedBackM: reqBack,
+          fixedMode: cameraFixedMode,
+          coverageScore: Math.min(1, (histStats.coverageFraction || 0) * 1.6),
+          poseQuality,
+          stretchFraction: histStats.stretchFraction || 0,
+          prevAchievedHeightM: prevAdaptiveHeightM,
+          prevAchievedBackM: prevAdaptiveBackM,
+        });
+        prevAdaptiveHeightM = sel.achievedHeightM;
+        prevAdaptiveBackM = sel.achievedBackM;
+        lastCameraReport = { ...sel, view, sceneType };
+        const useBack = cameraFixedMode ? reqBack : Math.max(4.0, sel.achievedBackM);
+        const useHeight = cameraFixedMode ? reqHeight : Math.max(1.15, sel.achievedHeightM);
         camTarget.set(
           egoPos.x - Math.sin(egoYaw) * lookAhead,
           lastEgo.ground_y + 1.05,
           egoPos.z - Math.cos(egoYaw) * lookAhead,
         );
-        camOffset.set(Math.sin(orbitYaw) * baseDist, clampedHeight, Math.cos(orbitYaw) * baseDist);
+        camOffset.set(Math.sin(orbitYaw) * useBack, useHeight, Math.cos(orbitYaw) * useBack);
         camera.position.copy(camTarget).add(camOffset);
         camera.lookAt(camTarget);
       }
@@ -366,7 +474,7 @@ export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
     }
   }
 
-  function renderOnce(nowMs = performance.now()) {
+  function renderOnce(nowMs = performance.now(), { isAcceptedFrame = false } = {}) {
     const ready = isWorldMode() ? hasWorldFrame : width > 0;
     if (document.hidden || !ready || !stage.clientHeight) return false;
 
@@ -375,25 +483,29 @@ export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
       const sample = interpolator.sample(nowMs, rolloutS);
       animating = !paused && sample.animating;
       const showModels = mode === "world";
-      scene.fog = worldFog;
-      skyDome.mesh.visible = showModels;
+      const unknownInspect = inspectLayer === "unknown";
+      const streetEnv = worldLayer.getSceneType() === "street";
+      scene.fog = unknownInspect || !streetEnv ? null : worldFog;
+      renderer.setClearColor(unknownInspect ? 0x26152b : streetEnv ? 0x07070c : 0x111319);
+      skyDome.mesh.visible = showModels && streetEnv && !unknownInspect;
       worldLayer.group.visible = true;
       worldLayer.setShowObservedDynamic(mode === "world-observed");
-      worldLayer.setShowDiffusionBev(showModels && showDiffusionBev);
+      worldLayer.setShowDiffusionBev(showModels && showDiffusionBev && streetEnv && !unknownInspect);
       worldLayer.updateEgo(lastEgo, view !== "driver", showPaths, rolloutS, nowMs);
-      worldLayer.updatePredictions(sample.items, lastEgo.ground_y, showPaths);
+      worldLayer.updatePredictions(sample.items, lastEgo.ground_y, showPaths && !unknownInspect);
       const rE = lastEgo.rotation;
       const eYaw = Math.atan2(rE[2], rE[8]);
-      actors.group.visible = showModels;
-      if (showModels) actors.updateWorld(sample.items, lastEgo.ground_y, lastEgo.position, eYaw);
+      actors.group.visible = showModels && !unknownInspect;
+      if (actors.group.visible) actors.updateWorld(sample.items, lastEgo.ground_y, lastEgo.position, eYaw);
       updateWorldTags(sample.items);
       surface.visible = false;
       marker.visible = rays.visible = false;
-      // Clean Tesla FSD V15 night-road environment has no wireframe debug grid (grid stays in observed/legacy views).
-      grid.visible = !showModels && view !== "driver";
+      // Clean Tesla FSD V15 night-road environment has no wireframe debug grid (grid stays in observed/legacy/unknown views).
+      grid.visible = (!showModels || unknownInspect) && view !== "driver";
     } else {
       const trafficMode = mode === "traffic";
       scene.fog = null;
+      renderer.setClearColor(0x07070c);
       skyDome.mesh.visible = false;
       worldLayer.group.visible = false;
       surface.visible = !trafficMode;
@@ -411,11 +523,22 @@ export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
     }
     const renderStart = renderFrames === 0 ? performance.now() : 0;
     renderer.render(scene, camera);
+    const renderEnd = performance.now();
     if (renderFrames === 0) {
-      firstDrawMs = performance.now();
+      firstDrawMs = renderEnd;
       firstShaderCompileMs = Number((firstDrawMs - renderStart).toFixed(2));
     }
+    if (lastRenderWallMs > 0) {
+      const interval = renderEnd - lastRenderWallMs;
+      if (interval > 0.5 && interval < 500) {
+        if (drawIntervalsMs.length >= 300) drawIntervalsMs.shift();
+        drawIntervalsMs.push(interval);
+      }
+    }
+    lastRenderWallMs = renderEnd;
     renderFrames++;
+    if (isAcceptedFrame) acceptedFrameDraws++;
+    else reprojectedDraws++;
     placeTags();
     return animating;
   }
@@ -539,12 +662,17 @@ export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
   }
 
   /** Atomically apply one validated world delta and its exact paired depth mesh + color texture in one render pass. */
-  function updateWorldFrame(meta, delta, meshCm, colorSource) {
+  function updateWorldFrame(meta, delta, meshCm, colorSource, options = {}) {
     const nowMs = performance.now();
     if (meta.reset) {
       interpolator.clear();
+      prevAdaptiveHeightM = null;
+      prevAdaptiveBackM = null;
     }
-    worldLayer.applyDelta(delta, meta);
+    if (delta) {
+      worldLayer.applyDelta(delta, meta);
+    }
+    const fillEntries = options.fillEntries ?? null;
     if (meta.mesh && meshCm && colorSource) {
       worldLayer.updateLiveMesh(
         {
@@ -552,16 +680,19 @@ export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
           session_id: meta.session_id,
           generation: meta.generation,
           seq: meta.seq,
+          media_time_s: meta.media_time_s,
         },
         meshCm,
         colorSource,
+        meta,
+        fillEntries,
       );
     }
-    lastEgo = meta.ego;
+    lastEgo = options.refinedEgo || meta.ego;
     lastEgoMs = nowMs;
     hasWorldFrame = true;
-    interpolator.ingest(meta.actors, nowMs);
-    renderOnce(nowMs);
+    interpolator.ingest(options.refinedActors || meta.actors, nowMs);
+    renderOnce(nowMs, { isAcceptedFrame: true });
     if (!paused) wakeLoop();
   }
 
@@ -669,6 +800,42 @@ export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
       worldLayer.clearDiffusionBev();
       draw();
     },
+    setHistorySlots(n) {
+      worldLayer.setHistorySlots(n);
+      bumpView("history_slots");
+      draw();
+    },
+    getHistorySlots() {
+      return worldLayer.getHistorySlots();
+    },
+    getHistoryStats() {
+      return worldLayer.getHistoryStats();
+    },
+    setInspectLayer(layer) {
+      inspectLayer = layer || "composite";
+      worldLayer.setInspectLayer(inspectLayer);
+      bumpView("inspect_layer");
+      draw();
+    },
+    getInspectLayer() {
+      return inspectLayer;
+    },
+    setCameraPolicy({ fixedMode, customOffset } = {}) {
+      if (typeof fixedMode === "boolean") cameraFixedMode = fixedMode;
+      if (customOffset !== undefined) {
+        customCameraOffset = customOffset;
+        prevAdaptiveHeightM = null;
+        prevAdaptiveBackM = null;
+      }
+      bumpView("camera_policy");
+      draw();
+    },
+    getCameraReport() {
+      return { ...lastCameraReport };
+    },
+    getSceneType() {
+      return worldLayer.getSceneType();
+    },
     getViewState() {
       return {
         viewRev,
@@ -677,16 +844,34 @@ export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
         pitchOffset,
         zoomScale,
         rolloutS,
+        inspectLayer,
+        historySlots: worldLayer.getHistorySlots(),
+        camera: { ...lastCameraReport },
         viewport: [viewportWidth || stage.clientWidth, viewportHeight || stage.clientHeight],
       };
     },
     getRenderStats() {
+      const sorted = drawIntervalsMs.slice().sort((a, b) => a - b);
+      const pick = (q) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1))] : null);
+      const medMs = pick(0.5);
+      const p95Ms = pick(0.95);
       return {
         renderFrames,
+        acceptedFrameDraws,
+        reprojectedDraws,
+        medianDrawIntervalMs: medMs === null ? null : Number(medMs.toFixed(2)),
+        p95DrawIntervalMs: p95Ms === null ? null : Number(p95Ms.toFixed(2)),
+        drawFps: medMs && medMs > 0 ? Number((1000 / medMs).toFixed(1)) : 0,
         firstDrawMs,
         firstShaderCompileMs,
         viewRev,
       };
+    },
+    resetRenderStats() {
+      drawIntervalsMs.length = 0;
+      acceptedFrameDraws = 0;
+      reprojectedDraws = 0;
+      lastRenderWallMs = 0;
     },
     releaseTransientBuffers,
     async captureObservedPair(outW = 512, outH = 320, refSource = null) {

@@ -166,6 +166,15 @@
           "minItems": 12,
           "maxItems": 12,
           "items": { "type": "number" }
+        },
+        "sharpness": {
+          "description": "Mean static-region gradient sharpness score used to prioritize crisp keyframes.",
+          "type": "number",
+          "minimum": 0
+        },
+        "scene_type": {
+          "description": "Causal scene classification separating outdoor street corridors from indoor/general spaces.",
+          "enum": ["street", "indoor", "general"]
         }
       }
     },
@@ -225,6 +234,25 @@
         "ground_y": {
           "description": "Estimated road-surface Y coordinate in world metres near the ego vehicle.",
           "type": "number"
+        },
+        "tracking_ok": {
+          "description": "True when visual odometry held a reliable geometric lock; false when tracking degraded and persistent map writes paused.",
+          "type": "boolean"
+        },
+        "pose_quality": {
+          "description": "Normalized pose reliability score in [0, 1] combining PnP inlier count, inlier ratio, and reprojection error.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "reproj_error_px": {
+          "description": "Median static PnP reprojection error in input pixels (0 when stationary or initializing).",
+          "type": "number",
+          "minimum": 0
+        },
+        "scene_type": {
+          "description": "Causal scene classification for environment rendering rules.",
+          "enum": ["street", "indoor", "general"]
         }
       }
     },
@@ -387,7 +415,16 @@
         "integrate_ms": { "type": "number", "minimum": 0 },
         "track_ms": { "type": "number", "minimum": 0 },
         "mesh_ms": { "type": "number", "minimum": 0 },
-        "pack_ms": { "type": "number", "minimum": 0 }
+        "pack_ms": { "type": "number", "minimum": 0 },
+        "residual_motion_pixels": {
+          "description": "Pixels flagged as moving by camera-motion-compensated photometric residual outside object detector masks.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "map_frozen": {
+          "description": "True when persistent static map fusion was skipped to prevent bad-pose corruption.",
+          "type": "boolean"
+        }
       }
     }
   }

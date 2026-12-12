@@ -567,6 +567,14 @@ export interface WorldMeshMeta {
    * @maxItems 12
    */
   c2w: [number, number, number, number, number, number, number, number, number, number, number, number];
+  /**
+   * Mean static-region gradient sharpness score used to prioritize crisp keyframes.
+   */
+  sharpness?: number;
+  /**
+   * Causal scene classification separating outdoor street corridors from indoor/general spaces.
+   */
+  scene_type?: "street" | "indoor" | "general";
 }
 export interface WorldEgo {
   position: Vec3;
@@ -599,6 +607,22 @@ export interface WorldEgo {
    * Estimated road-surface Y coordinate in world metres near the ego vehicle.
    */
   ground_y: number;
+  /**
+   * True when visual odometry held a reliable geometric lock; false when tracking degraded and persistent map writes paused.
+   */
+  tracking_ok?: boolean;
+  /**
+   * Normalized pose reliability score in [0, 1] combining PnP inlier count, inlier ratio, and reprojection error.
+   */
+  pose_quality?: number;
+  /**
+   * Median static PnP reprojection error in input pixels (0 when stationary or initializing).
+   */
+  reproj_error_px?: number;
+  /**
+   * Causal scene classification for environment rendering rules.
+   */
+  scene_type?: "street" | "indoor" | "general";
 }
 export interface WorldBev {
   /**
@@ -695,6 +719,14 @@ export interface WorldStats {
   track_ms: number;
   mesh_ms: number;
   pack_ms: number;
+  /**
+   * Pixels flagged as moving by camera-motion-compensated photometric residual outside object detector masks.
+   */
+  residual_motion_pixels?: number;
+  /**
+   * True when persistent static map fusion was skipped to prevent bad-pose corruption.
+   */
+  map_frozen?: boolean;
 }
 export type Ids = string[];
 

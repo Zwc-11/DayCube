@@ -1,9 +1,12 @@
 import { createScene } from "./scene.js";
 import { defaultFov, fitScale, maxReferences, referenceAt } from "./calibration.js";
 import { createWorldSyncTracker, unpackWorldDelta, unpackWorldFramePacket } from "./world-protocol.js";
+import { createBufferedTimeline } from "./world-history.js";
 
 const $ = (selector) => document.querySelector(selector);
 const video = $("video"),
+  pipBuffered = $("#pip-buffered"),
+  pipBufferedCtx = pipBuffered ? pipBuffered.getContext("2d", { alpha: false }) : null,
   status = $("#status"),
   camera = $("#camera"),
   stage = $("#stage");
@@ -27,9 +30,21 @@ const clientId =
     : `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
 const syncTracker = createWorldSyncTracker();
+const bufferedTimeline = createBufferedTimeline({
+  lookaheadS: 0.5,
+  maxDeadlineS: 1.0,
+  hardDropS: 2.0,
+  maxEntries: 20,
+  maxBytes: 18 * 1024 * 1024,
+});
 const traceSamples = [];
 const traceEvents = [];
 const cutTraces = [];
+let timingMode = "live"; // "live" | "buffered"
+let generatedCompletions = 0;
+let lastPublishedDelayMs = 0;
+let lastDisplayedTimeS = 0;
+let bufferedAudio = null;
 let traceMeta = {
   sessionClaimMs: null,
   firstCallbackToAppliedMs: null,
@@ -77,6 +92,69 @@ let latest,
   diffViewUrl = null,
   statusTimer = 0;
 const references = [];
+
+function clearBufferedPresentation() {
+  bufferedTimeline.clear();
+  lastPublishedDelayMs = 0;
+  if (pipBuffered) {
+    pipBuffered.hidden = true;
+    pipBuffered.width = pipBuffered.height = 0;
+  }
+  const pill = $("#delay-pill");
+  if (pill) pill.hidden = true;
+  if (bufferedAudio) {
+    bufferedAudio.pause();
+    bufferedAudio.removeAttribute("src");
+    bufferedAudio.load();
+    bufferedAudio = null;
+  }
+}
+
+function updateDelayPill(plan) {
+  const pill = $("#delay-pill");
+  if (!pill) return;
+  if (timingMode !== "buffered" || !active || !isWorldMode() || !plan) {
+    pill.hidden = true;
+    return;
+  }
+  const ms = Math.round(plan.actualDelayMs);
+  pill.dataset.state = plan.deadlineMissed ? "late" : "ok";
+  const tag = plan.droppedOptional ? "catch-up" : plan.deadlineMissed ? "deadline" : `+${plan.fillEntries.length} fill`;
+  pill.textContent = `Buffered · ${ms} ms (${tag}) · Back to Live`;
+  pill.hidden = false;
+}
+
+function syncBufferedAudio(targetTimeS) {
+  if (timingMode !== "buffered" || !running || video.muted || video.srcObject || !video.src) {
+    if (bufferedAudio && !bufferedAudio.paused) bufferedAudio.pause();
+    return;
+  }
+  if (!bufferedAudio) {
+    bufferedAudio = new Audio(video.src);
+    bufferedAudio.preload = "auto";
+  }
+  if (Math.abs((bufferedAudio.currentTime || 0) - targetTimeS) > 0.18) {
+    try {
+      bufferedAudio.currentTime = Math.max(0, targetTimeS);
+    } catch {
+      // Audio element not seekable yet.
+    }
+  }
+  if (bufferedAudio.paused) bufferedAudio.play().catch(() => {});
+}
+
+function snapshotBufferedColor(sourceCanvas) {
+  const sw = sourceCanvas.width;
+  const sh = sourceCanvas.height;
+  const scaleDown = Math.min(1, 448 / Math.max(sw, sh));
+  const cw = Math.max(32, Math.round(sw * scaleDown));
+  const ch = Math.max(32, Math.round(sh * scaleDown));
+  const c = document.createElement("canvas");
+  c.width = cw;
+  c.height = ch;
+  c.getContext("2d", { alpha: false }).drawImage(sourceCanvas, 0, 0, cw, ch);
+  return { canvas: c, bytes: cw * ch * 4 };
+}
 
 function clearTransientBuffers() {
   inFlightColor.width = inFlightColor.height = 0;
@@ -274,6 +352,7 @@ async function fetchBevDiffusion() {
       return;
     }
     appliedBevDiffSeq = Math.max(appliedBevDiffSeq, seq);
+    generatedCompletions += 1;
     scene.applyDiffusionBev(bytes, meta);
     diffusionInfo.last_imagined_share = meta.imagined_share;
     diffusionInfo.bev_running = false;
@@ -413,6 +492,7 @@ async function runDiffuseView() {
     const secs = ((meta.inference_ms ?? 0) / 1000).toFixed(1);
     $("#diffusion-badge").textContent = `Wan2.1-VACE · Imagined ${pct}%${rolloutTag} · ${secs}s`;
     $("#diffusion-overlay").hidden = false;
+    generatedCompletions += 1;
     diffusionInfo.loaded = true;
     diffusionInfo.last_imagined_share = meta.imagined_share;
     status.textContent = `Diffused view ready (${secs}s · ${pct}% imagined)`;
@@ -485,9 +565,14 @@ function showTelemetry(meta) {
         : ego.motion_state === "init"
           ? "Initializing"
           : "Stationary";
+  const hist = scene?.getHistoryStats?.();
+  const rend = scene?.getRenderStats?.();
+  const histTag = hist ? ` · ${hist.activeRenderedHistory + 1}/${hist.maxSlots} views` : "";
+  const drawTag = rend?.drawFps ? ` · ${rend.drawFps} draw/s` : "";
+  const frozenTag = stats.map_frozen ? " · pose hold" : "";
   el.textContent =
     `${roadM2} m² road · ${stats.active_surfels.toLocaleString()} 3D surfels · ` +
-    `${stats.total_carved.toLocaleString()} carved · ${actors.length} tracked${riskTag} · ${motion}`;
+    `${stats.total_carved.toLocaleString()} carved · ${actors.length} tracked${riskTag}${histTag}${drawTag}${frozenTag} · ${motion}`;
   el.hidden = false;
 }
 
@@ -694,6 +779,7 @@ function stop({ keepalive = false, skipRelease = false } = {}) {
   updateDiffusionControls();
   scene.setPaused(true);
   scene.clear();
+  clearBufferedPresentation();
   clearTransientBuffers();
   latest = undefined;
   $("#freeze-reference").disabled = $("#hfov").disabled = true;
@@ -784,11 +870,12 @@ async function processFrame(time, frameMeta = null) {
       const wantBevDiff =
         $("#style").value === "world" && Boolean($("#diffusion-bev")?.checked) && Boolean(diffusionInfo.loaded);
       const safeMediaTime = Math.max(0, time);
+      const requestedTargetTime = timingMode === "buffered" ? Math.max(0, safeMediaTime - 0.5) : safeMediaTime;
       const query = new URLSearchParams({
         hfov: String(hfov),
         scale: String(scale),
         time: String(safeMediaTime),
-        target_time: String(safeMediaTime),
+        target_time: String(requestedTargetTime),
         reset: String(resetFlag),
         diffuse_bev: String(wantBevDiff),
         session_id: activeSessionId,
@@ -910,9 +997,65 @@ async function processFrame(time, frameMeta = null) {
       latest = undefined;
       if (meta.reset) {
         appliedBevDiffSeq = 0;
+        bufferedTimeline.clear();
         invalidateOverlays(`world_reset_${meta.reset_reason}`);
       }
-      if (meshCm) {
+
+      let displayTargetTimeS = meta.media_time_s;
+      let displayedAgeMs = Number((Math.max(0, video.currentTime - meta.media_time_s) * 1000).toFixed(2));
+      let bufferedFillCount = 0;
+      let deadlineMissed = false;
+      let droppedOptional = false;
+
+      if (meshCm && timingMode === "buffered") {
+        const snapColor = snapshotBufferedColor(acceptedColor);
+        const meshCopy = new Uint16Array(meshCm);
+        bufferedTimeline.push({
+          generation: meta.generation,
+          seq: meta.seq,
+          mediaTimeS: meta.media_time_s,
+          receivedMs: bodyMs,
+          meta,
+          meshMeta: meta.mesh,
+          meshCm: meshCopy,
+          colorCanvas: snapColor.canvas,
+          ego: meta.ego,
+          actors: meta.actors,
+          byteSize: snapColor.bytes + meshCopy.byteLength,
+        });
+        const plan = bufferedTimeline.select(performance.now(), video.currentTime, "buffered");
+        if (plan) {
+          displayTargetTimeS = plan.targetTimeS;
+          displayedAgeMs = plan.actualDelayMs;
+          bufferedFillCount = plan.fillEntries.length;
+          deadlineMissed = plan.deadlineMissed;
+          droppedOptional = plan.droppedOptional;
+          lastPublishedDelayMs = plan.actualDelayMs;
+          lastDisplayedTimeS = plan.targetTimeS;
+          scene.updateWorldFrame(plan.primary.meta, delta, plan.primary.meshCm, plan.primary.colorCanvas, {
+            fillEntries: plan.fillEntries,
+            refinedEgo: plan.refinedEgo,
+            refinedActors: plan.refinedActors,
+          });
+          if (pipBuffered && pipBufferedCtx) {
+            const pc = plan.primary.colorCanvas;
+            if (pipBuffered.width !== pc.width || pipBuffered.height !== pc.height) {
+              pipBuffered.width = pc.width;
+              pipBuffered.height = pc.height;
+            }
+            pipBufferedCtx.drawImage(pc, 0, 0);
+            pipBuffered.hidden = false;
+          }
+          updateDelayPill(plan);
+          syncBufferedAudio(plan.targetTimeS);
+        } else {
+          scene.updateWorldFrame(meta, delta, meshCm, acceptedColor);
+        }
+      } else if (meshCm) {
+        lastPublishedDelayMs = displayedAgeMs;
+        lastDisplayedTimeS = meta.media_time_s;
+        if (pipBuffered) pipBuffered.hidden = true;
+        updateDelayPill(null);
         scene.updateWorldFrame(meta, delta, meshCm, acceptedColor);
       } else {
         scene.updateWorld(meta, delta);
@@ -921,6 +1064,8 @@ async function processFrame(time, frameMeta = null) {
       showTelemetry(meta);
       const appliedMs = performance.now();
       const videoAtApply = video.currentTime;
+      const histStats = scene.getHistoryStats();
+      const camReport = scene.getCameraReport();
 
       const sampleRecord = {
         sessionId: meta.session_id,
@@ -930,11 +1075,18 @@ async function processFrame(time, frameMeta = null) {
         sourceId: meta.source_id,
         sourceFrameId: meta.source_frame_id,
         calibrationRev: meta.calibration_rev,
+        timingMode,
+        sceneType: meta.ego.scene_type ?? "street",
+        trackingOk: meta.ego.tracking_ok ?? true,
+        poseQuality: meta.ego.pose_quality ?? 1,
+        reprojErrorPx: meta.ego.reproj_error_px ?? 0,
+        mapFrozen: Boolean(meta.stats.map_frozen),
+        residualMotionPixels: meta.stats.residual_motion_pixels ?? 0,
         reset: meta.reset,
         resetReason: meta.reset_reason,
         motionState: meta.ego.motion_state,
         mediaTimeS: meta.media_time_s,
-        targetTimeS: meta.target_time_s,
+        targetTimeS: Number(displayTargetTimeS.toFixed(4)),
         videoAtCallback: Number(videoAtCallback.toFixed(4)),
         videoAtApply: Number(videoAtApply.toFixed(4)),
         videoAtRaf: null,
@@ -947,7 +1099,19 @@ async function processFrame(time, frameMeta = null) {
         rafMs: null,
         callbackToAppliedMs: Number((appliedMs - callbackMs).toFixed(2)),
         sourceAgeAtApplyMs: Number((Math.max(0, videoAtApply - meta.media_time_s) * 1000).toFixed(2)),
+        displayedAgeAtApplyMs: Number((Math.max(0, videoAtApply - displayTargetTimeS) * 1000).toFixed(2)),
         sourceAgeAtRafMs: null,
+        bufferedFillCount,
+        deadlineMissed,
+        droppedOptional,
+        historySlotsActive: histStats.activeHistorySlots,
+        historyRendered: histStats.activeRenderedHistory,
+        historyBytes: histStats.totalBytes,
+        historyCarved: histStats.lastCarvedVertices,
+        coverageFraction: histStats.coverageFraction,
+        stretchFraction: histStats.stretchFraction,
+        cameraRequestedHeightM: camReport.requestedHeightM,
+        cameraAchievedHeightM: camReport.achievedHeightM,
         packetFormat: format,
         packetBytes: bytes.byteLength,
         meshBytes: meta.mesh.byte_length,
@@ -1029,7 +1193,8 @@ async function processFrame(time, frameMeta = null) {
     $("#reset-world").disabled = !isWorldMode();
     updateDiffusionControls();
     $("#empty").hidden = true;
-    $("#time").textContent = time.toFixed(2) + " s";
+    const shownT = isWorldMode() && timingMode === "buffered" ? lastDisplayedTimeS : time;
+    $("#time").textContent = shownT.toFixed(2) + " s";
     const now = performance.now();
     if (!intervalStart) {
       intervalStart = now;
@@ -1130,6 +1295,7 @@ $("#pause").onclick = () => {
   cancelScheduled();
   abortPendingRequests("pause");
   invalidateOverlays("pause");
+  if (bufferedAudio && !bufferedAudio.paused) bufferedAudio.pause();
   clearTransientBuffers();
   video.pause();
   video.srcObject?.getVideoTracks().forEach((track) => {
@@ -1151,6 +1317,7 @@ $("#reset-world").onclick = () => {
   abortPendingRequests("manual_reset");
   worldNeedsReset = true;
   appliedBevDiffSeq = 0;
+  clearBufferedPresentation();
   invalidateOverlays("manual_reset");
   scene.clearWorld();
   showTelemetry(null);
@@ -1167,6 +1334,7 @@ video.addEventListener("seeking", () => {
   generation++;
   lastPresentedFrames = null;
   worldNeedsReset = true;
+  clearBufferedPresentation();
   abortPendingRequests("seek");
   invalidateOverlays("seek");
   recordTraceEvent("seek", { mediaTimeS: Number(video.currentTime.toFixed(4)) });
@@ -1241,6 +1409,48 @@ function setView(name, resetGesture = false) {
   scene.setView(view, Number($("#orbit").value), resetGesture);
 }
 
+function setTimingMode(nextMode) {
+  const mode = nextMode === "buffered" ? "buffered" : "live";
+  if (mode === timingMode) return;
+  timingMode = mode;
+  document
+    .querySelectorAll("[data-timing]")
+    .forEach((b) => b.setAttribute("aria-pressed", b.dataset.timing === timingMode));
+  if (timingMode === "live") {
+    clearBufferedPresentation();
+  }
+  recordTraceEvent("timing_mode_changed", { timingMode });
+  updateFidelityNote();
+}
+
+document.querySelectorAll("[data-timing]").forEach((b) => {
+  b.onclick = () => setTimingMode(b.dataset.timing);
+});
+if ($("#delay-pill")) {
+  $("#delay-pill").onclick = () => setTimingMode("live");
+}
+if ($("#history-slots")) {
+  $("#history-slots").onchange = () => {
+    const n = Number($("#history-slots").value) || 5;
+    scene.setHistorySlots(n);
+    recordTraceEvent("history_slots_changed", { slots: n });
+  };
+}
+if ($("#inspect-layer")) {
+  $("#inspect-layer").onchange = () => {
+    const layer = $("#inspect-layer").value || "composite";
+    scene.setInspectLayer(layer);
+    recordTraceEvent("inspect_layer_changed", { layer });
+  };
+}
+if ($("#adaptive-camera")) {
+  $("#adaptive-camera").onchange = () => {
+    const adaptive = Boolean($("#adaptive-camera").checked);
+    scene.setCameraPolicy({ fixedMode: !adaptive });
+    recordTraceEvent("camera_policy_changed", { fixedMode: !adaptive });
+  };
+}
+
 document.querySelectorAll("[data-view]").forEach((b) => {
   b.onclick = () => setView(b.dataset.view, true);
 });
@@ -1299,6 +1509,9 @@ $("#style").onchange = () => {
 scene.setMode($("#style").value);
 scene.setLabels($("#traffic").checked);
 scene.setShowDiffusionBev($("#diffusion-bev").checked);
+if ($("#history-slots")) scene.setHistorySlots(Number($("#history-slots").value) || 5);
+if ($("#inspect-layer")) scene.setInspectLayer($("#inspect-layer").value || "composite");
+if ($("#adaptive-camera")) scene.setCameraPolicy({ fixedMode: !$("#adaptive-camera").checked });
 updateDiffusionControls();
 updateFidelityNote();
 pollDiffusionStatus();
@@ -1322,19 +1535,29 @@ window.__liveDiffusion = {
 window.__liveTrace = {
   getSummary: () => ({
     clientId,
+    timingMode,
+    lastPublishedDelayMs,
+    generatedCompletions,
     sync: syncTracker.snapshot(),
     render: scene.getRenderStats(),
+    history: scene.getHistoryStats(),
+    timeline: bufferedTimeline.getStats(),
+    camera: scene.getCameraReport(),
+    sceneType: scene.getSceneType(),
     meta: { ...traceMeta },
     sampleCount: traceSamples.length,
     eventCount: traceEvents.length,
     cutTraces: cutTraces.slice(),
   }),
+  setTimingMode,
   getSamples: () => traceSamples.slice(),
   getEvents: () => traceEvents.slice(),
   reset: () => {
     traceSamples.length = 0;
     traceEvents.length = 0;
     cutTraces.length = 0;
+    generatedCompletions = 0;
+    scene.resetRenderStats?.();
     traceMeta = {
       sessionClaimMs: traceMeta.sessionClaimMs,
       firstCallbackToAppliedMs: null,
@@ -1351,6 +1574,7 @@ document.addEventListener("visibilitychange", () => {
     cancelScheduled();
     abortPendingRequests("hidden");
     invalidateOverlays("hidden");
+    if (bufferedAudio && !bufferedAudio.paused) bufferedAudio.pause();
     clearTransientBuffers();
     if (statusTimer) {
       clearTimeout(statusTimer);

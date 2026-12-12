@@ -73,6 +73,16 @@ class ZeroMeans(Enum):
     unknown = "unknown"
 
 
+class SceneType(Enum):
+    """
+    Causal scene classification separating outdoor street corridors from indoor/general spaces.
+    """
+
+    street = "street"
+    indoor = "indoor"
+    general = "general"
+
+
 class WorldMeshMeta(BaseModel):
     """
     Descriptor for the paired live static-masked depth grid carried in the same update.
@@ -95,6 +105,14 @@ class WorldMeshMeta(BaseModel):
         max_length=12,
         min_length=12,
     )
+    sharpness: confloat(ge=0.0) | None = Field(
+        None,
+        description="Mean static-region gradient sharpness score used to prioritize crisp keyframes.",
+    )
+    scene_type: SceneType | None = Field(
+        None,
+        description="Causal scene classification separating outdoor street corridors from indoor/general spaces.",
+    )
 
 
 class RotationItem(RootModel[confloat(ge=-1.01, le=1.01)]):
@@ -106,6 +124,16 @@ class MotionState(Enum):
     stationary = "stationary"
     moving = "moving"
     cut = "cut"
+
+
+class SceneType1(Enum):
+    """
+    Causal scene classification for environment rendering rules.
+    """
+
+    street = "street"
+    indoor = "indoor"
+    general = "general"
 
 
 class WorldEgo(BaseModel):
@@ -140,6 +168,21 @@ class WorldEgo(BaseModel):
     ground_y: float = Field(
         ...,
         description="Estimated road-surface Y coordinate in world metres near the ego vehicle.",
+    )
+    tracking_ok: bool | None = Field(
+        None,
+        description="True when visual odometry held a reliable geometric lock; false when tracking degraded and persistent map writes paused.",
+    )
+    pose_quality: confloat(ge=0.0, le=1.0) | None = Field(
+        None,
+        description="Normalized pose reliability score in [0, 1] combining PnP inlier count, inlier ratio, and reprojection error.",
+    )
+    reproj_error_px: confloat(ge=0.0) | None = Field(
+        None,
+        description="Median static PnP reprojection error in input pixels (0 when stationary or initializing).",
+    )
+    scene_type: SceneType1 | None = Field(
+        None, description="Causal scene classification for environment rendering rules."
     )
 
 
@@ -243,6 +286,14 @@ class WorldStats(BaseModel):
     track_ms: confloat(ge=0.0)
     mesh_ms: confloat(ge=0.0)
     pack_ms: confloat(ge=0.0)
+    residual_motion_pixels: conint(ge=0) | None = Field(
+        None,
+        description="Pixels flagged as moving by camera-motion-compensated photometric residual outside object detector masks.",
+    )
+    map_frozen: bool | None = Field(
+        None,
+        description="True when persistent static map fusion was skipped to prevent bad-pose corruption.",
+    )
 
 
 class PreviewWorldFrame(BaseModel):
