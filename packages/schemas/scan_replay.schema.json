@@ -1,13 +1,21 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ScanReplay",
-  "description": "Offline reconstruction from posed RGB and depth. Tiles in grid.png follow frame order in eight columns. R:G is big-endian axial depth in millimetres (zero unavailable), B holds source confidence 0..2 plus 4 when corroborated by another frame.",
+  "description": "Time-indexed reconstruction from posed RGB and depth. Tiles in grid.png follow frame order in eight columns. R:G is big-endian axial depth in millimetres (zero unavailable). B holds source confidence 0..2 in bits 0..1, full-window corroboration in bit 2 (+4), causal past-only corroboration in bit 3 (+8), and +1-neighbor corroboration in bit 4 (+16).",
   "type": "object", "additionalProperties": false,
   "required": ["moment", "revision", "depth_source", "width", "height", "frames"],
   "properties": {
     "moment": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
     "revision": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
     "depth_source": {"enum": ["model", "provided"]},
+    "reconstruction_scope": {
+      "enum": ["offline", "causal"],
+      "description": "Whether upstream camera poses and depth used the full clip (offline) or only causal past inputs."
+    },
+    "support_encoding": {
+      "enum": ["offline-bit2", "prefix-bits234"],
+      "description": "Bit layout of corroboration flags packed into grid.png blue channel."
+    },
     "width": {"type": "integer", "minimum": 2, "maximum": 192},
     "height": {"type": "integer", "minimum": 2, "maximum": 192},
     "frames": {
@@ -18,7 +26,8 @@
         "required": ["frame", "t", "position", "forward", "up", "fx", "fy", "cx", "cy", "lift_m"],
         "properties": {
           "frame": {"type": "integer", "minimum": 0},
-          "lift_m": {"type": "number", "minimum": 0, "maximum": 0.85, "description": "Suggested camera rise in metres, constrained by corroborated coverage and foreground distance."},
+          "lift_m": {"type": "number", "minimum": 0, "maximum": 0.85, "description": "Suggested camera rise in metres (full-clip smoothed), constrained by corroborated coverage and foreground distance."},
+          "causal_lift_m": {"type": "number", "minimum": 0, "maximum": 0.85, "description": "Causal camera rise in metres using only frames up to this timestamp (no backward smoothing or future votes)."},
           "t": {"type": "number", "minimum": 0, "description": "Seconds from the first pose."},
           "position": {"$ref": "#/$defs/ReplayVector"},
           "forward": {"$ref": "#/$defs/ReplayVector"},

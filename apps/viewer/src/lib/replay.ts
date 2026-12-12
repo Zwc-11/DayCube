@@ -2,6 +2,20 @@ import * as THREE from 'three';
 import type { ReplayFrame, ScanReplay } from '@daycube/schemas';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { SceneResources } from './sceneResources';
+import {
+  DEFAULT_LOOKAHEAD_MS,
+  MAX_CACHED_PHOTOS,
+  MAX_PHOTO_CACHE_BYTES,
+  type PassBracket,
+  type ReplayInspect,
+  type ReplayMode,
+  boundedLiftAt,
+  planReplayStep,
+  selectEvictions,
+  supportBitForPrefix,
+} from './replayPolicy';
+
+export type { ReplayInspect, ReplayMode } from './replayPolicy';
 
 /** A single shared grid. The GPU lifts each vertex along its calibrated source
  * ray. PNGs and photos both use the top-left origin (unflipped ImageBitmaps).
@@ -31,6 +45,8 @@ const vertexShader = gridShader + `
 const fragmentShader = gridShader + `
   uniform sampler2D photo;
   uniform float rank;
+  uniform float supportBit;
+  uniform float strictStatic;
   uniform vec2 viewport;
   void main() {
     vec3 raw = sampleGrid(photoUV);
@@ -39,13 +55,17 @@ const fragmentShader = gridShader + `
     vec2 dx = dFdx(photoUV) * viewport.x, dy = dFdy(photoUV) * viewport.y;
     float area = abs(dx.x * dy.y - dx.y * dy.x);
     bool seam = abs(metres(raw) - axial) > 0.025 + 0.055 * axial;
-    if (valid < 0.9999 || metres(raw) <= 0.2 || (seam && (rank > 0.0 || area < 0.03))) discard;
-    bool confirmed = raw.b >= 4.0;
+    float conf = mod(raw.b, 4.0);
+    bool confirmed = floor(mod(raw.b / supportBit, 2.0)) > 0.5;
+    if (valid < 0.9999 || metres(raw) <= 0.2) discard;
+    // In guarded buffered gap-fill mode, future frames may only supply corroborated non-seam static surfaces.
+    if (strictStatic > 0.5 && (seam || !confirmed || conf < 0.5)) discard;
+    if (seam && (rank > 0.0 || area < 0.03)) discard;
     if (rank > 0.0 && !confirmed) discard;
     // Disjoint depth intervals preserve true self-occlusion within each source.
     // Historical surfaces can only appear through holes in the nearer-time layer.
     gl_FragDepth = ((seam ? 3.0 : rank) + gl_FragCoord.z) * 0.25;
-    gl_FragColor = vec4(texture2D(photo, photoUV).rgb, seam ? 0.3 : confirmed ? 1.0 : raw.b > 0.0 ? 0.6 : 0.5);
+    gl_FragColor = vec4(texture2D(photo, photoUV).rgb, seam ? 0.3 : confirmed ? 1.0 : conf > 0.0 ? 0.6 : 0.5);
   }
 `;
 
@@ -69,6 +89,41 @@ const resolveShader = `
     gl_FragColor = primary.a > 0.25 ? vec4(color, 1.) : vec4(0.);
   }
 `;
+
+// Preserve every covered past pixel bit-for-bit; fill empty pixels from the buffered candidate only.
+// Supports independent inspection of observed, newly filled, unknown, and provenance status layers.
+const fillCompositeShader = `
+  uniform sampler2D pastTex, bufTex;
+  uniform float inspectMode;
+  varying vec2 vUv;
+  void main() {
+    vec4 past = texture2D(pastTex, vUv);
+    vec4 buf = texture2D(bufTex, vUv);
+    bool hasPast = past.a > 0.5;
+    bool hasFill = !hasPast && buf.a > 0.5;
+    if (inspectMode < 0.5) {
+      gl_FragColor = hasPast ? vec4(past.rgb, 1.0) : hasFill ? vec4(buf.rgb, 1.0) : vec4(0.0);
+    } else if (inspectMode < 1.5) {
+      gl_FragColor = hasPast ? vec4(past.rgb, 1.0) : vec4(0.0);
+    } else if (inspectMode < 2.5) {
+      gl_FragColor = hasFill ? vec4(buf.rgb, 1.0) : vec4(0.0);
+    } else if (inspectMode < 3.5) {
+      gl_FragColor = (!hasPast && !hasFill) ? vec4(1.0, 0.25, 0.25, 1.0) : vec4(0.0);
+    } else {
+      gl_FragColor = hasPast ? vec4(0.18, 0.78, 0.42, 1.0) : hasFill ? vec4(0.24, 0.58, 1.0, 1.0) : vec4(0.0);
+    }
+  }
+`;
+
+function inspectCode(mode: ReplayInspect): number {
+  switch (mode) {
+    case 'observed': return 1;
+    case 'filled': return 2;
+    case 'unknown': return 3;
+    case 'status': return 4;
+    default: return 0;
+  }
+}
 
 export function interval(frames: ReplayFrame[], t: number): number {
   let lo = 0, hi = frames.length - 1;
@@ -97,7 +152,31 @@ async function texture(url: string, signal: AbortSignal, grid = false) {
   return result;
 }
 
-export type ReplayInput = { clock: () => number; following: boolean; elevated: boolean };
+export type ReplayInput = {
+  clock: () => number;
+  following: boolean;
+  elevated: boolean;
+  mode?: ReplayMode;
+  lookaheadMs?: number;
+  inspect?: ReplayInspect;
+};
+
+export interface ReplayStats {
+  mode: ReplayMode;
+  inspect: ReplayInspect;
+  lookaheadMs: number;
+  reconstructionScope: 'offline' | 'causal';
+  supportEncoding: 'offline-bit2' | 'prefix-bits234';
+  targetTimeS: number;
+  pastCutoffS: number;
+  bufferCutoffS: number;
+  effectiveDelayMs: number;
+  achievedLiftM: number;
+  cachedPhotos: number;
+  cachedBytes: number;
+  draws: number;
+  lastDrawMs: number;
+}
 
 /** The caller owns resources even when loading fails or is cancelled midway. */
 export async function openReplay(
@@ -132,6 +211,7 @@ export async function openReplay(
   const size = new THREE.Vector2();
   const scene = new THREE.Scene();
   resources.own(() => sheet.dispose());
+  const hasPrefixBits = data.support_encoding === 'prefix-bits234';
   const layers = Array.from({ length: 3 }, (_, rank) => {
     const material = new THREE.ShaderMaterial({
       vertexShader, fragmentShader, side: THREE.DoubleSide,
@@ -140,6 +220,7 @@ export async function openReplay(
         viewport: { value: size },
         tile: { value: new THREE.Vector2() }, lens: { value: new THREE.Vector4() },
         photo: { value: null }, rank: { value: rank },
+        supportBit: { value: 4.0 }, strictStatic: { value: 0.0 },
       },
     });
     const mesh = new THREE.Mesh(sheet, material);
@@ -148,8 +229,13 @@ export async function openReplay(
     resources.own(() => material.dispose());
     return mesh;
   });
-  const a = new THREE.WebGLRenderTarget(), b = new THREE.WebGLRenderTarget();
-  resources.own(() => { a.dispose(); b.dispose(); });
+  const rtOpts = { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: true };
+  const colorRtOpts = { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: false };
+  const a = new THREE.WebGLRenderTarget(1, 1, rtOpts);
+  const b = new THREE.WebGLRenderTarget(1, 1, rtOpts);
+  const pastRT = new THREE.WebGLRenderTarget(1, 1, colorRtOpts);
+  const bufRT = new THREE.WebGLRenderTarget(1, 1, colorRtOpts);
+  resources.own(() => { a.dispose(); b.dispose(); pastRT.dispose(); bufRT.dispose(); });
   const resolve = new THREE.ShaderMaterial({
     vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0., 1.); }',
     fragmentShader: resolveShader,
@@ -159,6 +245,15 @@ export async function openReplay(
   const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), resolve);
   quad.frustumCulled = false;
   resources.own(() => { resolve.dispose(); quad.geometry.dispose(); });
+  const fillComposite = new THREE.ShaderMaterial({
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0., 1.); }',
+    fragmentShader: fillCompositeShader,
+    uniforms: { pastTex: { value: pastRT.texture }, bufTex: { value: bufRT.texture }, inspectMode: { value: 0 } },
+    depthTest: false, depthWrite: false,
+  });
+  const fillQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), fillComposite);
+  fillQuad.frustumCulled = false;
+  resources.own(() => { fillComposite.dispose(); fillQuad.geometry.dispose(); });
   function resize() {
     const w = Math.max(1, root.clientWidth), h = Math.max(1, root.clientHeight);
     camera.aspect = w / h;
@@ -166,6 +261,8 @@ export async function openReplay(
     renderer.getDrawingBufferSize(size);
     a.setSize(size.x, size.y);
     b.setSize(size.x, size.y);
+    pastRT.setSize(size.x, size.y);
+    bufRT.setSize(size.x, size.y);
     camera.updateProjectionMatrix();
     dirty = true;
   }
@@ -174,36 +271,86 @@ export async function openReplay(
   resources.own(() => observer.disconnect());
   resize();
 
-  // Keep two extra frames on either side of the six visible slots. A seek
-  // cancels out-of-window loads. Each texture belongs to one manifest revision.
-  const photos = new Map<number, { abort: AbortController; image?: THREE.Texture; ready: Promise<void> }>();
+  // Bounded incremental photo cache enforcing both slot count and decoded RGBA byte limits.
+  // Strict past mode never fetches any frame beyond pastMaxIndex.
+  const photos = new Map<
+    number,
+    { abort: AbortController; image?: THREE.Texture; bytes: number; lastUsed: number; ready: Promise<void> }
+  >();
+  let useTick = 0;
+  let cachedBytes = 0;
   function drop(i: number) {
-    const entry = photos.get(i)!;
+    const entry = photos.get(i);
+    if (!entry) return;
     photos.delete(i);
+    cachedBytes = Math.max(0, cachedBytes - entry.bytes);
     entry.abort.abort();
     entry.image?.dispose();
   }
-  resources.own(() => { for (const i of photos.keys()) drop(i); });
-  function loadWindow(left: number) {
-    for (const i of photos.keys()) if (i < left - 4 || i > left + 5) drop(i);
-    for (let i = Math.max(0, left - 4); i <= Math.min(frames.length - 1, left + 5); i++) {
-      if (photos.has(i)) continue;
-      const abort = new AbortController();
-      const ready = texture(base + String(i).padStart(5, '0') + '.jpg', abort.signal).then((image) => {
-        if (abort.signal.aborted) { image.dispose(); return; }
-        photos.get(i)!.image = image;
-        dirty = true;
-      }).catch(() => { if (!abort.signal.aborted) onError(); });
-      photos.set(i, { abort, ready });
+  resources.own(() => { for (const i of [...photos.keys()]) drop(i); });
+
+  function enforceCacheBounds(pinned: Set<number>) {
+    const list = [...photos.entries()].map(([index, entry]) => ({
+      index,
+      bytes: entry.bytes,
+      lastUsed: entry.lastUsed,
+    }));
+    for (const evictIdx of selectEvictions(list, pinned, MAX_CACHED_PHOTOS, MAX_PHOTO_CACHE_BYTES)) {
+      drop(evictIdx);
     }
   }
 
+  function loadPlanWindow(windowRange: [number, number], required: number[], maxAllowedIndex: number) {
+    const [lo, hi] = windowRange;
+    const pinned = new Set<number>(required);
+    useTick++;
+    for (const i of required) {
+      const existing = photos.get(i);
+      if (existing) existing.lastUsed = useTick;
+    }
+    for (const i of [...photos.keys()]) {
+      if ((i < lo || i > hi || i > maxAllowedIndex) && !pinned.has(i)) drop(i);
+    }
+    for (let i = lo; i <= Math.min(hi, maxAllowedIndex); i++) {
+      const existing = photos.get(i);
+      if (existing) {
+        existing.lastUsed = useTick;
+        continue;
+      }
+      const abort = new AbortController();
+      const entry: { abort: AbortController; image?: THREE.Texture; bytes: number; lastUsed: number; ready: Promise<void> } = {
+        abort,
+        bytes: 0,
+        lastUsed: useTick,
+        ready: Promise.resolve(),
+      };
+      entry.ready = texture(base + String(i).padStart(5, '0') + '.jpg', abort.signal).then((image) => {
+        if (abort.signal.aborted) { image.dispose(); return; }
+        const item = photos.get(i);
+        if (!item) { image.dispose(); return; }
+        item.image = image;
+        item.bytes = image.image.width * image.image.height * 4;
+        cachedBytes += item.bytes;
+        enforceCacheBounds(pinned);
+        dirty = true;
+      }).catch(() => { if (!abort.signal.aborted) onError(); });
+      photos.set(i, entry);
+    }
+    enforceCacheBounds(pinned);
+  }
+
   const look = new THREE.Vector3(), forward = new THREE.Vector3(), end = new THREE.Vector3();
-  function follow(first: ReplayFrame, second: ReplayFrame, k: number) {
+  let achievedLiftM = 0;
+  function follow(bracket: PassBracket, mode: ReplayMode) {
+    const first = frames[bracket.left], second = frames[bracket.right];
+    const k = bracket.left === bracket.right ? 0 : bracket.phase;
     camera.position.fromArray(first.position).lerp(end.fromArray(second.position), k);
     forward.fromArray(first.forward).lerp(end.fromArray(second.forward), k).normalize();
     controls.target.copy(camera.position).addScaledVector(forward, 3);
-    const lift = input.elevated ? THREE.MathUtils.lerp(first.lift_m, second.lift_m, k) : 0;
+    const l0 = boundedLiftAt(frames, bracket.left, bracket.maxIndex, mode);
+    const l1 = boundedLiftAt(frames, bracket.right, bracket.maxIndex, mode);
+    const lift = input.elevated ? THREE.MathUtils.lerp(l0, l1, k) : 0;
+    achievedLiftM = Math.round(lift * 10000) / 10000;
     // Retreat along the horizontal component only. Pitch must not change the rise.
     camera.position.addScaledVector(end.set(forward.x, 0, forward.z), -0.75 * lift);
     camera.position.y += lift;
@@ -216,12 +363,27 @@ export async function openReplay(
     controls.update();
   }
 
-  function project(target: THREE.WebGLRenderTarget, index: number, step: number) {
+  function projectPrefix(
+    target: THREE.WebGLRenderTarget,
+    startIndex: number,
+    step: number,
+    maxIndex: number,
+    mode: ReplayMode,
+    strictAfterTimeS: number | null,
+  ) {
     for (let rank = 0; rank < layers.length; rank++) {
-      const i = index + step * rank, f = frames[i], mesh = layers[rank];
-      const photo = photos.get(i)?.image;
-      mesh.visible = !!photo && Math.abs(f.t - frames[index].t) <= 2;
+      const i = startIndex + step * rank;
+      const mesh = layers[rank];
+      if (i < 0 || i > maxIndex) {
+        mesh.visible = false;
+        continue;
+      }
+      const f = frames[i];
+      const entry = photos.get(i);
+      const photo = entry?.image;
+      mesh.visible = !!photo && Math.abs(f.t - frames[startIndex].t) <= 2;
       if (!mesh.visible) continue;
+      if (entry) entry.lastUsed = ++useTick;
       mesh.position.fromArray(f.position);
       mesh.up.fromArray(f.up);
       // Mesh.lookAt points local +Z at its target. The source camera looks down -Z.
@@ -230,44 +392,145 @@ export async function openReplay(
       u.lens.value.set(f.fx, f.fy, f.cx, f.cy);
       u.tile.value.set((i % 8) * width, Math.floor(i / 8) * height);
       u.photo.value = photo;
+      u.supportBit.value = mode === 'offline' ? 4.0 : supportBitForPrefix(i, maxIndex, hasPrefixBits);
+      u.strictStatic.value = strictAfterTimeS !== null && f.t > strictAfterTimeS + 1e-8 ? 1.0 : 0.0;
     }
     renderer.setRenderTarget(target);
     renderer.render(scene, camera);
   }
 
+  function renderResolved(
+    outTarget: THREE.WebGLRenderTarget | null,
+    bracket: PassBracket,
+    mode: ReplayMode,
+    strictAfterTimeS: number | null,
+  ) {
+    projectPrefix(a, bracket.startA, -1, bracket.maxIndex, mode, strictAfterTimeS);
+    projectPrefix(b, bracket.startB, 1, bracket.maxIndex, mode, strictAfterTimeS);
+    resolve.uniforms.phase.value = bracket.phase;
+    resolve.uniforms.adjacent.value = bracket.adjacent;
+    renderer.setRenderTarget(outTarget);
+    renderer.render(quad, camera);
+  }
+
+  const stats: ReplayStats = {
+    mode: input.mode ?? 'offline',
+    inspect: input.inspect ?? 'composite',
+    lookaheadMs: input.lookaheadMs ?? DEFAULT_LOOKAHEAD_MS,
+    reconstructionScope: data.reconstruction_scope ?? 'offline',
+    supportEncoding: data.support_encoding ?? 'offline-bit2',
+    targetTimeS: 0,
+    pastCutoffS: 0,
+    bufferCutoffS: 0,
+    effectiveDelayMs: 0,
+    achievedLiftM: 0,
+    cachedPhotos: 0,
+    cachedBytes: 0,
+    draws: 0,
+    lastDrawMs: 0,
+  };
+
+  let last = NaN,
+    lastMode: ReplayMode = input.mode ?? 'offline',
+    lastInspect: ReplayInspect = input.inspect ?? 'composite',
+    lastLookaheadMs = input.lookaheadMs ?? DEFAULT_LOOKAHEAD_MS,
+    wasFollowing = false,
+    raised = false;
+
   const live = {
-    camera, controls, frames: 0,
+    camera, controls, frames: 0, stats,
+    invalidate() { dirty = true; },
     get settled() {
-      if (dirty || last !== input.clock()) return false;
+      const mode = input.mode ?? 'offline';
+      const inspect = input.inspect ?? 'composite';
+      const lookaheadMs = input.lookaheadMs ?? DEFAULT_LOOKAHEAD_MS;
+      if (
+        dirty ||
+        last !== input.clock() ||
+        mode !== lastMode ||
+        inspect !== lastInspect ||
+        lookaheadMs !== lastLookaheadMs ||
+        input.following !== wasFollowing ||
+        raised !== input.elevated
+      ) return false;
       for (const p of photos.values()) if (!p.image) return false;
       return true;
     },
   };
-  let last = NaN, left = interval(frames, input.clock()), wasFollowing = false, raised = false;
-  loadWindow(left);
-  await Promise.all([photos.get(left)!.ready, photos.get(left + 1)!.ready]);
+
+  const initialPlan = planReplayStep(data, input.clock(), {
+    mode: lastMode,
+    lookaheadMs: lastLookaheadMs,
+    following: input.following,
+  });
+  const initMax = lastMode === 'past' ? initialPlan.pastMaxIndex : initialPlan.bufferMaxIndex;
+  loadPlanWindow(initialPlan.prefetchWindow, initialPlan.requiredIndices, initMax);
+  await Promise.all(initialPlan.requiredIndices.map((idx) => photos.get(idx)!.ready));
   if (cancel.signal.aborted) return;
+
   function draw() {
     if (document.visibilityState !== 'visible' || !root.clientWidth || !root.clientHeight) return;
     const t = input.clock();
-    if (!dirty && t === last && input.following === wasFollowing && raised === input.elevated) return;
-    const next = interval(frames, t);
-    if (next !== left) { left = next; loadWindow(left); }
-    if (!photos.get(left)?.image || !photos.get(left + 1)?.image) return;
-    const first = frames[left], second = frames[left + 1];
-    let k = THREE.MathUtils.clamp((t - first.t) / (second.t - first.t), 0, 1);
-    if (second.t - first.t > 2) k = k <= 0.5 ? 0 : 1;
-    if (input.following || !live.frames) follow(first, second, k);
-    const gap = second.t - first.t > 2;
-    project(a, gap && k === 1 ? left + 1 : left, -1);
-    project(b, gap && k === 0 ? left : left + 1, 1);
-    resolve.uniforms.phase.value = k;
-    resolve.uniforms.adjacent.value = k > 0 && k < 1 && Math.max(k, 1 - k) * (second.t - first.t) <= 0.8 ? 1 : 0;
-    renderer.setRenderTarget(null);
-    renderer.render(quad, camera);
+    const mode: ReplayMode = input.mode ?? 'offline';
+    const inspect: ReplayInspect = input.inspect ?? 'composite';
+    const lookaheadMs = input.lookaheadMs ?? DEFAULT_LOOKAHEAD_MS;
+    if (
+      !dirty &&
+      t === last &&
+      mode === lastMode &&
+      inspect === lastInspect &&
+      lookaheadMs === lastLookaheadMs &&
+      input.following === wasFollowing &&
+      raised === input.elevated
+    ) return;
+
+    const plan = planReplayStep(data, t, { mode, lookaheadMs, following: input.following });
+    const maxAllowed = mode === 'past' ? plan.pastMaxIndex : plan.bufferMaxIndex;
+    loadPlanWindow(plan.prefetchWindow, plan.requiredIndices, maxAllowed);
+    for (const idx of plan.requiredIndices) {
+      if (!photos.get(idx)?.image) return;
+    }
+
+    const drawStart = performance.now();
+    if (input.following || !live.frames) follow(plan.poseBracket, mode);
+    else achievedLiftM = 0;
+
+    if (mode === 'buffered-fill' || mode === 'buffered-guarded') {
+      // Pass 1: strict past view (<= targetTimeS), identical camera pose, lens, and viewport.
+      renderResolved(pastRT, plan.pastPass, 'past', null);
+      // Pass 2: buffered candidate (<= targetTimeS + lookaheadS), optionally gating future frames to static corroborated pixels.
+      const strictCutoff = mode === 'buffered-guarded' ? plan.targetTimeS : null;
+      renderResolved(bufRT, plan.bufferPass!, mode, strictCutoff);
+      fillComposite.uniforms.inspectMode.value = inspectCode(inspect);
+      renderer.setRenderTarget(null);
+      renderer.render(fillQuad, camera);
+    } else if (mode === 'buffered') {
+      renderResolved(null, plan.bufferPass!, 'buffered', null);
+    } else if (mode === 'past') {
+      renderResolved(null, plan.pastPass, 'past', null);
+    } else {
+      renderResolved(null, plan.pastPass, 'offline', null);
+    }
+
     live.frames++;
+    stats.mode = mode;
+    stats.inspect = inspect;
+    stats.lookaheadMs = lookaheadMs;
+    stats.targetTimeS = plan.targetTimeS;
+    stats.pastCutoffS = plan.pastCutoffS;
+    stats.bufferCutoffS = plan.bufferCutoffS;
+    stats.effectiveDelayMs = plan.effectiveDelayMs;
+    stats.achievedLiftM = achievedLiftM;
+    stats.cachedPhotos = photos.size;
+    stats.cachedBytes = cachedBytes;
+    stats.draws = live.frames;
+    stats.lastDrawMs = Math.round((performance.now() - drawStart) * 100) / 100;
+
     dirty = false;
     last = t;
+    lastMode = mode;
+    lastInspect = inspect;
+    lastLookaheadMs = lookaheadMs;
     wasFollowing = input.following;
     raised = input.elevated;
   }

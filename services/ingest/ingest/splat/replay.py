@@ -23,28 +23,36 @@ MAX_VIEWS = 80
 COLUMNS = 8
 
 
-def corroborated(
+def corroborated_prefixes(
     depth: np.ndarray,
     confidence: np.ndarray,
     rgb: np.ndarray,
     poses: np.ndarray,
     intrinsics: np.ndarray,
     times: np.ndarray,
-) -> np.ndarray:
-    """Compare axial metres and RGB in other cameras. A nearer occluder abstains.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compare axial metres and RGB in neighboring cameras and return exact prefix support masks.
 
-    A farther return is evidence of empty space at the proposed surface. Let it
-    veto one agreeing view, so a moving foreground rarely enters the background.
+    Returns ``(support_full, support_0, support_1)``:
+    - ``support_full`` (bit 2, +4): voters ``{i-2, i-1, i+1, i+2}`` within 2.0 s (offline / ``i <= cutoff - 2``).
+    - ``support_0`` (bit 3, +8): strictly causal voters ``{i-2, i-1}`` within 2.0 s (exact when ``i == cutoff``).
+    - ``support_1`` (bit 4, +16): voters ``{i-2, i-1, i+1}`` within 2.0 s (exact when ``i == cutoff - 1``).
+
+    A nearer occluder abstains; a farther return is evidence of empty space and vetoes one agreeing view.
     """
     n, h, w = depth.shape
     y, x = np.mgrid[:h, :w].astype(np.float32)
     u, v = (x + 0.5) / w, (y + 0.5) / h
-    supported = np.zeros_like(depth, dtype=bool)
+    support_full = np.zeros_like(depth, dtype=bool)
+    support_0 = np.zeros_like(depth, dtype=bool)
+    support_1 = np.zeros_like(depth, dtype=bool)
     for i, z in enumerate(depth):
         fx, fy, cx, cy = intrinsics[i]
         camera = np.stack(((u - cx) * z / fx, (cy - v) * z / fy, -z), axis=-1)
         world = camera @ poses[i, :3, :3].T + poses[i, :3, 3]
-        votes = np.zeros((h, w), np.int8)
+        votes_past = np.zeros((h, w), np.int8)
+        vote_p1 = np.zeros((h, w), np.int8)
+        vote_p2 = np.zeros((h, w), np.int8)
         for j in range(max(0, i - 2), min(n, i + 3)):
             if j == i or abs(times[i] - times[j]) > 2.0:
                 continue
@@ -59,10 +67,37 @@ def corroborated(
             valid &= (measured > 0.2) & (confidence[j][ij] > 0)
             tolerance = 0.05 + 0.055 * predicted
             similar = np.abs(rgb[j][ij].astype(np.int16) - rgb[i]).sum(axis=-1) <= 96
-            votes += valid & (np.abs(measured - predicted) <= tolerance) & similar
-            votes -= valid & (measured > predicted + tolerance)
-        supported[i] = (votes > 0) & (z > 0.2) & (confidence[i] > 0)
-    return supported
+            delta = (valid & (np.abs(measured - predicted) <= tolerance) & similar).astype(np.int8) - (
+                valid & (measured > predicted + tolerance)
+            ).astype(np.int8)
+            if j < i:
+                votes_past += delta
+            elif j == i + 1:
+                vote_p1 = delta
+            else:
+                vote_p2 = delta
+        base_ok = (z > 0.2) & (confidence[i] > 0)
+        support_0[i] = (votes_past > 0) & base_ok
+        support_1[i] = ((votes_past + vote_p1) > 0) & base_ok
+        support_full[i] = ((votes_past + vote_p1 + vote_p2) > 0) & base_ok
+    return support_full, support_0, support_1
+
+
+def corroborated(
+    depth: np.ndarray,
+    confidence: np.ndarray,
+    rgb: np.ndarray,
+    poses: np.ndarray,
+    intrinsics: np.ndarray,
+    times: np.ndarray,
+) -> np.ndarray:
+    """Compare axial metres and RGB in other cameras. A nearer occluder abstains.
+
+    A farther return is evidence of empty space at the proposed surface. Let it
+    veto one agreeing view, so a moving foreground rarely enters the background.
+    """
+    support_full, _, _ = corroborated_prefixes(depth, confidence, rgb, poses, intrinsics, times)
+    return support_full
 
 
 def replay_index(moment: Path) -> dict | None:
@@ -108,6 +143,9 @@ def build_replay(
     *,
     limit: int = MAX_VIEWS,
     exclude: frozenset[int] = frozenset(),
+    capture_dir: Path | None = None,
+    start_frame: int = 0,
+    end_frame: int | None = None,
 ) -> dict:
     """Write to a private staging folder. Excluded frame IDs never vote or provide colour."""
     from PIL import Image
@@ -117,7 +155,8 @@ def build_replay(
     scene = read_json(moment / "scene.json")
     if scene.get("kind") != "camera-path" or scene.get("video") != "video.mp4":
         raise ValueError("Expected a scan with a video.mp4")
-    video, capture = moment / "video.mp4", moment / "capture"
+    video = moment / "video.mp4"
+    capture = capture_dir if capture_dir is not None else moment / "capture"
     width, height, count = dataset._video_size(video)
     odo = dataset.read_odometry(capture, width, height)
     if count != len(odo.t):
@@ -126,7 +165,11 @@ def build_replay(
     if n < 2 or not np.isfinite(odo.t).all() or (np.diff(odo.t) <= 0).any() or (np.diff(odo.frame) != 1).any():
         raise ValueError("Expected increasing timestamps and consecutive frame numbers")
     # Selection uses only pose indices. A withheld photograph cannot influence the selected set.
-    picks = np.linspace(0, n - 1, min(limit, n), dtype=int)
+    lo = max(0, int(start_frame))
+    hi = (n - 1) if end_frame is None else min(n - 1, int(end_frame))
+    if hi - lo + 1 < 2:
+        raise ValueError("At least two source frames are required in range")
+    picks = np.linspace(lo, hi, min(limit, hi - lo + 1), dtype=int)
     picks = np.array([i for i in picks if int(odo.frame[i]) not in exclude], dtype=int)
     if len(picks) < 2:
         raise ValueError("At least two source frames are required")
@@ -147,32 +190,48 @@ def build_replay(
         raise ValueError("One or more frames lack usable depth")
     small = dataset.extract(video, picks, output, size)
     rgb = np.stack([np.asarray(Image.fromarray(im).resize((w, h), Image.Resampling.BILINEAR)) for im in small])
-    support = corroborated(depth.astype(np.float32) / 1000, confidence, rgb, poses, intrinsics, times)
+    support, support_0, support_1 = corroborated_prefixes(
+        depth.astype(np.float32) / 1000, confidence, rgb, poses, intrinsics, times
+    )
     # Vertical disocclusion is roughly fy * rise * |1/z_front - 1/z_back|.
     # Bound its 99.9th percentile to 0.8% of the source image height, then
     # restrict motion further if foreground is close or few rays are supported.
     near_m = np.percentile(depth, 15, axis=(1, 2)) * 0.001
     disparity = np.abs(np.diff(1000.0 / depth.clip(200), axis=1))
     risk = intrinsics[:, 1] * np.percentile(disparity, 99.9, axis=(1, 2))
-    lift = np.minimum(np.minimum(0.85, 0.18 * near_m), 0.008 / risk.clip(0.001))
-    lift *= np.minimum(1, support.mean(axis=(1, 2)) / 0.60)
+    base_lift = np.minimum(np.minimum(0.85, 0.18 * near_m), 0.008 / risk.clip(0.001))
+
+    # Full-clip smoothed lift for the offline reference view.
+    lift = base_lift * np.minimum(1, support.mean(axis=(1, 2)) / 0.60)
     # Anticipate difficult geometry and avoid pumping the camera at each keyframe.
     for k in range(1, len(lift)):
         lift[k] = min(lift[k], lift[k - 1] + 0.4 * (times[k] - times[k - 1]))
     for k in range(len(lift) - 2, -1, -1):
         lift[k] = min(lift[k], lift[k + 1] + 0.4 * (times[k + 1] - times[k]))
+
+    # Strictly causal lift: depends only on frame k and earlier frames (no future votes or backward smoothing).
+    causal_lift = base_lift * np.minimum(1, support_0.mean(axis=(1, 2)) / 0.60)
+    for k in range(1, len(causal_lift)):
+        causal_lift[k] = min(causal_lift[k], causal_lift[k - 1] + 0.4 * (times[k] - times[k - 1]))
+
     atlas = np.zeros((((len(picks) + COLUMNS - 1) // COLUMNS) * h, COLUMNS * w, 3), np.uint8)
     frames = []
     for k, pose in enumerate(poses):
         row, col = divmod(k, COLUMNS)
         tile = atlas[row * h : (row + 1) * h, col * w : (col + 1) * w]
         tile[..., 0], tile[..., 1] = depth[k] >> 8, depth[k] & 255
-        tile[..., 2] = confidence[k] + 4 * support[k]
+        tile[..., 2] = (
+            confidence[k]
+            + 4 * support[k].astype(np.uint8)
+            + 8 * support_0[k].astype(np.uint8)
+            + 16 * support_1[k].astype(np.uint8)
+        )
         fx, fy, cx, cy = intrinsics[k]
         frames.append(
             {
                 "frame": int(frame_ids[k]),
                 "lift_m": round(float(lift[k]), 4),
+                "causal_lift_m": round(float(causal_lift[k]), 4),
                 "t": float(times[k]),
                 "position": pose[:3, 3].tolist(),
                 "forward": (-pose[:3, 2]).tolist(),
@@ -196,6 +255,8 @@ def build_replay(
         "height": h,
         "frames": frames,
         "depth_source": "model" if model else "provided",
+        "reconstruction_scope": "offline",
+        "support_encoding": "prefix-bits234",
     }
     digest = hashlib.sha256(json.dumps(index, sort_keys=True, allow_nan=False).encode())
     for path in sorted(output.iterdir()):

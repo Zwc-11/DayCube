@@ -22,6 +22,24 @@ class DepthSource(Enum):
     provided = "provided"
 
 
+class ReconstructionScope(Enum):
+    """
+    Whether upstream camera poses and depth used the full clip (offline) or only causal past inputs.
+    """
+
+    offline = "offline"
+    causal = "causal"
+
+
+class SupportEncoding(Enum):
+    """
+    Bit layout of corroboration flags packed into grid.png blue channel.
+    """
+
+    offline_bit2 = "offline-bit2"
+    prefix_bits234 = "prefix-bits234"
+
+
 class ReplayVector(RootModel[list[float]]):
     root: list[float] = Field(..., max_length=3, min_length=3)
 
@@ -37,7 +55,11 @@ class Frame(BaseModel):
     frame: conint(ge=0)
     lift_m: confloat(ge=0.0, le=0.85) = Field(
         ...,
-        description="Suggested camera rise in metres, constrained by corroborated coverage and foreground distance.",
+        description="Suggested camera rise in metres (full-clip smoothed), constrained by corroborated coverage and foreground distance.",
+    )
+    causal_lift_m: confloat(ge=0.0, le=0.85) | None = Field(
+        None,
+        description="Causal camera rise in metres using only frames up to this timestamp (no backward smoothing or future votes).",
     )
     t: confloat(ge=0.0) = Field(..., description="Seconds from the first pose.")
     position: ReplayVector
@@ -51,7 +73,7 @@ class Frame(BaseModel):
 
 class ScanReplay(BaseModel):
     """
-    Offline reconstruction from posed RGB and depth. Tiles in grid.png follow frame order in eight columns. R:G is big-endian axial depth in millimetres (zero unavailable), B holds source confidence 0..2 plus 4 when corroborated by another frame.
+    Time-indexed reconstruction from posed RGB and depth. Tiles in grid.png follow frame order in eight columns. R:G is big-endian axial depth in millimetres (zero unavailable). B holds source confidence 0..2 in bits 0..1, full-window corroboration in bit 2 (+4), causal past-only corroboration in bit 3 (+8), and +1-neighbor corroboration in bit 4 (+16).
     """
 
     model_config = ConfigDict(
@@ -60,6 +82,14 @@ class ScanReplay(BaseModel):
     moment: constr(pattern=r"^[A-Za-z0-9_-]+$")
     revision: constr(pattern=r"^[a-f0-9]{32}$")
     depth_source: DepthSource
+    reconstruction_scope: ReconstructionScope | None = Field(
+        None,
+        description="Whether upstream camera poses and depth used the full clip (offline) or only causal past inputs.",
+    )
+    support_encoding: SupportEncoding | None = Field(
+        None,
+        description="Bit layout of corroboration flags packed into grid.png blue channel.",
+    )
     width: conint(ge=2, le=192)
     height: conint(ge=2, le=192)
     frames: list[Frame] = Field(..., max_length=80, min_length=2)

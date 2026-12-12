@@ -831,12 +831,20 @@ export interface Cited {
 export type ReplayVector = [number, number, number];
 
 /**
- * Offline reconstruction from posed RGB and depth. Tiles in grid.png follow frame order in eight columns. R:G is big-endian axial depth in millimetres (zero unavailable), B holds source confidence 0..2 plus 4 when corroborated by another frame.
+ * Time-indexed reconstruction from posed RGB and depth. Tiles in grid.png follow frame order in eight columns. R:G is big-endian axial depth in millimetres (zero unavailable). B holds source confidence 0..2 in bits 0..1, full-window corroboration in bit 2 (+4), causal past-only corroboration in bit 3 (+8), and +1-neighbor corroboration in bit 4 (+16).
  */
 export interface ScanReplay {
   moment: string;
   revision: string;
   depth_source: "model" | "provided";
+  /**
+   * Whether upstream camera poses and depth used the full clip (offline) or only causal past inputs.
+   */
+  reconstruction_scope?: "offline" | "causal";
+  /**
+   * Bit layout of corroboration flags packed into grid.png blue channel.
+   */
+  support_encoding?: "offline-bit2" | "prefix-bits234";
   width: number;
   height: number;
   /**
@@ -851,9 +859,13 @@ export interface ScanReplay {
 export interface ReplayFrame {
   frame: number;
   /**
-   * Suggested camera rise in metres, constrained by corroborated coverage and foreground distance.
+   * Suggested camera rise in metres (full-clip smoothed), constrained by corroborated coverage and foreground distance.
    */
   lift_m: number;
+  /**
+   * Causal camera rise in metres using only frames up to this timestamp (no backward smoothing or future votes).
+   */
+  causal_lift_m?: number;
   /**
    * Seconds from the first pose.
    */
