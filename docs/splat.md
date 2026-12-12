@@ -1,7 +1,10 @@
 # Scans in 3D (Gaussian splats)
 
+For a video scan with moving people, start with [3D replay](scan-replay.md).
+It uses the existing poses and depth and keeps the static scene available for comparison.
+
 A LiDAR scan (Stray Scanner, [phone.md](phone.md)) becomes a 3D scene you can walk through in the
-viewer. There are two stages, and the viewer shows the best one available:
+viewer. There are two stages for a static splat.
 
 1. **LiDAR preview** (minutes, no GPU): the LiDAR's own returns as coloured dots, plus ARKit's
    estimates past the LiDAR's range as larger ones.

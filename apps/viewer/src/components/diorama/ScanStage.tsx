@@ -1,19 +1,19 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { Footprints, Maximize2 } from 'lucide-react';
 import type { SceneMesh, SceneSplat, SplatCameras } from '@daycube/api-client';
+import type { ScanReplay } from '@daycube/schemas';
 import { backendBridge } from '../../lib/backendBridge';
 import { PLAYBACK_TICK_MS, type PlayClock, type Walk, advancePlayhead, daySchedule } from '../../lib/walkRoute';
 import type { Layer } from '../../types/daycube';
 
 /**
- * A visit's own 3D world on the day's stage: the scan made there (a trained splat, else its
- * mesh, else the LiDAR's points), in place of the diorama drawn for every place of its kind. The
- * camera walks where the phone walked at the timeline's time, so playing the day plays the walk;
- * dragging looks around. Loads only when a visit with a scan is shown.
+ * A visit's own scan on the day's stage. Use the time-indexed replay when prepared.
+ * The static scene stays available. Dragging lets the viewer look around.
  */
 
 const SplatView = lazy(() => import('../modals/SplatView'));
 const MeshView = lazy(() => import('../modals/MeshView'));
+const ReplayView = lazy(() => import('../modals/ReplayView'));
 
 export interface ScanScene {
   kind: 'splat' | 'mesh';
@@ -43,7 +43,7 @@ export function advanceOverScan(walks: Walk[], tod: number, seconds: number, spe
   return span && tod < span[0] && next > span[0] ? span[0] : next;
 }
 
-/** The best 3D a scan has: the trained splat, else its mesh, else the LiDAR's points; null with none. */
+/** The best static scene available for a scan. */
 export function bestScene(
   scene: Record<string, unknown>,
   file: (name: string) => string
@@ -55,18 +55,23 @@ export function bestScene(
     return { kind: 'splat', url: file(splat.trained), bounds: splat.bounds, label: `trained splat, ${(splat.splats ?? 0).toLocaleString()} splats${psnr}` };
   }
   if (mesh?.file) return { kind: 'mesh', url: file(mesh.file), bounds: mesh.bounds, label: `mesh, ${mesh.triangles.toLocaleString()} triangles` };
-  if (splat?.lidar) return { kind: 'splat', url: file(splat.lidar), bounds: splat.bounds, label: `LiDAR points, ${splat.points.toLocaleString()}` };
+  if (splat?.lidar) return { kind: 'splat', url: file(splat.lidar), bounds: splat.bounds, label: `${splat.depth_by === 'model' ? 'Estimated' : 'LiDAR'} points, ${splat.points.toLocaleString()}` };
   return null;
 }
 
-/** "16:28": to the nearest minute, as the timeline and the itinerary show times. */
-function clock(hours: number): string {
-  const minutes = Math.round(hours * 60);
-  return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+/** Short replays can start and end in the same minute. */
+function clock(hours: number, seconds = false): string {
+  const ticks = Math.round(hours * (seconds ? 3600 : 60));
+  const minutes = seconds ? Math.floor(ticks / 60) : ticks;
+  const parts = [Math.floor(minutes / 60), minutes % 60];
+  if (seconds) parts.push(ticks % 60);
+  return parts.map(value => String(value).padStart(2, '0')).join(':');
 }
 
 interface Loaded {
-  scene: ScanScene;
+  scene: ScanScene | null;
+  replay: ScanReplay | null;
+  replayError: boolean;
   cameras: SplatCameras | null;
   start: number;
   duration: number;
@@ -93,6 +98,7 @@ interface ScanStageProps {
 export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playing, speed, layers, onNoScene, onOpen, onSpan }) => {
   const [loaded, setLoaded] = useState<Loaded | null | 'loading'>('loading');
   const [following, setFollowing] = useState(true);
+  const [original, setOriginal] = useState(false);
   const play = useRef<PlayClock>({ tod, at: performance.now(), playing, speed, walks: [] }).current;
   if (play.tod !== tod) {
     play.tod = tod;
@@ -115,18 +121,19 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
     let live = true;
     setLoaded('loading');
     setFollowing(true);
+    setOriginal(false);
     backendBridge.moment(date, momentId).then(
       (m) => {
         if (!live) return;
         const id = m?.meta.id ?? momentId;
         const scene = m ? bestScene(m.scene, (name) => backendBridge.assetUrl(date, `moments/${id}/${name}`)) : null;
-        if (!m || !scene) {
+        if (!m || (!scene && !m.replay)) {
           setLoaded(null);
           onNoScene(momentId);
           return;
         }
         const start = hoursOf(m.meta.t0);
-        setLoaded({ scene, cameras: m.splatCameras, start, duration: m.meta.duration_s });
+        setLoaded({ scene, replay: m.replay, replayError: m.replayError, cameras: m.splatCameras, start, duration: m.meta.duration_s });
         onSpan?.([start, start + m.meta.duration_s / 3600]);
       },
       () => {
@@ -152,27 +159,40 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
   const t = captureSeconds(tod, loaded.start, loaded.duration);
   const end = loaded.start + loaded.duration / 3600;
   const during = tod >= loaded.start && tod <= end;
-  const View = loaded.scene.kind === 'mesh' ? MeshView : SplatView;
+  const { scene, replayError } = loaded;
+  const replay = !original && loaded.replay;
+  const precise = !!loaded.replay && loaded.duration < 60;
+  const View = scene?.kind === 'mesh' ? MeshView : SplatView;
+  const description = replay ? `3D replay · ${replay.depth_source === 'model' ? 'estimated depth' : 'provided depth'}` : scene?.label;
   return (
-    <div className="scan-stage" data-testid="scan-stage" data-state="ready" data-kind={loaded.scene.kind}>
+    <div className="scan-stage" data-testid="scan-stage" data-state="ready" data-kind={replay ? 'replay' : scene?.kind}>
       <Suspense fallback={<div className="splat__status">Loading the 3D view…</div>}>
-        <View
-          url={loaded.scene.url}
+        {replay ? (
+          <ReplayView date={date} replay={replay} clock={readTime} following={following}
+            onLookAround={() => setFollowing(false)} onFollow={() => setFollowing(true)}
+            onFailure={() => { setLoaded({ ...loaded, replay: null, replayError: true }); setFollowing(true); }} />
+        ) : scene && <View
+          url={scene.url}
           cameras={loaded.cameras}
-          bounds={loaded.scene.bounds}
+          bounds={scene.bounds}
           t={t}
           clock={readTime}
           following={following}
           onLookAround={() => setFollowing(false)}
-          label={`The scan made here in 3D: ${loaded.scene.label}`}
-        />
+          label={`The scan made here in 3D: ${scene.label}`}
+        />}
       </Suspense>
       <div className="scan-stage__bar">
         <span className="scan-stage__caption num" data-testid="scan-caption">
-          Scan {clock(loaded.start)}–{clock(end)} · {loaded.scene.label}
-          {during ? '' : ` · the timeline is at ${clock(tod)}, outside the scan`}
+          Scan {clock(loaded.start, precise)}–{clock(end, precise)} · {replayError && '3D replay unavailable · '}{description}
+          {during ? '' : ` · the timeline is at ${clock(tod, precise)}, outside the scan`}
         </span>
-        {!following && loaded.cameras && (
+        {loaded.replay && scene && (
+          <button type="button" className="btn btn--secondary btn--sm" onClick={() => { setOriginal(!original); setFollowing(true); }}>
+            {original ? '3D replay' : scene.kind === 'mesh' ? 'Mesh' : 'Splat'}
+          </button>
+        )}
+        {!following && (replay || loaded.cameras) && (
           <button type="button" className="btn btn--secondary btn--sm" onClick={() => setFollowing(true)}>
             <Footprints size={14} aria-hidden /> Follow the walk
           </button>

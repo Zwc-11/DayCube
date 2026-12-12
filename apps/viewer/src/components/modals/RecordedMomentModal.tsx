@@ -19,21 +19,24 @@ type Loaded = NonNullable<Awaited<ReturnType<typeof backendBridge.moment>>>;
 // three.js's splat renderer loads only when a scan is opened in 3D.
 const SplatView = lazy(() => import('./SplatView'));
 const MeshView = lazy(() => import('./MeshView'));
+const ReplayView = lazy(() => import('./ReplayView'));
 
 /** What a scan's 3D side says, in a line. */
-function meshSummary(mesh: SceneMesh): string {
+function meshSummary(mesh: SceneMesh, estimated: boolean): string {
   const off = mesh.check?.median_m;
-  return `${mesh.triangles.toLocaleString()} triangles` + (off != null ? `, ${(off * 100).toFixed(1)} cm from the LiDAR` : '');
+  return `${mesh.triangles.toLocaleString()} triangles` + (off != null ? `, ${(off * 100).toFixed(1)} cm from ${estimated ? 'estimated depth' : 'the LiDAR'}` : '');
 }
 
-function splatSummary(splat: SceneSplat): string {
+function splatSummary(splat: SceneSplat, estimated: boolean): string {
+  const points = estimated ? 'Estimated points' : 'LiDAR points';
   if (splat.status === 'trained' && splat.training) {
     const psnr = splat.training.psnr_db ? `, ${splat.training.psnr_db.toFixed(1)} dB on frames it never saw` : '';
     return `${(splat.splats ?? 0).toLocaleString()} splats, trained in ${Math.round(splat.training.minutes)} min${psnr}`;
   }
-  if (splat.status === 'training') return `LiDAR points now; training the splat on the GPU`;
-  if (splat.status === 'failed') return `LiDAR points; training failed (${(splat.error ?? '').split('\n')[0].slice(0, 80)})`;
-  return `${splat.points.toLocaleString()} LiDAR points; not trained yet`;
+  if (splat.status === 'training') return `${points} · training the splat on the GPU`;
+  if (splat.status === 'failed') return `${points} · training failed (${(splat.error ?? '').split('\n')[0].slice(0, 80)})`;
+  if (!estimated) return `${splat.points.toLocaleString()} LiDAR points; not trained yet`;
+  return `${splat.points.toLocaleString()} estimated points · untrained`;
 }
 
 function clockS(s: number): string {
@@ -185,13 +188,17 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   const [t, setT] = useState(0);
   const [view, setView] = useState<'video' | '3d' | null>(null); // null: 3D when there is a scene
   const [following, setFollowing] = useState(true);
-  const [source, setSource] = useState<'trained' | 'lidar' | 'mesh' | null>(null);
+  const [source, setSource] = useState<'replay' | 'trained' | 'lidar' | 'mesh' | null>(null);
+  const [replayFailed, setReplayFailed] = useState(false);
   const mediaRef = useRef<HTMLMediaElement | null>(null);
   const activeRowRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     let live = true;
     setMoment('loading');
+    setSource(null);
+    setReplayFailed(false);
+    setFollowing(true);
     backendBridge.moment(date, momentId).then((m) => live && setMoment(m), () => live && setMoment(null));
     return () => {
       live = false;
@@ -243,9 +250,11 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   const isScan = scene.kind === 'camera-path';
   const splat = isScan && scene.splat && typeof scene.splat === 'object' ? (scene.splat as SceneSplat) : null;
   const mesh = isScan && scene.mesh && typeof scene.mesh === 'object' ? (scene.mesh as SceneMesh) : null;
-  const showing3d = (splat !== null || mesh !== null) && (view ?? '3d') === '3d';
-  const which = source ?? (splat?.trained ? 'trained' : splat ? 'lidar' : 'mesh');
-  const splatUrl = splat && which !== 'mesh' ? file(which === 'trained' && splat.trained ? splat.trained : splat.lidar) : null;
+  const replay = !replayFailed && moment.replay;
+  const estimated = moment.replay?.depth_source === 'model' || splat?.depth_by === 'model' || mesh?.depth_by === 'model';
+  const showing3d = Boolean(splat || mesh || replay) && (view ?? '3d') === '3d';
+  const which = source ?? (replay ? 'replay' : splat?.trained ? 'trained' : splat ? 'lidar' : 'mesh');
+  const splatUrl = splat && (which === 'trained' || which === 'lidar') ? file(which === 'trained' && splat.trained ? splat.trained : splat.lidar) : null;
   const meshUrl = mesh && which === 'mesh' ? file(mesh.file) : null;
   // Who spoke (services/speech): each speaker label with its name, given here or by the same voice
   // elsewhere; S1 speaks most.
@@ -264,8 +273,9 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
     await refresh();
   };
   const scenes = [
+    ...(replay ? [['replay', 'Replay'] as const] : []),
     ...(splat?.trained ? [['trained', 'Splat'] as const] : []),
-    ...(splat ? [['lidar', 'LiDAR'] as const] : []),
+    ...(splat ? [['lidar', estimated ? 'Points' : 'LiDAR'] as const] : []),
     ...(mesh ? [['mesh', 'Mesh'] as const] : []),
   ];
 
@@ -281,7 +291,8 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
           </div>
         </div>
         <div className="row">
-          {(splat || mesh) && (
+          {(replayFailed || moment.replayError) && <span role="status">3D replay unavailable</span>}
+          {(splat || mesh || replay) && (
             <div className="seg seg--sm" role="group" aria-label="Show">
               <button type="button" className="seg__item" aria-pressed={!showing3d} onClick={() => setView('video')}>
                 Video
@@ -291,8 +302,8 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
               </button>
             </div>
           )}
-          <span className="tag tag--live" title="Recorded on your phone and imported into the vault.">
-            Recorded
+          <span className="tag tag--live" title={showing3d && estimated ? 'Reconstructed from the recording using estimated depth.' : 'Recorded on your phone and imported into the vault.'}>
+            {showing3d && estimated ? 'Estimated 3D' : 'Recorded'}
           </span>
           <button type="button" className="icon-btn" aria-label="Close" onClick={onClose}>
             <X size={18} />
@@ -302,9 +313,13 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
 
       <div className="viewer__body">
         <div className="viewer__main" style={{ display: 'flex', flexDirection: 'column', alignItems: 'stretch', justifyContent: 'center', position: 'relative' }}>
-          {showing3d && (splatUrl || meshUrl) ? (
+          {showing3d && (splatUrl || meshUrl || replay) ? (
             <Suspense fallback={<div className="splat__status">Loading the 3D view…</div>}>
-              {meshUrl ? (
+              {which === 'replay' && replay ? (
+                <ReplayView date={date} replay={replay} clock={readVideo} following={following}
+                  onLookAround={() => setFollowing(false)} onFollow={() => setFollowing(true)}
+                  onFailure={() => { setReplayFailed(true); setSource(null); setFollowing(true); }} />
+              ) : meshUrl ? (
                 <MeshView
                   url={meshUrl}
                   cameras={moment.splatCameras}
@@ -313,7 +328,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                   clock={readVideo}
                   following={following}
                   onLookAround={() => setFollowing(false)}
-                  label={`The scan's surfaces: ${meshSummary(mesh!)}`}
+                  label={`The scan's surfaces: ${meshSummary(mesh!, estimated)}`}
                 />
               ) : (
                 <SplatView
@@ -324,11 +339,11 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                   clock={readVideo}
                   following={following}
                   onLookAround={() => setFollowing(false)}
-                  label={`The scan in 3D: ${splat ? splatSummary(splat) : ''}`}
+                  label={`The scan in 3D: ${splat ? splatSummary(splat, estimated) : ''}`}
                 />
               )}
               <div className="splat__controls">
-                {!following && moment.splatCameras && (
+                {!following && (moment.splatCameras || replay) && (
                   <button type="button" className="btn btn--secondary btn--sm" onClick={() => setFollowing(true)}>
                     <Footprints size={14} aria-hidden /> Follow the walk
                   </button>
@@ -336,7 +351,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                 {scenes.length > 1 && (
                   <div className="seg seg--sm" role="group" aria-label="Scene">
                     {scenes.map(([key, name]) => (
-                      <button key={key} type="button" className="seg__item" aria-pressed={which === key} onClick={() => setSource(key)}>
+                      <button key={key} type="button" className="seg__item" aria-pressed={which === key} onClick={() => { setSource(key); setFollowing(true); }}>
                         {name}
                       </button>
                     ))}
@@ -414,15 +429,19 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                 <dd style={{ margin: 0 }}>{String(scene.frames ?? '')}</dd>
                 <dt>On the map</dt>
                 <dd style={{ margin: 0 }}>{fit ? `to ${fit.rmse_m} m, fitted to the GPS track` : 'not placed (no GPS then)'}</dd>
-                <dt>3D scene</dt>
+                {replay && <>
+                  <dt>3D replay</dt>
+                  <dd style={{ margin: 0 }}>{replay.frames.length} views · {estimated ? 'estimated depth' : 'provided depth'}</dd>
+                </>}
+                <dt>{replay ? 'Splat' : '3D scene'}</dt>
                 <dd style={{ margin: 0 }} data-testid="splat-summary">
-                  {splat ? splatSummary(splat) : reason ? 'needs the depth folder' : 'not made yet (daycube splat)'}
+                  {splat ? splatSummary(splat, estimated) : reason ? 'needs the depth folder' : 'not made yet (daycube splat)'}
                 </dd>
                 {mesh ? (
                   <>
                     <dt>Surfaces</dt>
                     <dd style={{ margin: 0 }} data-testid="mesh-summary">
-                      {meshSummary(mesh)}
+                      {meshSummary(mesh, estimated)}
                     </dd>
                   </>
                 ) : null}

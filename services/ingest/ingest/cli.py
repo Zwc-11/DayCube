@@ -46,7 +46,9 @@ def main() -> None:
         "review", help="Write a day's end-of-day review (vault/<date>/review.json) now, and print it"
     )
     review.add_argument("--date", required=True, help="YYYY-MM-DD, today or yesterday (review days start at 04:00)")
-    review.add_argument("--check", action="store_true", help="Also check the words against the day's facts, and time it")
+    review.add_argument(
+        "--check", action="store_true", help="Also check the words against the day's facts, and time it"
+    )
     commands.add_parser("graph", help="The most mentioned entities and their links, as JSON")
     commands.add_parser("data", help="The data center: every source stream and the database, with sizes")
     phone = commands.add_parser(
@@ -69,6 +71,10 @@ def main() -> None:
     splat.add_argument("--steps", type=int, default=30_000, help="Training steps (default 30000)")
     splat.add_argument("--frames", type=int, default=1260, help="Video frames to train on (default 1260)")
     splat.add_argument("--no-train", action="store_true", help="Only the training set and the LiDAR preview")
+    replay = commands.add_parser("replay", help="Prepare a scan for 3D replay from posed video and depth")
+    replay.add_argument("--date", required=True)
+    replay.add_argument("--moment", required=True)
+    replay.add_argument("--frames", type=int, default=80, help="Maximum number of views (2 to 80)")
     mesh = commands.add_parser("mesh", help="A day's LiDAR scans as meshes, from their depth (the mesh extra)")
     mesh.add_argument("--date", required=True)
     mesh.add_argument("--moment", help="One scan moment (default: every scan of the day)")
@@ -188,6 +194,10 @@ def main() -> None:
                             train=not args.no_train, say=lambda line: print(line, file=sys.stderr, flush=True))
             for m in moments
         }  # fmt: skip
+    elif args.command == "replay":
+        from .splat.replay import prepare_replay
+
+        result = prepare_replay(vault, args.date, args.moment, args.frames)
     elif args.command == "mesh":
         from .splat.run import mesh_moment, scans
 

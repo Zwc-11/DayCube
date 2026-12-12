@@ -683,6 +683,48 @@ export interface Cited {
    */
   evidence: [string, ...string[]];
 }
+/**
+ * @minItems 3
+ * @maxItems 3
+ */
+export type ReplayVector = [number, number, number];
+
+/**
+ * Offline reconstruction from posed RGB and depth. Tiles in grid.png follow frame order in eight columns. R:G is big-endian axial depth in millimetres (zero unavailable), B holds source confidence 0..2 plus 4 when corroborated by another frame.
+ */
+export interface ScanReplay {
+  moment: string;
+  revision: string;
+  depth_source: "model" | "provided";
+  width: number;
+  height: number;
+  /**
+   * @minItems 2
+   * @maxItems 80
+   */
+  frames: [ReplayFrame, ReplayFrame, ...ReplayFrame[]];
+}
+/**
+ * Pose in metres, Y up. Intrinsics are normalized by image width or height. The matching JPEG is the zero-based tile index padded to five digits.
+ */
+export interface ReplayFrame {
+  frame: number;
+  /**
+   * Suggested camera rise in metres, constrained by corroborated coverage and foreground distance.
+   */
+  lift_m: number;
+  /**
+   * Seconds from the first pose.
+   */
+  t: number;
+  position: ReplayVector;
+  forward: ReplayVector;
+  up: ReplayVector;
+  fx: number;
+  fy: number;
+  cx: number;
+  cy: number;
+}
 export interface Skeleton {
   type: "FeatureCollection";
   features: {

@@ -45,6 +45,7 @@ RELEASES = {
 URL = "https://github.com/ArthurBrussee/brush/releases/download/v{version}/{asset}"
 
 EVAL = re.compile(r"Eval iter (\d+): PSNR ([\d.]+), ssim ([\d.]+)")
+SPLIT = re.compile(r"Loaded dataset with \d+ training, (\d+) eval views")
 REFINE = re.compile(r"Refine iter (\d+), (\d+) splats")
 STEP = re.compile(r"(\d+)/(\d+)")
 
@@ -120,10 +121,13 @@ class Progress:
     splats: int = 0
     psnr: list[tuple[int, float]] = field(default_factory=list)
     ssim: float | None = None
+    held_out_frames: int | None = None
     seconds: float = 0.0
     lines: list[str] = field(default_factory=list)
 
     def read(self, line: str) -> None:
+        if m := SPLIT.search(line):
+            self.held_out_frames = int(m[1])
         if m := EVAL.search(line):
             self.psnr.append((int(m[1]), float(m[2])))
             self.ssim = float(m[3])

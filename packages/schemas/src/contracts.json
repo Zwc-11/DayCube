@@ -1770,6 +1770,124 @@
       }
     }
   },
+  "scan_replay": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "ScanReplay",
+    "description": "Offline reconstruction from posed RGB and depth. Tiles in grid.png follow frame order in eight columns. R:G is big-endian axial depth in millimetres (zero unavailable), B holds source confidence 0..2 plus 4 when corroborated by another frame.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "moment",
+      "revision",
+      "depth_source",
+      "width",
+      "height",
+      "frames"
+    ],
+    "properties": {
+      "moment": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]+$"
+      },
+      "revision": {
+        "type": "string",
+        "pattern": "^[a-f0-9]{32}$"
+      },
+      "depth_source": {
+        "enum": [
+          "model",
+          "provided"
+        ]
+      },
+      "width": {
+        "type": "integer",
+        "minimum": 2,
+        "maximum": 192
+      },
+      "height": {
+        "type": "integer",
+        "minimum": 2,
+        "maximum": 192
+      },
+      "frames": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 80,
+        "items": {
+          "type": "object",
+          "title": "ReplayFrame",
+          "additionalProperties": false,
+          "description": "Pose in metres, Y up. Intrinsics are normalized by image width or height. The matching JPEG is the zero-based tile index padded to five digits.",
+          "required": [
+            "frame",
+            "t",
+            "position",
+            "forward",
+            "up",
+            "fx",
+            "fy",
+            "cx",
+            "cy",
+            "lift_m"
+          ],
+          "properties": {
+            "frame": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "lift_m": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 0.85,
+              "description": "Suggested camera rise in metres, constrained by corroborated coverage and foreground distance."
+            },
+            "t": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Seconds from the first pose."
+            },
+            "position": {
+              "$ref": "#/$defs/ReplayVector"
+            },
+            "forward": {
+              "$ref": "#/$defs/ReplayVector"
+            },
+            "up": {
+              "$ref": "#/$defs/ReplayVector"
+            },
+            "fx": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "fy": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "cx": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "cy": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        }
+      }
+    },
+    "$defs": {
+      "ReplayVector": {
+        "type": "array",
+        "minItems": 3,
+        "maxItems": 3,
+        "items": {
+          "type": "number"
+        }
+      }
+    }
+  },
   "skeleton": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "Skeleton",

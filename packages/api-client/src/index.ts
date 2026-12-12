@@ -1,7 +1,7 @@
 import {
   askResultSchema, dataCenterSchema, dayNotesSchema, dayReviewSchema, gazeLearningSchema, dayResponseSchema, entitySchema,
   eventSchema, graphSchema, knowledgeGraphSchema, momentSchema, noteGraphSchema, noteSchema, searchResultSchema, skeletonSchema,
-  transcriptSchema,
+  scanReplaySchema, transcriptSchema,
   type AskResult, type DataCenter, type Day, type DayReview, type GazeLearning, type DayNotes, type DayResponse, type Entity,
   type Event, type KnowledgeGraph, type Note, type NoteGraph, type SearchResult,
 } from '@daycube/schemas';
@@ -37,6 +37,7 @@ export interface MomentCamera {
 
 /** A scan's splats (``scene.splat``): the LiDAR preview, then the trained splat when it is done. */
 export interface SceneSplat {
+  depth_by?: string;
   status: 'lidar' | 'training' | 'trained' | 'failed';
   lidar: string;
   trained?: string;
@@ -50,6 +51,7 @@ export interface SceneSplat {
 
 /** A scan's surfaces as a mesh (scene.json ``mesh``): the LiDAR's depth fused at ARKit's poses. */
 export interface SceneMesh {
+  depth_by?: string;
   status: 'made';
   file: string;
   triangles: number;
@@ -214,7 +216,13 @@ export class DaycubeClient {
   }
   async moment(date: string, id: string) {
     const data = await this.request(`/moment/${encodeURIComponent(id)}?date=${encodeURIComponent(date)}`) as Record<string, unknown>;
+    const replay = data.replay == null ? null : scanReplaySchema.safeParse(data.replay);
+    const valid = replay?.success && replay.data.moment === id && replay.data.frames.every(
+      (f, i, frames) => !i || (f.t > frames[i - 1].t && f.frame > frames[i - 1].frame)
+    );
     return {
+      replay: valid ? replay.data : null,
+      replayError: Boolean(data.replay_error || (replay && !valid)),
       meta: momentSchema.parse(data.meta), transcript: transcriptSchema.parse(data.transcript),
       scene: (data.scene ?? {}) as Record<string, unknown>,
       camera: (data.camera ?? null) as MomentCamera | null,

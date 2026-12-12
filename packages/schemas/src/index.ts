@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { validateContract } from './runtime.mjs';
-import type { Day, Event, Graph, Moment, Ocr, Review, Skeleton, TimelineSegment, Transcript, Venue } from './types';
+import type { Day, Event, Graph, Moment, Ocr, Review, ScanReplay, Skeleton, TimelineSegment, Transcript, Venue } from './types';
 
 export * from './types';
 export type Fidelity = 'known' | 'estimated' | 'illustrative';
@@ -21,6 +21,7 @@ export const daySchema = contract<Day>('day');
 export const eventSchema = contract<Event>('event');
 export const graphSchema = contract<Graph>('graph');
 export const momentSchema = contract<Moment>('moment');
+export const scanReplaySchema = contract<ScanReplay>('scan_replay');
 export const ocrSchema = contract<Ocr>('ocr');
 export const skeletonSchema = contract<Skeleton>('skeleton');
 export const transcriptSchema = contract<Transcript>('transcript');

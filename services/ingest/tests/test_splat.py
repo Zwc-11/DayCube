@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 from ingest.phone import stray
 from ingest.splat import brush, dataset, export
+from ingest.splat.replay import build_replay, prepare_replay, replay_index
 from ingest.splat.run import SplatError, find_capture, splat_moment
 from ingest.vault import Vault, read_json
 
@@ -115,6 +116,47 @@ def make_capture(folder: Path, *, frames: int = FRAMES, start: datetime | None =
             input=data.tobytes(), check=True,
         )  # fmt: skip
     return folder
+
+
+def test_replay_preserves_frame_identity_and_keeps_previous_on_failure(vault: Vault, tmp_path: Path) -> None:
+    from PIL import Image
+
+    day = "2026-10-20"
+    moment = vault.day_path(day) / "moments" / "mo_scan_test"
+    capture = make_capture(moment / "capture", frames=7)
+    (capture / "rgb.mp4").rename(moment / "video.mp4")
+    scene = {"kind": "camera-path", "video": "video.mp4", "depth": "estimated by test"}
+    vault.write_json(moment / "scene.json", scene)
+    assert replay_index(moment) is None
+    result = prepare_replay(vault, day, moment.name, limit=4)
+    index = replay_index(moment)
+    assert index and index["revision"] == result["revision"]
+    assert index["depth_source"] == "model"
+    assert [f["frame"] for f in index["frames"]] == [0, 2, 4, 6]
+    assert index["frames"][3]["t"] == pytest.approx(0.2)
+    assert index["frames"][0]["forward"] == pytest.approx([0, 0, -1])
+    assert index["frames"][0]["cx"] == pytest.approx((W / 2 + 0.5) / W)
+    root = moment / "replay" / index["revision"]
+    with Image.open(root / "grid.png") as grid, Image.open(capture / "depth" / "000002.png") as original:
+        w, h = index["width"], index["height"]
+        tile = np.asarray(grid)[:, w : 2 * w]
+        expected = np.asarray(original.resize((w, h), Image.Resampling.NEAREST))
+        assert np.array_equal(tile[..., 0].astype(int) * 256 + tile[..., 1], expected)
+        assert np.any(tile[..., 2] >= 4)
+        assert not np.any((tile[..., 2] >= 4) & (expected == 0))
+    (capture / "confidence" / "000002.png").unlink()
+    with pytest.raises(FileNotFoundError):
+        prepare_replay(vault, day, moment.name, limit=4)
+    assert replay_index(moment) == index and read_json(moment / "scene.json") == scene
+    omitted = build_replay(moment, tmp_path / "withheld", exclude=frozenset({2}))
+    assert [f["frame"] for f in omitted["frames"]] == [0, 1, 3, 4, 5, 6]
+    # A dropped pose must never silently shift the remaining images by one frame.
+    odometry = capture / "odometry.csv"
+    rows = odometry.read_text().splitlines()
+    odometry.write_text("\n".join(rows[:3] + rows[4:]))
+    with pytest.raises(ValueError, match="Cannot align"):
+        prepare_replay(vault, day, moment.name)
+    assert replay_index(moment) == index
 
 
 def test_a_capture_becomes_a_training_set_with_opengl_poses_and_lidar_points(tmp_path: Path) -> None:
@@ -302,6 +344,7 @@ def test_a_scan_moment_gets_its_lidar_preview_then_its_trained_splat(
     splat = splat_moment(vault, day.name, moment.name, steps=400, frames=30, say=lines.append)
     assert splat["status"] == "trained" and splat["trained"] == "splat/scene.splat"
     assert splat["training"]["psnr_db"] == 27.5 and splat["training"]["trainer"] == f"Brush {brush.VERSION}"
+    assert splat["training"]["held_out_frames"] == 1
     assert (moment / "splat" / "lidar.splat").stat().st_size == 32 * splat["points"]
     assert splat["points"] == splat["dataset"]["init"]["points"] + splat["dataset"]["init"]["far_points"]
     assert (moment / "splat" / "scene.splat").stat().st_size == 32 * 2
@@ -345,6 +388,9 @@ def test_a_failed_training_keeps_the_preview_and_says_why(
 
 def test_brush_progress_is_read_from_its_log() -> None:
     p = brush.Progress(total=30000)
+    assert p.held_out_frames is None
+    p.read("[INFO  brush_cli] Loaded dataset with 55 training, 3 eval views")
+    assert p.held_out_frames == 3
     for line in ["Loaded dataset with 400 training, 16 eval views", "  1200/30000 [00:30]", "Refine iter 1200, 815433 splats",
                  "Eval iter 3000: PSNR 23.41, ssim 0.712", "15000/30000"]:  # fmt: skip
         p.read(line)
@@ -356,6 +402,7 @@ def test_brush_progress_is_read_from_its_log() -> None:
                  "[2026-10-25T15:38:59Z INFO  brush_cli] Refine iter 1801, 2154157 splats."]:  # fmt: skip
         p.read(line)
     assert (p.step, p.splats) == (1800, 2154157)
+    assert p.held_out_frames == 17
 
 
 def test_new_scans_get_their_preview_then_train_when_the_pc_is_free(

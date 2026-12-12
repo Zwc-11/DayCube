@@ -356,6 +356,15 @@ def create_app(settings: Settings | None = None, *, embedder: Embedder | None = 
         splat = scene.get("splat") if isinstance(scene, dict) else None
         if isinstance(splat, dict) and (path / "splat" / "cameras.json").is_file():
             out["splat_cameras"] = read_json(path / "splat" / "cameras.json")
+        if isinstance(scene, dict) and scene.get("kind") == "camera-path":
+            from .splat.replay import replay_index
+
+            try:
+                if (replay := replay_index(path)) is not None:
+                    out["replay"] = replay
+            except (ValueError, OSError) as error:
+                log.warning("Cannot open 3D replay for %s: %s", moment_id, error)
+                out["replay_error"] = "3D replay metadata unavailable"
         # A recording's speech (services/speech): per turn its emotion and fillers, sound events,
         # and whose voice each speaker is.
         if (path / "speech.json").is_file():

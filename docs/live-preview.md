@@ -1,5 +1,8 @@
 # Live street preview on Windows
 
+See the [world model plan](world-model-plan.md) for the current latency measurements,
+the half-second playback experiment and the proposed training sequence.
+
 Run `live-preview.cmd` from the repository (or click **Live World** in the main DAYCUBE viewer's top bar) and open the preview in Chrome or Edge. Choose **Open video** for a local recording, or **Play example** if the launcher found the prepared front-camera crop. **Live world** (default) maintains a rolling 4D street world model with local **Wan2.1-VACE-1.3B** diffusion completion: a continuous rolling BEV road-texture plane and free-space-carved 3D street structures persist while sculpted 3D road users move in real time with volumetric headlight cones, red brake-light pavement bloom, curved FSD trajectory ribbon + turn chevrons, 2.5 s predicted trajectories, conflict highlighting, and an interactive **Rollout (`+0.0s .. +3.0s`)** forward simulation scrubber. **Diffusion BEV** fills unseen road shoulders and blind spots in world space while keeping observed pixels exact; **Diffuse view** synthesizes a photorealistic Wan2.1-VACE novel view (including `+2.5s` predicted rollouts) with explicit `Imagined N%` provenance and an interactive blend slider. **Live world (observed)** hides all diffused layers and vehicle proxies to show observed pixels only. **Camera surface** and **Traffic model** remain available for single-frame inspection. [Open the local preview](http://127.0.0.1:7786/)
 
 ## Connect the iPhone
@@ -121,11 +124,15 @@ services/recon/.venv/Scripts/python eval/finetune_vace_lora.py
 
 **2. `Wan2.1-VACE-1.3B-diffusers` → `.cache/finetuned/vace-street-lora.pt` (`18.4 MiB`, `4.79M / 2.16B` params, watermark-cropped dashcam + behind/above street views, [VACE report](../exports/street-view/finetune-vace-report.json)):**
 
-| Held-out unseen workload (`26` samples) | Metric | Base Wan2.1-VACE | Finetuned VACE-LoRA | Change |
+The loss uses all 26 validation examples. The image scores below cover only the four selected
+masked stills in the comparison sheets. They do not measure temporal consistency or full-frame
+quality. The main viewer has a separate [recorded scan replay](scan-replay.md) benchmark.
+
+| Held-out workload | Metric | Base Wan2.1-VACE | Finetuned VACE-LoRA | Change |
 | --- | --- | ---: | ---: | ---: |
 | Combined (`26` chase + BEV samples) | Flow velocity MSE | 0.15561 | **0.11818** | **-24.1%** |
-| Chase novel-view completion (8 steps) | Masked MAE / PSNR | 29.80 / 16.30 dB | **10.17 / 24.62 dB** | **2.9× / +8.32 dB** |
-| Overhead BEV road completion (8 steps) | Masked MAE / PSNR | 102.16 / 6.83 dB | **38.96 / 13.50 dB** | **2.6× / +6.67 dB** |
+| Chase completion (3 stills, 8 steps) | Masked MAE / PSNR | 29.80 / 16.30 dB | **10.17 / 24.62 dB** | **2.9× / +8.32 dB** |
+| Overhead BEV road completion (1 still, 8 steps) | Masked MAE / PSNR | 102.16 / 6.83 dB | **38.96 / 13.50 dB** | **2.6× / +6.67 dB** |
 
 Visual before/after comparison sheets on unseen held-out samples: [Overhead BEV](../exports/street-view/diffusion-test/vace-lora-compare-town_bev_29.png) · [Town behind](../exports/street-view/diffusion-test/vace-lora-compare-town_behind_29.png) · [Dashcam day](../exports/street-view/diffusion-test/vace-lora-compare-dash_day_12.png) · [Dashcam night](../exports/street-view/diffusion-test/vace-lora-compare-dash_night_10.png).
 
