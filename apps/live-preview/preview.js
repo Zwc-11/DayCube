@@ -1,6 +1,6 @@
 import { createScene } from "./scene.js";
 import { defaultFov, fitScale, maxReferences, referenceAt } from "./calibration.js";
-import { unpackWorldDelta } from "./world-protocol.js";
+import { createWorldSyncTracker, unpackWorldDelta, unpackWorldFramePacket } from "./world-protocol.js";
 
 const $ = (selector) => document.querySelector(selector);
 const video = $("video"),
@@ -8,14 +8,52 @@ const video = $("video"),
   camera = $("#camera"),
   stage = $("#stage");
 const color = document.createElement("canvas"),
-  small = document.createElement("canvas");
+  small = document.createElement("canvas"),
+  inFlightColor = document.createElement("canvas");
 const colorContext = color.getContext("2d", { alpha: false });
 const smallContext = small.getContext("2d", { alpha: false });
+const inFlightContext = inFlightColor.getContext("2d", { alpha: false });
 const acceptedColor = document.createElement("canvas");
 const acceptedContext = acceptedColor.getContext("2d", { alpha: false });
 const referenceCanvas = $("#reference-image");
 const referenceContext = referenceCanvas.getContext("2d", { alpha: false });
 const frozenColor = document.createElement("canvas");
+
+const MAX_TRACE_SAMPLES = 2000;
+const MAX_TRACE_EVENTS = 500;
+const clientId =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+const syncTracker = createWorldSyncTracker();
+const traceSamples = [];
+const traceEvents = [];
+const cutTraces = [];
+let traceMeta = {
+  sessionClaimMs: null,
+  firstCallbackToAppliedMs: null,
+  serverWarmup: null,
+  http429: 0,
+  http409: 0,
+};
+
+function pushBounded(list, item, limit) {
+  if (list.length >= limit) list.shift();
+  list.push(item);
+}
+
+function recordTraceEvent(kind, detail = {}) {
+  pushBounded(
+    traceEvents,
+    {
+      atMs: Number(performance.now().toFixed(2)),
+      kind,
+      ...detail,
+    },
+    MAX_TRACE_EVENTS,
+  );
+}
 
 let latest,
   frozen,
@@ -23,7 +61,15 @@ let latest,
   measuredFov = false,
   hfov = defaultFov,
   scale = 1,
+  calibrationRev = 0,
   worldNeedsReset = true,
+  activeSessionId = null,
+  activeSourceId = "none",
+  activeCameraId = "default",
+  nextSourceFrameId = 0,
+  lastPresentedFrames = null,
+  frameAbort = null,
+  diffAbort = null,
   diffusionInfo = { available: false, loaded: false, loading: false, model: null, reason: null },
   appliedBevDiffSeq = 0,
   fetchingBevDiff = false,
@@ -31,6 +77,97 @@ let latest,
   diffViewUrl = null,
   statusTimer = 0;
 const references = [];
+
+function clearTransientBuffers() {
+  inFlightColor.width = inFlightColor.height = 0;
+  scene?.releaseTransientBuffers?.();
+}
+
+function abortPendingRequests(reason = "cancelled") {
+  if (frameAbort) {
+    frameAbort.abort(reason);
+    frameAbort = null;
+  }
+  if (diffAbort) {
+    diffAbort.abort(reason);
+    diffAbort = null;
+  }
+}
+
+function invalidateOverlays(reason) {
+  const hadOverlay = Boolean(diffViewUrl || diffViewBusy || ( $("#diffusion-overlay") && !$("#diffusion-overlay").hidden ));
+  if (diffAbort) {
+    diffAbort.abort(reason);
+    diffAbort = null;
+  }
+  closeDiffusionView();
+  if (hadOverlay) {
+    recordTraceEvent("overlay_invalidated", { reason, viewRev: syncTracker.snapshot().viewRev });
+  }
+}
+
+async function claimWorldSession(sourceId, cameraId = "default", { takeover = false } = {}) {
+  const started = performance.now();
+  const query = new URLSearchParams({
+    client_id: clientId,
+    source_id: sourceId || "default",
+    camera_id: cameraId || "default",
+    takeover: String(Boolean(takeover)),
+  });
+  const res = await fetch("/world/session?" + query.toString(), {
+    method: "POST",
+    signal: AbortSignal.timeout(10000),
+  });
+  if (res.status === 409) {
+    traceMeta.http409++;
+    const err = await res.json().catch(() => ({}));
+    const msg = err.detail || "Another preview tab owns the live world session.";
+    activeSessionId = null;
+    syncTracker.markUnavailable(msg);
+    recordTraceEvent("session_conflict", { sourceId, cameraId, detail: msg });
+    status.textContent = msg;
+    return false;
+  }
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw Error(err.detail || "Could not claim live world session.");
+  }
+  const data = await res.json();
+  activeSessionId = data.session_id;
+  activeSourceId = sourceId || "default";
+  activeCameraId = cameraId || "default";
+  worldNeedsReset = true;
+  appliedBevDiffSeq = 0;
+  traceMeta.sessionClaimMs = Number((performance.now() - started).toFixed(2));
+  if (data.warmup) traceMeta.serverWarmup = data.warmup;
+  syncTracker.beginSession({
+    sessionId: activeSessionId,
+    sourceId: activeSourceId,
+    cameraId: activeCameraId,
+    calibrationRev,
+  });
+  recordTraceEvent("session_claimed", {
+    sessionId: activeSessionId,
+    generation: data.generation,
+    sourceId: activeSourceId,
+    cameraId: activeCameraId,
+    claimMs: traceMeta.sessionClaimMs,
+  });
+  return true;
+}
+
+function releaseWorldSession({ keepalive = false } = {}) {
+  if (!activeSessionId) return;
+  const sid = activeSessionId;
+  activeSessionId = null;
+  syncTracker.markIdle();
+  recordTraceEvent("session_released", { sessionId: sid });
+  fetch("/world/session/release?session_id=" + encodeURIComponent(sid), {
+    method: "POST",
+    headers: { "X-World-Session": sid },
+    keepalive,
+  }).catch(() => {});
+}
 
 function isWorldMode() {
   const mode = $("#style").value;
@@ -111,18 +248,31 @@ function closeDiffusionView() {
 }
 
 async function fetchBevDiffusion() {
-  if (fetchingBevDiff) return;
+  if (fetchingBevDiff || !activeSessionId) return;
+  const snap = syncTracker.snapshot();
+  if (snap.appliedGeneration === null) return;
   fetchingBevDiff = true;
   const current = generation;
+  const reqSessionId = activeSessionId;
+  const reqGen = snap.appliedGeneration;
   try {
-    const res = await fetch("/world/diffusion/bev", { signal: AbortSignal.timeout(15000) });
+    const query = new URLSearchParams({
+      session_id: reqSessionId,
+      generation: String(reqGen),
+    });
+    const res = await fetch("/world/diffusion/bev?" + query.toString(), { signal: AbortSignal.timeout(15000) });
     if (current !== generation || res.status === 204 || !res.ok) return;
     const rawMeta = res.headers.get("X-Diffusion");
     const seq = Number(res.headers.get("X-Diffusion-Seq") || "0");
     if (!rawMeta) return;
     const meta = JSON.parse(rawMeta);
     const bytes = new Uint8Array(await res.arrayBuffer());
-    if (current !== generation) return;
+    if (current !== generation || document.hidden) return;
+    const check = syncTracker.evaluateOverlayReply(meta);
+    if (!check.ok) {
+      recordTraceEvent("bev_overlay_rejected", { reason: check.reason, metaGeneration: meta.generation });
+      return;
+    }
     appliedBevDiffSeq = Math.max(appliedBevDiffSeq, seq);
     scene.applyDiffusionBev(bytes, meta);
     diffusionInfo.last_imagined_share = meta.imagined_share;
@@ -145,10 +295,12 @@ async function pollDiffusionStatus() {
     const res = await fetch("/world/diffusion/status", { signal: AbortSignal.timeout(5000) });
     if (res.ok) {
       diffusionInfo = await res.json();
+      if (diffusionInfo.warmup && !traceMeta.serverWarmup) traceMeta.serverWarmup = diffusionInfo.warmup;
       updateDiffusionControls();
       updateFidelityNote();
       if (
         active &&
+        activeSessionId &&
         $("#style").value === "world" &&
         diffusionInfo.bev_seq > appliedBevDiffSeq &&
         !fetchingBevDiff
@@ -165,21 +317,43 @@ async function pollDiffusionStatus() {
 }
 
 async function runDiffuseView() {
-  if (!active || !isWorldMode() || diffViewBusy || !diffusionInfo.available) return;
+  if (!active || !isWorldMode() || diffViewBusy || !diffusionInfo.available || !activeSessionId) return;
+  const syncSnap = syncTracker.snapshot();
+  if (syncSnap.appliedGeneration === null || syncSnap.appliedSeq === null) {
+    status.textContent = "Wait for an accepted live 3D frame before diffusing.";
+    return;
+  }
   diffViewBusy = true;
   updateDiffusionControls();
   const prevStatus = status.textContent;
   status.textContent = "Wan2.1-VACE diffusing novel view…";
+  const current = generation;
+  const controller = new AbortController();
+  diffAbort = controller;
+  const timer = setTimeout(() => controller.abort("timeout"), 120000);
   try {
-    const pair = await scene.captureObservedPair(512, 320);
+    const refCanvasSource = acceptedColor.width > 0 && acceptedColor.height > 0 ? acceptedColor : small;
+    const pair = await scene.captureObservedPair(512, 320, refCanvasSource);
     if (!pair || !pair.sceneBlob || !pair.maskBlob) throw Error("No 3D world frame available to diffuse.");
-    const refBlob =
-      small.width > 0 && small.height > 0
-        ? await new Promise((resolve) => small.toBlob(resolve, "image/jpeg", 0.9))
-        : null;
+    if (current !== generation || document.hidden || controller.signal.aborted) return null;
+
+    const captureStamp = {
+      sessionId: syncSnap.sessionId,
+      generation: syncSnap.appliedGeneration,
+      worldSeq: syncSnap.appliedSeq,
+      sourceId: syncSnap.sourceId,
+      cameraId: syncSnap.cameraId,
+      calibrationRev: syncSnap.calibrationRev,
+      mediaTimeS: syncSnap.appliedMediaTimeS ?? 0,
+      targetTimeS: syncSnap.appliedTargetTimeS ?? 0,
+      viewRev: pair.stamp.viewRev,
+      rolloutS: pair.stamp.rolloutS,
+      viewport: pair.stamp.viewport,
+    };
+
     const sceneBuf = new Uint8Array(await pair.sceneBlob.arrayBuffer());
     const maskBuf = new Uint8Array(await pair.maskBlob.arrayBuffer());
-    const refBuf = refBlob ? new Uint8Array(await refBlob.arrayBuffer()) : new Uint8Array(0);
+    const refBuf = pair.refBlob ? new Uint8Array(await pair.refBlob.arrayBuffer()) : new Uint8Array(0);
     const packed = new Uint8Array(12 + sceneBuf.byteLength + maskBuf.byteLength + refBuf.byteLength);
     const dv = new DataView(packed.buffer);
     dv.setUint32(0, sceneBuf.byteLength, true);
@@ -189,26 +363,47 @@ async function runDiffuseView() {
     packed.set(maskBuf, 12 + sceneBuf.byteLength);
     if (refBuf.byteLength) packed.set(refBuf, 12 + sceneBuf.byteLength + maskBuf.byteLength);
 
-    const rolloutVal = Number($("#rollout").value) || 0;
     const query = new URLSearchParams({
       width: "512",
       height: "320",
       steps: "8",
       guidance: "4.5",
-      rollout_s: rolloutVal.toFixed(1),
+      rollout_s: captureStamp.rolloutS.toFixed(1),
+      session_id: captureStamp.sessionId,
+      generation: String(captureStamp.generation),
+      world_seq: String(captureStamp.worldSeq),
+      source_id: captureStamp.sourceId || "default",
+      camera_id: captureStamp.cameraId || "default",
+      calibration_rev: String(captureStamp.calibrationRev),
+      media_time_s: String(captureStamp.mediaTimeS),
+      target_time_s: String(captureStamp.targetTimeS),
+      view_rev: String(captureStamp.viewRev),
+      viewport_w: String(Math.max(1, Math.round(captureStamp.viewport[0] || 512))),
+      viewport_h: String(Math.max(1, Math.round(captureStamp.viewport[1] || 320))),
     });
     const res = await fetch("/world/diffusion/view?" + query.toString(), {
       method: "POST",
-      headers: { "Content-Type": "application/octet-stream" },
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-World-Session": captureStamp.sessionId,
+      },
       body: packed,
-      signal: AbortSignal.timeout(120000),
+      signal: controller.signal,
     });
+    if (current !== generation || document.hidden || controller.signal.aborted) return null;
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw Error(err.detail || "Diffusion view request failed.");
     }
     const meta = JSON.parse(res.headers.get("X-Diffusion") || "{}");
     const jpg = await res.blob();
+    if (current !== generation || document.hidden || controller.signal.aborted) return null;
+    const verdict = syncTracker.evaluateOverlayReply(meta, captureStamp);
+    if (!verdict.ok) {
+      recordTraceEvent("view_overlay_rejected", { reason: verdict.reason, captureStamp, meta });
+      status.textContent = "Discarded stale diffused view (scene changed)";
+      return null;
+    }
     closeDiffusionView();
     diffViewUrl = URL.createObjectURL(jpg);
     $("#diffusion-img").src = diffViewUrl;
@@ -223,9 +418,13 @@ async function runDiffuseView() {
     status.textContent = `Diffused view ready (${secs}s · ${pct}% imagined)`;
     return meta;
   } catch (error) {
-    status.textContent = error.message || String(error);
+    if (error?.name !== "AbortError") {
+      status.textContent = error.message || String(error);
+    }
     return null;
   } finally {
+    clearTimeout(timer);
+    if (diffAbort === controller) diffAbort = null;
     diffViewBusy = false;
     updateDiffusionControls();
     if (status.textContent === "Wan2.1-VACE diffusing novel view…") status.textContent = prevStatus;
@@ -321,6 +520,9 @@ function resetCalibration() {
   hfov = defaultFov;
   scale = 1;
   measuredFov = false;
+  calibrationRev += 1;
+  syncTracker.setCalibrationRev(calibrationRev);
+  invalidateOverlays("calibration");
   $("#hfov").value = hfov;
   discardReference();
   showCalibration();
@@ -332,7 +534,10 @@ $("#hfov").onchange = () => {
     scale = fitScale(references, value);
     hfov = value;
     measuredFov = true;
+    calibrationRev += 1;
+    syncTracker.setCalibrationRev(calibrationRev);
     worldNeedsReset = true;
+    invalidateOverlays("calibration");
     showCalibration();
     renderLatest();
   } catch (error) {
@@ -408,7 +613,10 @@ $("#add-reference").onclick = () => {
       throw Error("Nine references are already set. Reset to recalibrate.");
     references.push(referenceAt(frozen.cm, frozen.w, frozen.h, point.x, point.y, $("#range").valueAsNumber));
     scale = fitScale(references, hfov);
+    calibrationRev += 1;
+    syncTracker.setCalibrationRev(calibrationRev);
     worldNeedsReset = true;
+    invalidateOverlays("calibration");
     discardReference();
     showCalibration();
     renderLatest();
@@ -428,6 +636,10 @@ try {
   scene = createScene(stage, {
     onOrbitChange(deg) {
       $("#orbit").value = String(deg);
+    },
+    onViewChange(_nextViewRev, reason) {
+      syncTracker.bumpViewRev();
+      invalidateOverlays(`view_${reason}`);
     },
   });
 } catch (error) {
@@ -453,11 +665,13 @@ function cancelScheduled() {
   intervalStart = 0;
 }
 
-function stop() {
+function stop({ keepalive = false, skipRelease = false } = {}) {
   generation++;
   running = active = false;
   worldNeedsReset = true;
+  lastPresentedFrames = null;
   cancelScheduled();
+  abortPendingRequests("stop");
   video.pause();
   video.srcObject?.getTracks().forEach((track) => track.stop());
   video.srcObject = null;
@@ -480,10 +694,11 @@ function stop() {
   updateDiffusionControls();
   scene.setPaused(true);
   scene.clear();
+  clearTransientBuffers();
   latest = undefined;
   $("#freeze-reference").disabled = $("#hfov").disabled = true;
   resetCalibration();
-  fetch("/world/reset", { method: "POST" }).catch(() => {});
+  if (!skipRelease) releaseWorldSession({ keepalive });
 }
 
 function fail(error) {
@@ -492,17 +707,39 @@ function fail(error) {
 }
 
 function schedule() {
-  if (active && running && !pending && !callback && !document.hidden && !video.ended) {
+  if (
+    active &&
+    running &&
+    !pending &&
+    !callback &&
+    !document.hidden &&
+    !video.ended &&
+    syncTracker.snapshot().state !== "unavailable"
+  ) {
     callback = video.requestVideoFrameCallback((_, frame) => {
       callback = 0;
-      processFrame(frame.mediaTime);
+      processFrame(frame.mediaTime, frame);
     });
   }
 }
 
-async function processFrame(time) {
+async function processFrame(time, frameMeta = null) {
   const current = generation;
   pending = true;
+  const callbackMs = performance.now();
+  const videoAtCallback = video.currentTime;
+  const sourceFrameId = nextSourceFrameId++;
+  syncTracker.recordSourceCallback();
+  if (frameMeta && typeof frameMeta.presentedFrames === "number") {
+    if (lastPresentedFrames !== null && frameMeta.presentedFrames > lastPresentedFrames + 1) {
+      const skipped = frameMeta.presentedFrames - lastPresentedFrames - 1;
+      syncTracker.recordSkippedInput(skipped);
+    }
+    lastPresentedFrames = frameMeta.presentedFrames;
+  }
+
+  let controller = null;
+  let timer = 0;
   try {
     const ratio = video.videoWidth / video.videoHeight;
     if (!(ratio >= 0.25 && ratio <= 4))
@@ -515,6 +752,13 @@ async function processFrame(time) {
       color.height = h;
     }
     colorContext.drawImage(video, 0, 0, w, h);
+    // Freeze high-resolution source color dedicated to this exact in-flight frame until publication or cancellation.
+    if (inFlightColor.width !== w || inFlightColor.height !== h) {
+      inFlightColor.width = w;
+      inFlightColor.height = h;
+    }
+    inFlightContext.drawImage(color, 0, 0, w, h);
+
     const factor = Math.min(1, 384 / Math.max(w, h));
     const dw = Math.round(w * factor),
       dh = Math.round(h * factor);
@@ -522,60 +766,230 @@ async function processFrame(time) {
       small.width = dw;
       small.height = dh;
     }
-    smallContext.drawImage(color, 0, 0, dw, dh);
+    smallContext.drawImage(inFlightColor, 0, 0, dw, dh);
     const jpeg = await new Promise((resolve) => small.toBlob(resolve, "image/jpeg", 0.9));
-    if (current !== generation || document.hidden) return;
+    const encodeDoneMs = performance.now();
+    if (current !== generation || document.hidden) {
+      syncTracker.recordSkippedInput(1);
+      return;
+    }
 
     if (isWorldMode()) {
-      const resetFlag = worldNeedsReset;
+      if (!activeSessionId) {
+        const claimed = await claimWorldSession(activeSourceId, activeCameraId);
+        if (!claimed || current !== generation || document.hidden) return;
+      }
+      const syncSnap = syncTracker.snapshot();
+      const resetFlag = worldNeedsReset || syncSnap.appliedGeneration === null;
       const wantBevDiff =
         $("#style").value === "world" && Boolean($("#diffusion-bev")?.checked) && Boolean(diffusionInfo.loaded);
+      const safeMediaTime = Math.max(0, time);
       const query = new URLSearchParams({
         hfov: String(hfov),
         scale: String(scale),
-        time: String(Math.max(0, time)),
+        time: String(safeMediaTime),
+        target_time: String(safeMediaTime),
         reset: String(resetFlag),
         diffuse_bev: String(wantBevDiff),
+        session_id: activeSessionId,
+        source_id: activeSourceId,
+        source_frame_id: String(sourceFrameId),
+        camera_id: activeCameraId,
+        calibration_rev: String(calibrationRev),
+        bundle: "true",
       });
+      if (!resetFlag && syncSnap.appliedGeneration !== null && syncSnap.appliedSeq !== null) {
+        query.set("expected_generation", String(syncSnap.appliedGeneration));
+        query.set("expected_seq", String(syncSnap.appliedSeq));
+      }
+      const reqStamp = {
+        sessionId: activeSessionId,
+        sourceId: activeSourceId,
+        sourceFrameId,
+        calibrationRev,
+      };
+      controller = new AbortController();
+      frameAbort = controller;
+      timer = setTimeout(() => controller.abort("timeout"), 30000);
+      const requestSentMs = performance.now();
       const response = await fetch("/world/frame?" + query.toString(), {
         method: "POST",
-        headers: { "Content-Type": "image/jpeg" },
+        headers: {
+          "Content-Type": "image/jpeg",
+          "X-World-Session": activeSessionId,
+        },
         body: jpeg,
-        signal: AbortSignal.timeout(30000),
+        signal: controller.signal,
       });
-      if (current !== generation || document.hidden) return;
+      const headersMs = performance.now();
+      if (current !== generation || document.hidden || controller.signal.aborted) {
+        syncTracker.recordSkippedInput(1);
+        return;
+      }
       if (response.status === 429) {
+        traceMeta.http429++;
+        syncTracker.recordSkippedInput(1);
+        recordTraceEvent("input_dropped_busy", { sourceFrameId, mediaTimeS: safeMediaTime });
         status.textContent = "Waiting for the GPU";
+        return;
+      }
+      if (response.status === 409) {
+        traceMeta.http409++;
+        const err = await response.json().catch(() => ({}));
+        const detail = err.detail || "Live world session conflict.";
+        if (/owns the live world|expired|released|Unknown world session/i.test(detail)) {
+          activeSessionId = null;
+          syncTracker.markUnavailable(detail);
+          recordTraceEvent("session_lost", { sourceFrameId, detail });
+          status.textContent = detail;
+          return;
+        }
+        syncTracker.markRecovering(detail);
+        worldNeedsReset = true;
+        recordTraceEvent("predecessor_resync", { sourceFrameId, detail });
+        status.textContent = "Resyncing live 4D world…";
         return;
       }
       if (!response.ok)
         throw Error((await response.json().catch(() => ({}))).detail || "Live world request failed.");
       const rawHeader = response.headers.get("X-World");
       if (!rawHeader) throw Error("Missing live-world metadata.");
+      const format = response.headers.get("X-World-Format") || "DCW3";
       const meta = JSON.parse(rawHeader);
       const bevDiffSeq = Number(response.headers.get("X-Diffusion-Bev-Seq") || "0");
       const bytes = await response.arrayBuffer();
-      if (current !== generation || document.hidden) return;
-      const delta = unpackWorldDelta(bytes);
+      const bodyMs = performance.now();
+      if (current !== generation || document.hidden || controller.signal.aborted) {
+        syncTracker.recordSkippedInput(1);
+        return;
+      }
+
+      const verdict = syncTracker.evaluateFrameReply(meta, reqStamp);
+      if (!verdict.ok) {
+        recordTraceEvent("frame_reply_rejected", {
+          reason: verdict.reason,
+          requireReset: verdict.requireReset,
+          metaGen: meta.generation,
+          metaSeq: meta.seq,
+          metaBaseSeq: meta.base_seq,
+          sourceFrameId,
+        });
+        if (verdict.requireReset) {
+          syncTracker.markRecovering(verdict.reason);
+          worldNeedsReset = true;
+          status.textContent = "Resyncing live 4D world…";
+        }
+        return;
+      }
+
+      let delta;
+      let meshCm = null;
+      try {
+        if (format === "DCW3") {
+          const packet = unpackWorldFramePacket(bytes, meta);
+          delta = packet.delta;
+          meshCm = packet.meshCm;
+        } else {
+          delta = unpackWorldDelta(bytes);
+        }
+      } catch (packetError) {
+        syncTracker.markRecovering(packetError.message || "malformed_packet");
+        worldNeedsReset = true;
+        recordTraceEvent("packet_rejected", { reason: packetError.message, sourceFrameId });
+        status.textContent = "Malformed world packet · resyncing…";
+        return;
+      }
+
+      if (acceptedColor.width !== w || acceptedColor.height !== h) {
+        acceptedColor.width = w;
+        acceptedColor.height = h;
+      }
+      acceptedContext.drawImage(inFlightColor, 0, 0, w, h);
+
       worldNeedsReset = false;
       latest = undefined;
-      if (meta.reset) appliedBevDiffSeq = 0;
-      scene.updateWorld(meta, delta);
-      showTelemetry(meta);
-      // Fetch the static-masked half-res live 3D depth grid (<0.5 ms localhost) to paint crisp photographic
-      // buildings, trees, and crosswalks onto the world-space 3D frustum ring without blobby surfels.
-      try {
-        const meshRes = await fetch("/world/live-mesh", { signal: AbortSignal.timeout(5000) });
-        if (current === generation && meshRes.status === 200) {
-          const rawMeshMeta = meshRes.headers.get("X-World-Mesh");
-          const meshBuf = await meshRes.arrayBuffer();
-          if (current === generation && rawMeshMeta && meshBuf.byteLength > 0) {
-            scene.updateLiveMesh(JSON.parse(rawMeshMeta), new Uint16Array(meshBuf), color);
-          }
-        }
-      } catch {
-        // Fallback gracefully to BEV + surfel layers if live mesh fetch fails.
+      if (meta.reset) {
+        appliedBevDiffSeq = 0;
+        invalidateOverlays(`world_reset_${meta.reset_reason}`);
       }
+      if (meshCm) {
+        scene.updateWorldFrame(meta, delta, meshCm, acceptedColor);
+      } else {
+        scene.updateWorld(meta, delta);
+      }
+      syncTracker.commitFrame(meta);
+      showTelemetry(meta);
+      const appliedMs = performance.now();
+      const videoAtApply = video.currentTime;
+
+      const sampleRecord = {
+        sessionId: meta.session_id,
+        generation: meta.generation,
+        seq: meta.seq,
+        baseSeq: meta.base_seq,
+        sourceId: meta.source_id,
+        sourceFrameId: meta.source_frame_id,
+        calibrationRev: meta.calibration_rev,
+        reset: meta.reset,
+        resetReason: meta.reset_reason,
+        motionState: meta.ego.motion_state,
+        mediaTimeS: meta.media_time_s,
+        targetTimeS: meta.target_time_s,
+        videoAtCallback: Number(videoAtCallback.toFixed(4)),
+        videoAtApply: Number(videoAtApply.toFixed(4)),
+        videoAtRaf: null,
+        callbackMs: Number(callbackMs.toFixed(2)),
+        encodeDoneMs: Number(encodeDoneMs.toFixed(2)),
+        requestSentMs: Number(requestSentMs.toFixed(2)),
+        headersMs: Number(headersMs.toFixed(2)),
+        bodyMs: Number(bodyMs.toFixed(2)),
+        appliedMs: Number(appliedMs.toFixed(2)),
+        rafMs: null,
+        callbackToAppliedMs: Number((appliedMs - callbackMs).toFixed(2)),
+        sourceAgeAtApplyMs: Number((Math.max(0, videoAtApply - meta.media_time_s) * 1000).toFixed(2)),
+        sourceAgeAtRafMs: null,
+        packetFormat: format,
+        packetBytes: bytes.byteLength,
+        meshBytes: meta.mesh.byte_length,
+        meshGeneration: meta.generation,
+        meshSeq: meta.seq,
+        inferenceMs: meta.stats.inference_ms,
+        stagesMs: {
+          depth: meta.stats.depth_ms,
+          detect: meta.stats.detect_ms,
+          odometry: meta.stats.odometry_ms,
+          integrate: meta.stats.integrate_ms,
+          track: meta.stats.track_ms,
+          mesh: meta.stats.mesh_ms,
+          pack: meta.stats.pack_ms,
+        },
+      };
+      if (traceMeta.firstCallbackToAppliedMs === null) {
+        traceMeta.firstCallbackToAppliedMs = sampleRecord.callbackToAppliedMs;
+      }
+      pushBounded(traceSamples, sampleRecord, MAX_TRACE_SAMPLES);
+      if (meta.reset || meta.seq <= 1) {
+        pushBounded(
+          cutTraces,
+          {
+            generation: meta.generation,
+            seq: meta.seq,
+            resetReason: meta.reset_reason,
+            motionState: meta.ego.motion_state,
+            mediaTimeS: meta.media_time_s,
+            inferenceMs: meta.stats.inference_ms,
+            callbackToAppliedMs: sampleRecord.callbackToAppliedMs,
+            stagesMs: sampleRecord.stagesMs,
+          },
+          200,
+        );
+      }
+      requestAnimationFrame(() => {
+        sampleRecord.rafMs = Number(performance.now().toFixed(2));
+        sampleRecord.videoAtRaf = Number(video.currentTime.toFixed(4));
+        sampleRecord.sourceAgeAtRafMs = Number((Math.max(0, video.currentTime - meta.media_time_s) * 1000).toFixed(2));
+      });
+
       if ($("#style").value === "world" && bevDiffSeq > appliedBevDiffSeq && !fetchingBevDiff) {
         fetchBevDiffusion();
       }
@@ -589,6 +1003,7 @@ async function processFrame(time) {
       });
       if (current !== generation || document.hidden) return;
       if (response.status === 429) {
+        traceMeta.http429++;
         status.textContent = "Waiting for the GPU";
         return;
       }
@@ -604,7 +1019,7 @@ async function processFrame(time) {
         acceptedColor.width = w;
         acceptedColor.height = h;
       }
-      acceptedContext.drawImage(color, 0, 0);
+      acceptedContext.drawImage(inFlightColor, 0, 0, w, h);
       latest = { cm: new Uint16Array(bytes), w: dw, h: dh, objects };
       renderLatest();
       showTelemetry(null);
@@ -630,8 +1045,15 @@ async function processFrame(time) {
       }
     }
   } catch (error) {
+    if (error?.name === "AbortError") {
+      syncTracker.recordSkippedInput(1);
+      recordTraceEvent("request_aborted", { sourceFrameId });
+      return;
+    }
     if (current === generation) fail(error);
   } finally {
+    clearTimeout(timer);
+    if (frameAbort === controller) frameAbort = null;
     pending = false;
     schedule();
   }
@@ -645,6 +1067,7 @@ async function resume() {
     if (video.ended) {
       video.currentTime = 0;
       worldNeedsReset = true;
+      lastPresentedFrames = null;
     }
     video.srcObject?.getVideoTracks().forEach((track) => {
       track.enabled = true;
@@ -652,15 +1075,20 @@ async function resume() {
     await video.play();
     if (current !== generation || document.hidden) return;
     $("#pause").textContent = "Pause";
-    status.textContent = isWorldMode() ? "Building live 4D world…" : "Estimating depth…";
+    status.textContent = isWorldMode() ? "Initializing live 4D world… (showing source video)" : "Estimating depth…";
     schedule();
   } catch (error) {
     if (current === generation) fail(error);
   }
 }
 
-async function start(source, label) {
-  stop();
+async function start(source, label, cameraId = "file") {
+  stop({ skipRelease: isWorldMode() });
+  const sourceId = source instanceof File ? source.name : source instanceof MediaStream ? `camera:${cameraId}` : String(source);
+  activeSourceId = sourceId;
+  activeCameraId = cameraId;
+  nextSourceFrameId = 0;
+  lastPresentedFrames = null;
   if (source instanceof File) {
     objectURL = URL.createObjectURL(source);
     video.src = objectURL;
@@ -674,13 +1102,21 @@ async function start(source, label) {
   $("#pause").disabled = $("#stop").disabled = false;
   active = true;
   worldNeedsReset = true;
+  if (isWorldMode()) {
+    const claimed = await claimWorldSession(sourceId, cameraId);
+    if (!claimed) {
+      // Keep source video playable/visible during explicit unavailable conflict without advancing server state.
+      await video.play().catch(() => {});
+      return;
+    }
+  }
   await resume();
 }
 
-$("#example").onclick = () => start("/sample", "Example recording");
+$("#example").onclick = () => start("/sample", "Example recording", "sample");
 $("#file").onchange = (event) => {
   const file = event.target.files[0];
-  if (file) start(file, file.name);
+  if (file) start(file, file.name, "file");
   event.target.value = "";
 };
 
@@ -692,6 +1128,9 @@ $("#pause").onclick = () => {
   running = false;
   generation++;
   cancelScheduled();
+  abortPendingRequests("pause");
+  invalidateOverlays("pause");
+  clearTransientBuffers();
   video.pause();
   video.srcObject?.getVideoTracks().forEach((track) => {
     track.enabled = false;
@@ -707,19 +1146,41 @@ $("#stop").onclick = () => {
 };
 
 $("#reset-world").onclick = () => {
+  if (!activeSessionId) return;
+  generation++;
+  abortPendingRequests("manual_reset");
   worldNeedsReset = true;
   appliedBevDiffSeq = 0;
-  closeDiffusionView();
+  invalidateOverlays("manual_reset");
   scene.clearWorld();
   showTelemetry(null);
-  fetch("/world/reset", { method: "POST" }).catch(() => {});
+  fetch("/world/reset?session_id=" + encodeURIComponent(activeSessionId), {
+    method: "POST",
+    headers: { "X-World-Session": activeSessionId },
+  }).catch(() => {});
+  recordTraceEvent("manual_reset", { sessionId: activeSessionId });
   status.textContent = "World memory cleared";
 };
+
+video.addEventListener("seeking", () => {
+  if (!active) return;
+  generation++;
+  lastPresentedFrames = null;
+  worldNeedsReset = true;
+  abortPendingRequests("seek");
+  invalidateOverlays("seek");
+  recordTraceEvent("seek", { mediaTimeS: Number(video.currentTime.toFixed(4)) });
+});
+
+video.addEventListener("seeked", () => {
+  if (active && running) schedule();
+});
 
 video.onended = () => {
   running = false;
   generation++;
   cancelScheduled();
+  abortPendingRequests("ended");
   scene.setPaused(true);
   $("#pause").textContent = "Replay";
   status.textContent = "Recording ended";
@@ -762,7 +1223,7 @@ $("#connect").onclick = async () => {
       return;
     }
     $("#picker").hidden = true;
-    await start(stream, camera.selectedOptions[0].text);
+    await start(stream, camera.selectedOptions[0].text, camera.value || "camera");
   } catch (error) {
     status.textContent = "Camera could not start · " + error.message;
   }
@@ -790,8 +1251,18 @@ $("#diffusion-bev").onchange = () => {
   const on = $("#diffusion-bev").checked;
   scene.setShowDiffusionBev(on);
   updateFidelityNote();
-  if (on && active && $("#style").value === "world" && diffusionInfo.available && appliedBevDiffSeq === 0) {
-    fetch("/world/diffusion/bev", { method: "POST" })
+  if (
+    on &&
+    active &&
+    activeSessionId &&
+    $("#style").value === "world" &&
+    diffusionInfo.available &&
+    appliedBevDiffSeq === 0
+  ) {
+    fetch("/world/diffusion/bev?session_id=" + encodeURIComponent(activeSessionId), {
+      method: "POST",
+      headers: { "X-World-Session": activeSessionId },
+    })
       .then(() => pollDiffusionStatus())
       .catch(() => {});
   }
@@ -836,7 +1307,11 @@ window.__liveDiffusion = {
   getStatus: () => diffusionInfo,
   diffuseView: runDiffuseView,
   triggerBev: async (steps = 6) => {
-    const r = await fetch(`/world/diffusion/bev?steps=${steps}`, { method: "POST" });
+    if (!activeSessionId) return false;
+    const r = await fetch(`/world/diffusion/bev?steps=${steps}&session_id=${encodeURIComponent(activeSessionId)}`, {
+      method: "POST",
+      headers: { "X-World-Session": activeSessionId },
+    });
     if (r.ok) pollDiffusionStatus();
     return r.ok;
   },
@@ -844,10 +1319,39 @@ window.__liveDiffusion = {
   closeOverlay: closeDiffusionView,
 };
 
+window.__liveTrace = {
+  getSummary: () => ({
+    clientId,
+    sync: syncTracker.snapshot(),
+    render: scene.getRenderStats(),
+    meta: { ...traceMeta },
+    sampleCount: traceSamples.length,
+    eventCount: traceEvents.length,
+    cutTraces: cutTraces.slice(),
+  }),
+  getSamples: () => traceSamples.slice(),
+  getEvents: () => traceEvents.slice(),
+  reset: () => {
+    traceSamples.length = 0;
+    traceEvents.length = 0;
+    cutTraces.length = 0;
+    traceMeta = {
+      sessionClaimMs: traceMeta.sessionClaimMs,
+      firstCallbackToAppliedMs: null,
+      serverWarmup: traceMeta.serverWarmup,
+      http429: 0,
+      http409: 0,
+    };
+  },
+};
+
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     generation++;
     cancelScheduled();
+    abortPendingRequests("hidden");
+    invalidateOverlays("hidden");
+    clearTransientBuffers();
     if (statusTimer) {
       clearTimeout(statusTimer);
       statusTimer = 0;
@@ -870,7 +1374,7 @@ window.addEventListener("pagehide", (e) => {
       clearTimeout(statusTimer);
       statusTimer = 0;
     }
-    stop();
+    stop({ keepalive: true });
     scene.dispose();
   }
 });

@@ -10,6 +10,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PositiveFloat,
+    RootModel,
     confloat,
     conint,
     constr,
@@ -25,17 +26,45 @@ class Kind(Enum):
     view = "view"
 
 
+class ViewportItem(RootModel[conint(ge=1)]):
+    root: conint(ge=1)
+
+
 class PreviewDiffusionMeta(BaseModel):
     """
-    Provenance and geometry metadata for live Wan2.1-VACE diffusion completion passes over the 4D world model.
+    Versioned provenance, identity, and geometry metadata for live Wan2.1-VACE diffusion completion passes over the 4D world model.
     """
 
     model_config = ConfigDict(
         extra="forbid",
     )
+    schema_version: conint(ge=1) = Field(..., description="Preview diffusion metadata contract version.")
     kind: Kind = Field(
         ...,
         description="Whether this diffusion pass completed the world-space BEV road layer or a rendered novel view.",
+    )
+    session_id: constr(min_length=1) = Field(
+        ...,
+        description="Server writer session identifier that owned the world state at capture time.",
+    )
+    generation: conint(ge=0) = Field(..., description="Server map generation at capture time.")
+    world_seq: conint(ge=0) | None = Field(..., description="Map sequence at capture time (null if unavailable).")
+    source_id: str | None = Field(..., description="Source stream identifier at capture time.")
+    camera_id: str | None = Field(..., description="Camera identifier at capture time.")
+    calibration_rev: conint(ge=0) | None = Field(..., description="Client calibration revision at capture time.")
+    media_time_s: confloat(ge=0.0) | None = Field(..., description="Source media timestamp in seconds at capture time.")
+    target_time_s: confloat(ge=0.0) | None = Field(
+        ..., description="Target display timeline timestamp in seconds at capture time."
+    )
+    view_rev: conint(ge=0) | None = Field(
+        ...,
+        description="Client render-only camera/viewport revision at capture time (separate from map sequence).",
+    )
+    viewport: list[ViewportItem] | None = Field(
+        None,
+        description="Client canvas viewport [width, height] in CSS pixels at capture time.",
+        max_length=2,
+        min_length=2,
     )
     model: constr(min_length=1) = Field(
         ...,
@@ -66,6 +95,10 @@ class PreviewDiffusionMeta(BaseModel):
     rollout_s: confloat(ge=0.0) = Field(
         ...,
         description="Forward rollout horizon in seconds at capture time (0 for present, >0 for imagined future).",
+    )
+    synthetic: bool = Field(
+        ...,
+        description="Always true: diffusion completion outputs are synthesized illustrations, never raw observations.",
     )
     provenance: constr(min_length=1) = Field(
         ...,

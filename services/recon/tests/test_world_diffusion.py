@@ -41,11 +41,31 @@ class _StubWorld:
 
         self._world = _W()
         self.reset_calls = 0
+        self.generation = 1
+        self.last_accepted_seq: int | None = 3
 
-    def reset(self) -> None:
+    def reset(self, *, reason: str = "client") -> int:
+        _ = reason
         self.reset_calls += 1
+        self.generation += 1
+        self.last_accepted_seq = None
+        return self.generation
 
-    def bev_snapshot(self) -> tuple[np.ndarray, np.ndarray, float, float, float, tuple[float, float], tuple[int, int]]:
+    def identity_snapshot(self) -> dict[str, Any]:
+        return {
+            "session_id": "local",
+            "generation": self.generation,
+            "world_seq": self.last_accepted_seq,
+            "source_id": "stub-video",
+            "camera_id": "sample",
+            "calibration_rev": 2,
+            "media_time_s": 1.2,
+            "target_time_s": 1.2,
+        }
+
+    def bev_snapshot(
+        self,
+    ) -> tuple[np.ndarray, np.ndarray, float, float, float, tuple[float, float], tuple[int, int]]:
         rgb = np.full((64, 64, 3), 110.0, dtype=np.float32)
         obs = np.zeros((64, 64), dtype=bool)
         obs[12:48, 16:48] = True
@@ -181,9 +201,15 @@ def test_diffusion_endpoints_validate_contracts_and_reset_cleanly() -> None:
         time.sleep(0.02)
     assert res.status_code == 200
     meta = json.loads(res.headers["X-Diffusion"])
+    assert meta["schema_version"] == 2
     assert meta["kind"] == "bev"
+    assert meta["generation"] == 1
+    assert meta["world_seq"] == 3
+    assert meta["synthetic"] is True
     assert meta["size"] == 64
     assert len(res.content) == 64 * 64 * 4
+    # Querying BEV diffusion with a newer generation returns 204 instead of stale imagined road.
+    assert client.get("/world/diffusion/bev?generation=99").status_code == 204
 
     # Reset clears cached BEV diffusion so stale imagined road never persists across cuts/resets.
     assert client.post("/world/reset").status_code == 200
@@ -205,14 +231,20 @@ def test_diffusion_endpoints_validate_contracts_and_reset_cleanly() -> None:
     ref_b = _jpeg_bytes(np.full((64, 96, 3), 90, dtype=np.uint8))
     bundle = struct.pack("<III", len(scene_b), len(mask_b), len(ref_b)) + scene_b + mask_b + ref_b
     view_res = client.post(
-        "/world/diffusion/view?width=256&height=192&steps=6&rollout_s=2.5",
+        "/world/diffusion/view?width=256&height=192&steps=6&rollout_s=2.5&generation=2&world_seq=5&view_rev=7&viewport_w=1280&viewport_h=760",
         content=bundle,
         headers={"Content-Type": "application/octet-stream"},
     )
     assert view_res.status_code == 200
     assert view_res.headers["content-type"] == "image/jpeg"
     vmeta = json.loads(view_res.headers["X-Diffusion"])
+    assert vmeta["schema_version"] == 2
     assert vmeta["kind"] == "view"
+    assert vmeta["generation"] == 2
+    assert vmeta["world_seq"] == 5
+    assert vmeta["view_rev"] == 7
+    assert vmeta["viewport"] == [1280, 760]
+    assert vmeta["synthetic"] is True
     assert vmeta["rollout_s"] == 2.5
     assert "rollout" in vmeta["provenance"]
     with Image.open(io.BytesIO(view_res.content)) as im:

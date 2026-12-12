@@ -1,22 +1,88 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "PreviewDiffusionMeta",
-  "description": "Provenance and geometry metadata for live Wan2.1-VACE diffusion completion passes over the 4D world model.",
+  "description": "Versioned provenance, identity, and geometry metadata for live Wan2.1-VACE diffusion completion passes over the 4D world model.",
   "type": "object",
   "additionalProperties": false,
   "required": [
+    "schema_version",
     "kind",
+    "session_id",
+    "generation",
+    "world_seq",
+    "source_id",
+    "camera_id",
+    "calibration_rev",
+    "media_time_s",
+    "target_time_s",
+    "view_rev",
     "model",
     "steps",
     "imagined_share",
     "inference_ms",
     "rollout_s",
+    "synthetic",
     "provenance"
   ],
   "properties": {
+    "schema_version": {
+      "description": "Preview diffusion metadata contract version.",
+      "type": "integer",
+      "minimum": 1
+    },
     "kind": {
       "description": "Whether this diffusion pass completed the world-space BEV road layer or a rendered novel view.",
       "enum": ["bev", "view"]
+    },
+    "session_id": {
+      "description": "Server writer session identifier that owned the world state at capture time.",
+      "type": "string",
+      "minLength": 1
+    },
+    "generation": {
+      "description": "Server map generation at capture time.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "world_seq": {
+      "description": "Map sequence at capture time (null if unavailable).",
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "source_id": {
+      "description": "Source stream identifier at capture time.",
+      "type": ["string", "null"]
+    },
+    "camera_id": {
+      "description": "Camera identifier at capture time.",
+      "type": ["string", "null"]
+    },
+    "calibration_rev": {
+      "description": "Client calibration revision at capture time.",
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "media_time_s": {
+      "description": "Source media timestamp in seconds at capture time.",
+      "type": ["number", "null"],
+      "minimum": 0
+    },
+    "target_time_s": {
+      "description": "Target display timeline timestamp in seconds at capture time.",
+      "type": ["number", "null"],
+      "minimum": 0
+    },
+    "view_rev": {
+      "description": "Client render-only camera/viewport revision at capture time (separate from map sequence).",
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "viewport": {
+      "description": "Client canvas viewport [width, height] in CSS pixels at capture time.",
+      "type": ["array", "null"],
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "type": "integer", "minimum": 1 }
     },
     "model": {
       "description": "Local diffusion model identifier used to synthesize unseen pixels.",
@@ -78,6 +144,10 @@
       "description": "Forward rollout horizon in seconds at capture time (0 for present, >0 for imagined future).",
       "type": "number",
       "minimum": 0
+    },
+    "synthetic": {
+      "description": "Always true: diffusion completion outputs are synthesized illustrations, never raw observations.",
+      "type": "boolean"
     },
     "provenance": {
       "description": "Explicit provenance disclosure distinguishing observed pixels from diffusion-synthesized fill.",

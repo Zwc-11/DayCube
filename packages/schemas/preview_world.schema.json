@@ -1,25 +1,106 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "PreviewWorldFrame",
-  "description": "Incremental live 4D street world-model update: ego pose/yaw-rate, rolling BEV ground patch, tracked actors with future trajectory rollouts, and eviction telemetry.",
+  "description": "Versioned incremental live 4D street world-model update with session/generation/sequence identity, intrinsics, paired depth mesh metadata, ego pose/yaw-rate, rolling BEV ground patch, tracked actors with future trajectory rollouts, and stage/eviction telemetry.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["seq", "media_time_s", "reset", "ego", "bev", "actors", "stats"],
+  "required": [
+    "schema_version",
+    "session_id",
+    "generation",
+    "seq",
+    "base_seq",
+    "source_id",
+    "source_frame_id",
+    "camera_id",
+    "calibration_rev",
+    "media_time_s",
+    "target_time_s",
+    "time_unit",
+    "reset",
+    "reset_reason",
+    "synthetic",
+    "intrinsics",
+    "mesh",
+    "ego",
+    "bev",
+    "actors",
+    "stats"
+  ],
   "properties": {
+    "schema_version": {
+      "description": "Preview world contract version.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "session_id": {
+      "description": "Server-issued writer session identifier owning the active live world state.",
+      "type": "string",
+      "minLength": 1
+    },
+    "generation": {
+      "description": "Server-owned map generation incremented on every reset, scene cut, or recalibration so seq=0 never aliases an earlier map.",
+      "type": "integer",
+      "minimum": 1
+    },
     "seq": {
-      "description": "Monotonic accepted frame counter within the current session.",
+      "description": "Monotonic accepted frame counter within the current server generation.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "base_seq": {
+      "description": "Predecessor sequence in the same generation that this incremental delta builds on; null when reset is true.",
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "source_id": {
+      "description": "Client-declared source video or camera stream identifier.",
+      "type": "string",
+      "minLength": 1
+    },
+    "source_frame_id": {
+      "description": "Monotonic source frame counter assigned by the capture callback before input skipping.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "camera_id": {
+      "description": "Camera or recording source identifier.",
+      "type": "string",
+      "minLength": 1
+    },
+    "calibration_rev": {
+      "description": "Client calibration revision incremented whenever horizontal FOV or metric distance scale changes.",
       "type": "integer",
       "minimum": 0
     },
     "media_time_s": {
-      "description": "Source video or camera timestamp in seconds.",
+      "description": "Source video or camera capture timestamp in seconds.",
       "type": "number",
       "minimum": 0
     },
+    "target_time_s": {
+      "description": "Target timeline timestamp being illustrated in seconds (equals media_time_s in Live mode).",
+      "type": "number",
+      "minimum": 0
+    },
+    "time_unit": {
+      "description": "Explicit timestamp unit for media_time_s and target_time_s.",
+      "enum": ["s"]
+    },
     "reset": {
-      "description": "True when the viewer must clear prior static surfels, BEV map, and tracks.",
+      "description": "True when the viewer must clear prior static surfels, BEV map, and tracks before applying this frame.",
       "type": "boolean"
     },
+    "reset_reason": {
+      "description": "Explicit cause of the current generation reset, or none for incremental updates.",
+      "enum": ["none", "init", "client", "cut", "calibration", "shape", "session"]
+    },
+    "synthetic": {
+      "description": "True only for synthetic warm-up frames; false for real video or camera observations.",
+      "type": "boolean"
+    },
+    "intrinsics": { "$ref": "#/$defs/WorldIntrinsics" },
+    "mesh": { "$ref": "#/$defs/WorldMeshMeta" },
     "ego": { "$ref": "#/$defs/WorldEgo" },
     "bev": { "$ref": "#/$defs/WorldBev" },
     "actors": {
@@ -36,6 +117,57 @@
       "minItems": 3,
       "maxItems": 3,
       "items": { "type": "number" }
+    },
+    "WorldIntrinsics": {
+      "title": "WorldIntrinsics",
+      "description": "Pinhole camera intrinsics at the engine input resolution.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height", "hfov_deg", "fx", "fy", "cx", "cy", "user_scale"],
+      "properties": {
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "hfov_deg": { "type": "number", "exclusiveMinimum": 0, "maximum": 179 },
+        "fx": { "type": "number", "exclusiveMinimum": 0 },
+        "fy": { "type": "number", "exclusiveMinimum": 0 },
+        "cx": { "type": "number", "minimum": 0 },
+        "cy": { "type": "number", "minimum": 0 },
+        "user_scale": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "WorldMeshMeta": {
+      "title": "WorldMeshMeta",
+      "description": "Descriptor for the paired live static-masked depth grid carried in the same update.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "width",
+        "height",
+        "encoding",
+        "units",
+        "zero_means",
+        "byte_length",
+        "hfov_deg",
+        "ground_y",
+        "c2w"
+      ],
+      "properties": {
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "encoding": { "enum": ["uint16-le"] },
+        "units": { "enum": ["cm"] },
+        "zero_means": { "enum": ["unknown"] },
+        "byte_length": { "type": "integer", "minimum": 2 },
+        "hfov_deg": { "type": "number", "exclusiveMinimum": 0, "maximum": 179 },
+        "ground_y": { "type": "number" },
+        "c2w": {
+          "description": "Row-major 3x4 camera-to-world transform in Three.js world axes (metres).",
+          "type": "array",
+          "minItems": 12,
+          "maxItems": 12,
+          "items": { "type": "number" }
+        }
+      }
     },
     "WorldEgo": {
       "title": "WorldEgo",
@@ -231,7 +363,14 @@
         "total_carved",
         "bev_cells",
         "dynamic_pixels_gated",
-        "inference_ms"
+        "inference_ms",
+        "depth_ms",
+        "detect_ms",
+        "odometry_ms",
+        "integrate_ms",
+        "track_ms",
+        "mesh_ms",
+        "pack_ms"
       ],
       "properties": {
         "active_surfels": { "type": "integer", "minimum": 0 },
@@ -241,7 +380,14 @@
         "total_carved": { "type": "integer", "minimum": 0 },
         "bev_cells": { "type": "integer", "minimum": 0 },
         "dynamic_pixels_gated": { "type": "integer", "minimum": 0 },
-        "inference_ms": { "type": "number", "minimum": 0 }
+        "inference_ms": { "type": "number", "minimum": 0 },
+        "depth_ms": { "type": "number", "minimum": 0 },
+        "detect_ms": { "type": "number", "minimum": 0 },
+        "odometry_ms": { "type": "number", "minimum": 0 },
+        "integrate_ms": { "type": "number", "minimum": 0 },
+        "track_ms": { "type": "number", "minimum": 0 },
+        "mesh_ms": { "type": "number", "minimum": 0 },
+        "pack_ms": { "type": "number", "minimum": 0 }
       }
     }
   }

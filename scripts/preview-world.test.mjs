@@ -4,12 +4,16 @@ import {
   BEV_UPSERT_BYTES,
   DYNAMIC_PT_BYTES,
   HEADER_BYTES,
+  PACKET_HEADER_BYTES,
   UPSERT_BYTES,
+  WORLD_SCHEMA_VERSION,
   createActorInterpolator,
+  createWorldSyncTracker,
   lerpAngle,
   rolloutEgoPose,
   scrollBevRgba,
   unpackWorldDelta,
+  unpackWorldFramePacket,
 } from "../apps/live-preview/world-protocol.js";
 
 function makePacket({ upserts = [], evicted = [], dynamic = [], bev = [] }) {
@@ -142,4 +146,186 @@ test("rolloutEgoPose integrates straight and curved paths and interpolator suppo
   assert.equal(rolled.items.length, 1);
   assert.ok(rolled.items[0].position[0] > 15);
   assert.equal(rolled.animating, false);
+});
+
+function makeMeta(overrides = {}) {
+  const width = overrides.mesh?.width ?? 4;
+  const height = overrides.mesh?.height ?? 2;
+  const reset = overrides.reset ?? true;
+  const seq = overrides.seq ?? (reset ? 0 : 1);
+  return {
+    schema_version: WORLD_SCHEMA_VERSION,
+    session_id: "sess-a",
+    generation: 2,
+    seq,
+    base_seq: reset ? null : seq - 1,
+    source_id: "clip-a",
+    source_frame_id: 0,
+    camera_id: "sample",
+    calibration_rev: 0,
+    media_time_s: 0.1,
+    target_time_s: 0.1,
+    time_unit: "s",
+    reset,
+    reset_reason: reset ? "client" : "none",
+    synthetic: false,
+    ego: { position: [0, 0, 0], rotation: [1, 0, 0, 0, 1, 0, 0, 0, 1] },
+    mesh: {
+      width,
+      height,
+      encoding: "uint16-le",
+      units: "cm",
+      zero_means: "unknown",
+      byte_length: width * height * 2,
+      hfov_deg: 75,
+      ground_y: -1.55,
+      c2w: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0],
+    },
+    ...overrides,
+  };
+}
+
+function makeDcw3Packet({ generation = 2, seq = 0, deltaBuf, meshCm = new Uint16Array(8) }) {
+  const deltaBytes = new Uint8Array(deltaBuf);
+  const meshBytes = new Uint8Array(meshCm.buffer, meshCm.byteOffset, meshCm.byteLength);
+  const out = new ArrayBuffer(PACKET_HEADER_BYTES + deltaBytes.byteLength + meshBytes.byteLength);
+  const view = new DataView(out);
+  view.setUint8(0, 68); // D
+  view.setUint8(1, 67); // C
+  view.setUint8(2, 87); // W
+  view.setUint8(3, 51); // 3
+  view.setUint32(4, generation, true);
+  view.setUint32(8, seq, true);
+  view.setUint32(12, deltaBytes.byteLength, true);
+  view.setUint32(16, meshBytes.byteLength, true);
+  new Uint8Array(out, PACKET_HEADER_BYTES, deltaBytes.byteLength).set(deltaBytes);
+  new Uint8Array(out, PACKET_HEADER_BYTES + deltaBytes.byteLength, meshBytes.byteLength).set(meshBytes);
+  return out;
+}
+
+test("unpackWorldFramePacket validates DCW3 framing, inner DCW2 delta, mesh units, and identity match", () => {
+  const deltaBuf = makePacket({
+    upserts: [{ slot: 2, x: 1, y: -1, z: -8, radius: 0.2, nx: 0, ny: 127, nz: 0, flags: 0, r: 100, g: 120, b: 140, alpha: 255 }],
+  });
+  const meshCm = new Uint16Array([0, 450, 920, 0, 1100, 1250, 0, 600]);
+  const meta = makeMeta({ generation: 4, seq: 0, reset: true });
+  const packetBuf = makeDcw3Packet({ generation: 4, seq: 0, deltaBuf, meshCm });
+
+  const parsed = unpackWorldFramePacket(packetBuf, meta);
+  assert.equal(parsed.generation, 4);
+  assert.equal(parsed.seq, 0);
+  assert.equal(parsed.delta.upsertsCount, 1);
+  assert.deepEqual([...parsed.meshCm], [...meshCm]);
+
+  // Reject identity mismatch, wrong byte length, wrong units, and truncation before mutating state.
+  assert.throws(() => unpackWorldFramePacket(packetBuf, makeMeta({ generation: 5, seq: 0 })), /identity mismatch/);
+  assert.throws(() => unpackWorldFramePacket(packetBuf, makeMeta({ generation: 4, seq: 1, reset: false })), /identity mismatch/);
+  assert.throws(() => unpackWorldFramePacket(packetBuf.slice(0, packetBuf.byteLength - 2), meta), /length mismatch/);
+  assert.throws(
+    () => unpackWorldFramePacket(packetBuf, makeMeta({ generation: 4, seq: 0, mesh: { ...meta.mesh, units: "mm" } })),
+    /Unsupported live-world mesh format/,
+  );
+});
+
+test("createWorldSyncTracker guards stale replies, repeated seq=0 resets, missing predecessors, and stale overlays", () => {
+  const sync = createWorldSyncTracker();
+  sync.beginSession({ sessionId: "sess-a", sourceId: "clip-a", cameraId: "sample", calibrationRev: 1 });
+
+  // Incremental delta before initial reset is rejected with requireReset=true.
+  const noInit = sync.evaluateFrameReply(
+    makeMeta({ generation: 2, seq: 1, base_seq: 0, reset: false, source_frame_id: 0, calibration_rev: 1 }),
+    { sessionId: "sess-a", sourceId: "clip-a", sourceFrameId: 0, calibrationRev: 1 },
+  );
+  assert.equal(noInit.ok, false);
+  assert.equal(noInit.requireReset, true);
+
+  // Valid initial reset gen=2 seq=0 succeeds.
+  const m0 = makeMeta({ generation: 2, seq: 0, reset: true, source_frame_id: 1, calibration_rev: 1 });
+  assert.equal(
+    sync.evaluateFrameReply(m0, { sessionId: "sess-a", sourceId: "clip-a", sourceFrameId: 1, calibrationRev: 1 }).ok,
+    true,
+  );
+  sync.commitFrame(m0);
+
+  // Valid incremental gen=2 seq=1 (base_seq=0) succeeds.
+  const m1 = makeMeta({ generation: 2, seq: 1, base_seq: 0, reset: false, source_frame_id: 2, calibration_rev: 1 });
+  assert.equal(
+    sync.evaluateFrameReply(m1, { sessionId: "sess-a", sourceId: "clip-a", sourceFrameId: 2, calibrationRev: 1 }).ok,
+    true,
+  );
+  sync.commitFrame(m1);
+
+  // Delayed reset from an older generation (gen=1, seq=0) must NOT reset current generation 2.
+  const delayedReset = sync.evaluateFrameReply(
+    makeMeta({ generation: 1, seq: 0, reset: true, source_frame_id: 3, calibration_rev: 1 }),
+    { sessionId: "sess-a", sourceId: "clip-a", sourceFrameId: 3, calibrationRev: 1 },
+  );
+  assert.equal(delayedReset.ok, false);
+  assert.equal(delayedReset.reason, "stale_generation_reset");
+  assert.equal(delayedReset.requireReset, false);
+
+  // Missing predecessor (gen=2, seq=3, base_seq=2 while client is at seq=1) must fail and request reset.
+  const missingPred = sync.evaluateFrameReply(
+    makeMeta({ generation: 2, seq: 3, base_seq: 2, reset: false, source_frame_id: 4, calibration_rev: 1 }),
+    { sessionId: "sess-a", sourceId: "clip-a", sourceFrameId: 4, calibrationRev: 1 },
+  );
+  assert.equal(missingPred.ok, false);
+  assert.equal(missingPred.reason, "missing_predecessor");
+  assert.equal(missingPred.requireReset, true);
+
+  // Synthetic warm-up frame and stale-session replies are rejected cleanly.
+  assert.equal(
+    sync.evaluateFrameReply(
+      makeMeta({ generation: 3, seq: 0, reset: true, synthetic: true, source_frame_id: 5, calibration_rev: 1 }),
+      { sessionId: "sess-a", sourceId: "clip-a", sourceFrameId: 5, calibrationRev: 1 },
+    ).reason,
+    "synthetic_frame_rejected",
+  );
+  assert.equal(
+    sync.evaluateFrameReply(
+      makeMeta({ session_id: "sess-other", generation: 3, seq: 0, reset: true, source_frame_id: 5, calibration_rev: 1 }),
+      { sessionId: "sess-a", sourceId: "clip-a", sourceFrameId: 5, calibrationRev: 1 },
+    ).reason,
+    "stale_session",
+  );
+
+  // Repeated seq=0 after a valid scene cut (strictly newer generation 3) is accepted.
+  const cut = makeMeta({
+    generation: 3,
+    seq: 0,
+    reset: true,
+    reset_reason: "cut",
+    source_frame_id: 6,
+    calibration_rev: 1,
+  });
+  assert.equal(
+    sync.evaluateFrameReply(cut, { sessionId: "sess-a", sourceId: "clip-a", sourceFrameId: 6, calibrationRev: 1 }).action,
+    "reset_and_apply",
+  );
+  sync.commitFrame(cut);
+  assert.equal(sync.snapshot().appliedGeneration, 3);
+  assert.equal(sync.snapshot().appliedSeq, 0);
+  assert.equal(sync.snapshot().counters.cutResets, 1);
+
+  // Overlay validation: accepts matching viewRev/worldSeq, rejects after camera orbit or rollout change.
+  const viewRev = sync.bumpViewRev();
+  const stamp = { worldSeq: 0, viewRev, rolloutS: 0 };
+  const overlayMeta = {
+    schema_version: WORLD_SCHEMA_VERSION,
+    kind: "view",
+    session_id: "sess-a",
+    generation: 3,
+    world_seq: 0,
+    source_id: "clip-a",
+    calibration_rev: 1,
+    view_rev: viewRev,
+    rollout_s: 0,
+  };
+  assert.equal(sync.evaluateOverlayReply(overlayMeta, stamp).ok, true);
+  sync.bumpViewRev();
+  assert.equal(sync.evaluateOverlayReply(overlayMeta, stamp).reason, "overlay_view_changed");
+  assert.equal(
+    sync.evaluateOverlayReply({ ...overlayMeta, kind: "bev", generation: 2 }).reason,
+    "overlay_generation_changed",
+  );
 });

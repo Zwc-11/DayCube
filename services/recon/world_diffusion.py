@@ -595,6 +595,7 @@ class AsyncBevDiffusionWorker:
         self._generation = 0
         self._seq = 0
         self._latest: DiffusionBevResult | None = None
+        self._latest_identity: dict[str, Any] | None = None
         self._last_error: str | None = None
         self._last_trigger_s = 0.0
         self._last_ego_xz: tuple[float, float] | None = None
@@ -609,6 +610,7 @@ class AsyncBevDiffusionWorker:
         with self._lock:
             self._generation += 1
             self._latest = None
+            self._latest_identity = None
             self._last_error = None
             self._last_ego_xz = None
             self._last_obs_cells = 0
@@ -617,6 +619,11 @@ class AsyncBevDiffusionWorker:
     def latest(self) -> tuple[int, DiffusionBevResult | None, bool, str | None]:
         with self._lock:
             return self._seq, self._latest, self._running, self._last_error
+
+    def latest_with_identity(self) -> tuple[int, DiffusionBevResult | None, dict[str, Any] | None, bool, str | None]:
+        with self._lock:
+            ident = dict(self._latest_identity) if self._latest_identity is not None else None
+            return self._seq, self._latest, ident, self._running, self._last_error
 
     def maybe_trigger(
         self,
@@ -630,6 +637,7 @@ class AsyncBevDiffusionWorker:
         force: bool = False,
         min_interval_s: float = 3.5,
         steps: int = 6,
+        identity: dict[str, Any] | None = None,
     ) -> bool:
         """Schedule one background BEV diffusion pass if enough road changed or forced; never blocks caller."""
         if not self._diffuser.can_run:
@@ -660,6 +668,7 @@ class AsyncBevDiffusionWorker:
 
         rgb_copy = bev_rgb.copy()
         obs_copy = bev_observed.copy()
+        ident_copy = dict(identity) if identity is not None else None
 
         def _worker() -> None:
             try:
@@ -674,6 +683,7 @@ class AsyncBevDiffusionWorker:
                 with self._lock:
                     if gen == self._generation:
                         self._latest = res
+                        self._latest_identity = ident_copy
                         self._seq += 1
                         self._last_error = None
             except Exception as exc:

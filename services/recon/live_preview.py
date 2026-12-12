@@ -7,6 +7,9 @@ import io
 import json
 import struct
 import threading
+import time
+import uuid
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -25,6 +28,9 @@ ROOT = Path(__file__).resolve().parents[2]
 MAX_BYTES = 512 * 1024
 MAX_DIFFUSION_BYTES = 4 * 1024 * 1024
 MAX_SIDE = 448
+DIFFUSION_SCHEMA_VERSION = 2
+SESSION_STALE_TIMEOUT_S = 15.0
+STABLE_LIVE_FRAMES = 8
 
 
 def decode_frame(payload: bytes) -> np.ndarray:
@@ -119,13 +125,76 @@ def create_app(
     world: Any | None = None,
     diffuser: Any | None = None,
     model_info: dict[str, Any] | None = None,
+    *,
+    session_timeout_s: float = SESSION_STALE_TIMEOUT_S,
+    defer_diffusion_warmup: bool = False,
+    stable_live_frames: int = STABLE_LIVE_FRAMES,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
-    # A single event loop owns admission. The slot stays occupied until inference returns.
+    # A single event loop owns admission and active-writer session ownership.
     busy = False
     view_diffusion_busy = False
     bev_worker = AsyncBevDiffusionWorker(diffuser) if diffuser is not None else None
+    owner: dict[str, Any] | None = None
+    retired_sessions: deque[str] = deque(maxlen=64)
+    consecutive_live_frames = 0
+    diffusion_warmup_started = False
+
+    def _expire_owner_if_stale() -> None:
+        nonlocal owner
+        if owner is not None and (time.monotonic() - owner["last_seen"]) > session_timeout_s:
+            retired_sessions.append(owner["session_id"])
+            owner = None
+
+    def _world_identity(active_session_id: str) -> dict[str, Any]:
+        if world is not None and hasattr(world, "identity_snapshot"):
+            snap = dict(world.identity_snapshot())
+            snap["session_id"] = active_session_id
+            return snap
+        return {
+            "session_id": active_session_id,
+            "generation": int(getattr(world, "generation", 1)) if world is not None else 0,
+            "world_seq": getattr(world, "last_accepted_seq", None) if world is not None else None,
+            "source_id": owner["source_id"] if owner is not None else "default",
+            "camera_id": owner["camera_id"] if owner is not None else "default",
+            "calibration_rev": 0,
+            "media_time_s": None,
+            "target_time_s": None,
+        }
+
+    def _require_session(request: Request, query_session_id: str | None) -> str:
+        _expire_owner_if_stale()
+        sid = query_session_id or request.headers.get("x-world-session")
+        if owner is not None:
+            if sid != owner["session_id"]:
+                raise HTTPException(
+                    409,
+                    f"Another preview session ({owner['session_id']}) currently owns the live world.",
+                )
+            owner["last_seen"] = time.monotonic()
+            return owner["session_id"]
+        if sid is not None:
+            if sid in retired_sessions:
+                raise HTTPException(409, "World session expired or was released; start a new session.")
+            raise HTTPException(409, "Unknown world session; claim a session via POST /world/session first.")
+        return "local"
+
+    def _maybe_start_deferred_diffusion(*, force: bool = False) -> None:
+        nonlocal diffusion_warmup_started
+        if diffusion_warmup_started or diffuser is None or not getattr(diffuser, "can_run", False):
+            return
+        if not force and (not defer_diffusion_warmup or consecutive_live_frames < stable_live_frames):
+            return
+        diffusion_warmup_started = True
+
+        def _warmup() -> None:
+            try:
+                diffuser.ensure_loaded()
+            except Exception as exc:
+                print(f"Wan2.1-VACE deferred warmup failed: {exc}", flush=True)
+
+        threading.Thread(target=_warmup, name="daycube-vace-warmup", daemon=True).start()
 
     @app.post("/depth")
     async def depth(request: Request, traffic: bool = False) -> Response:
@@ -152,35 +221,159 @@ def create_app(
         finally:
             busy = False
 
+    @app.post("/world/session")
+    async def claim_world_session(
+        request: Request,
+        client_id: str = Query("default", min_length=1, max_length=128),
+        source_id: str = Query("default", min_length=1, max_length=128),
+        camera_id: str = Query("default", min_length=1, max_length=128),
+        takeover: bool = False,
+    ) -> dict[str, Any]:
+        nonlocal busy, owner, consecutive_live_frames
+        _check_origin(request)
+        if world is None:
+            raise HTTPException(503, "Live 4D world engine unavailable.")
+        _expire_owner_if_stale()
+        if owner is not None and owner["client_id"] != client_id and not takeover:
+            raise HTTPException(
+                409,
+                f"Another preview tab ({owner['session_id']}) owns the live world session.",
+            )
+        if busy:
+            raise HTTPException(429, "Another frame is being processed.")
+        busy = True
+        try:
+            if owner is not None:
+                retired_sessions.append(owner["session_id"])
+            session_id = uuid.uuid4().hex[:12]
+            new_gen = world.reset(reason="session") if hasattr(world, "reset") else 1
+            if bev_worker is not None:
+                bev_worker.reset()
+            consecutive_live_frames = 0
+            owner = {
+                "session_id": session_id,
+                "client_id": client_id,
+                "source_id": source_id,
+                "camera_id": camera_id,
+                "last_seen": time.monotonic(),
+            }
+            return {
+                "session_id": session_id,
+                "generation": int(new_gen if isinstance(new_gen, int) else getattr(world, "generation", 1)),
+                "seq": 0,
+                "source_id": source_id,
+                "camera_id": camera_id,
+                "warmup": getattr(world, "warmup_report", None),
+            }
+        finally:
+            busy = False
+
+    @app.post("/world/session/release")
+    async def release_world_session(
+        request: Request,
+        session_id: str | None = Query(None),
+    ) -> dict[str, Any]:
+        nonlocal busy, owner, consecutive_live_frames
+        _check_origin(request)
+        if world is None:
+            raise HTTPException(503, "Live 4D world engine unavailable.")
+        _expire_owner_if_stale()
+        sid = session_id or request.headers.get("x-world-session")
+        if owner is None:
+            return {"released": False, "reason": "no_active_session"}
+        if sid != owner["session_id"]:
+            raise HTTPException(409, "Cannot release a live world session owned by another client.")
+        if busy:
+            raise HTTPException(429, "Another frame is being processed.")
+        busy = True
+        try:
+            released_id = owner["session_id"]
+            retired_sessions.append(released_id)
+            owner = None
+            consecutive_live_frames = 0
+            world.reset(reason="session")
+            if bev_worker is not None:
+                bev_worker.reset()
+            return {"released": True, "session_id": released_id}
+        finally:
+            busy = False
+
     @app.post("/world/frame")
     async def world_frame(
         request: Request,
         hfov: float = Query(75.0, ge=15.0, le=150.0),
         scale: float = Query(1.0, gt=0.05, le=20.0),
-        time: float = Query(0.0, ge=0.0),
+        time_s: float = Query(0.0, alias="time", ge=0.0),
+        target_time: float | None = Query(None, ge=0.0),
         reset: bool = False,
         diffuse_bev: bool = False,
+        session_id: str | None = Query(None),
+        source_id: str = Query("default", min_length=1, max_length=128),
+        source_frame_id: int | None = Query(None, ge=0),
+        camera_id: str = Query("default", min_length=1, max_length=128),
+        calibration_rev: int = Query(0, ge=0),
+        expected_generation: int | None = Query(None, ge=1),
+        expected_seq: int | None = Query(None, ge=0),
+        bundle: bool = True,
     ) -> Response:
-        nonlocal busy
+        nonlocal busy, consecutive_live_frames
         _check_origin(request)
         if world is None:
             raise HTTPException(503, "Live 4D world engine unavailable.")
         if request.headers.get("content-type") != "image/jpeg":
             raise HTTPException(415, "Expected image/jpeg.")
+        active_sid = _require_session(request, session_id)
         if busy:
-            raise HTTPException(429, "Another frame is being processed.")
+            raise HTTPException(
+                429,
+                "Another frame is being processed.",
+                headers={"X-World-Drop-Reason": "busy"},
+            )
+        if not reset:
+            cur_gen = getattr(world, "generation", None)
+            cur_last_seq = getattr(world, "last_accepted_seq", None)
+            if expected_generation is not None and cur_gen is not None and expected_generation != cur_gen:
+                raise HTTPException(
+                    409,
+                    f"Stale world generation ({expected_generation} != {cur_gen}); reset required.",
+                )
+            if expected_seq is not None and cur_last_seq is not None and expected_seq != cur_last_seq:
+                raise HTTPException(
+                    409,
+                    f"Missing world predecessor (expected {expected_seq}, server at {cur_last_seq}); reset required.",
+                )
         busy = True
         try:
             rgb = await _read_jpeg(request)
-            meta, delta_bytes = await run_in_threadpool(
-                world.process_frame,
+            call = (
+                world.process_frame_packet
+                if (bundle and hasattr(world, "process_frame_packet"))
+                else world.process_frame
+            )
+            meta, payload_bytes = await run_in_threadpool(
+                call,
                 rgb,
-                media_time_s=time,
+                media_time_s=time_s,
+                target_time_s=target_time,
                 hfov_deg=hfov,
                 user_scale=scale,
                 force_reset=reset,
+                session_id=active_sid,
+                source_id=source_id,
+                source_frame_id=source_frame_id,
+                camera_id=camera_id,
+                calibration_rev=calibration_rev,
             )
             validate("preview_world", meta)
+            if owner is not None and owner["session_id"] == active_sid:
+                owner["last_seen"] = time.monotonic()
+                owner["source_id"] = source_id
+                owner["camera_id"] = camera_id
+            if meta.get("reset"):
+                consecutive_live_frames = 1
+            else:
+                consecutive_live_frames += 1
+            _maybe_start_deferred_diffusion(force=False)
             if bev_worker is not None:
                 if meta.get("reset"):
                     bev_worker.reset()
@@ -188,41 +381,75 @@ def create_app(
                     snap = world.bev_snapshot()
                     if snap is not None:
                         bev_rgb, bev_obs, ox, oz, _cell, ego_xz, ego_cell = snap
-                        bev_worker.maybe_trigger(bev_rgb, bev_obs, ox, oz, ego_xz, ego_cell, steps=6)
+                        bev_worker.maybe_trigger(
+                            bev_rgb,
+                            bev_obs,
+                            ox,
+                            oz,
+                            ego_xz,
+                            ego_cell,
+                            steps=6,
+                            identity=_world_identity(active_sid),
+                        )
             headers = {
                 "Cache-Control": "no-store",
                 "X-World": json.dumps(meta, separators=(",", ":"), allow_nan=False),
+                "X-World-Format": "DCW3" if (bundle and hasattr(world, "process_frame_packet")) else "DCW2",
+                "X-World-Session": active_sid,
                 "X-Diffusion-Bev-Seq": str(bev_worker.seq if bev_worker is not None else 0),
             }
-            return Response(delta_bytes, media_type="application/octet-stream", headers=headers)
+            return Response(payload_bytes, media_type="application/octet-stream", headers=headers)
         finally:
             busy = False
 
     @app.post("/world/reset")
-    async def world_reset(request: Request) -> dict[str, bool]:
-        nonlocal busy
+    async def world_reset(
+        request: Request,
+        session_id: str | None = Query(None),
+    ) -> dict[str, Any]:
+        nonlocal busy, consecutive_live_frames
         _check_origin(request)
         if world is None:
             raise HTTPException(503, "Live 4D world engine unavailable.")
+        active_sid = _require_session(request, session_id)
         if busy:
             raise HTTPException(429, "Another frame is being processed.")
         busy = True
         try:
-            world.reset()
+            new_gen = world.reset()
             if bev_worker is not None:
                 bev_worker.reset()
-            return {"reset": True}
+            consecutive_live_frames = 0
+            return {
+                "reset": True,
+                "session_id": active_sid,
+                "generation": int(new_gen if isinstance(new_gen, int) else getattr(world, "generation", 1)),
+            }
         finally:
             busy = False
 
     @app.get("/world/live-mesh")
-    async def world_live_mesh() -> Response:
+    async def world_live_mesh(
+        session_id: str | None = Query(None),
+        generation: int | None = Query(None, ge=1),
+        seq: int | None = Query(None, ge=0),
+    ) -> Response:
         if world is None:
             raise HTTPException(503, "Live 4D world engine unavailable.")
         latest = world.latest_live_mesh()
         if latest is None:
             return Response(status_code=204, headers={"Cache-Control": "no-store"})
-        mesh_meta, payload = latest
+        if session_id is not None or generation is not None or seq is not None:
+            matched = (
+                world.latest_live_mesh_for(session_id=session_id, generation=generation, seq=seq)
+                if hasattr(world, "latest_live_mesh_for")
+                else None
+            )
+            if matched is None:
+                raise HTTPException(409, "Requested live mesh identity does not match latest server state.")
+            mesh_meta, payload = matched
+        else:
+            mesh_meta, payload = latest
         headers = {
             "Cache-Control": "no-store",
             "X-World-Mesh": json.dumps(mesh_meta, separators=(",", ":"), allow_nan=False),
@@ -231,7 +458,14 @@ def create_app(
 
     @app.get("/world/diffusion/status")
     async def diffusion_status() -> dict[str, Any]:
+        _expire_owner_if_stale()
         extra = dict(model_info or {})
+        extra["session_id"] = owner["session_id"] if owner is not None else None
+        extra["generation"] = int(getattr(world, "generation", 0)) if world is not None else 0
+        extra["world_seq"] = getattr(world, "last_accepted_seq", None) if world is not None else None
+        extra["warmup"] = getattr(world, "warmup_report", None) if world is not None else None
+        extra["stable_live_frames"] = consecutive_live_frames
+        extra["diffusion_deferred"] = bool(defer_diffusion_warmup and not diffusion_warmup_started)
         if diffuser is None:
             return {
                 "available": False,
@@ -266,33 +500,64 @@ def create_app(
     async def trigger_bev_diffusion(
         request: Request,
         steps: int = Query(6, ge=2, le=16),
+        session_id: str | None = Query(None),
     ) -> dict[str, Any]:
         _check_origin(request)
         if world is None:
             raise HTTPException(503, "Live 4D world engine unavailable.")
+        active_sid = _require_session(request, session_id)
         if diffuser is None or bev_worker is None or not diffuser.can_run:
             reason = diffuser.unavailable_reason() if diffuser is not None else "Diffusion engine unavailable."
             raise HTTPException(503, reason or "Diffusion engine unavailable.")
+        _maybe_start_deferred_diffusion(force=True)
         snap = world.bev_snapshot()
         if snap is None:
             raise HTTPException(400, "No observed road surface yet; play a video or camera first.")
         bev_rgb, bev_obs, ox, oz, _cell, ego_xz, ego_cell = snap
-        started = bev_worker.maybe_trigger(bev_rgb, bev_obs, ox, oz, ego_xz, ego_cell, force=True, steps=steps)
-        return {"started": started, "bev_seq": bev_worker.seq}
+        started = bev_worker.maybe_trigger(
+            bev_rgb,
+            bev_obs,
+            ox,
+            oz,
+            ego_xz,
+            ego_cell,
+            force=True,
+            steps=steps,
+            identity=_world_identity(active_sid),
+        )
+        return {"started": started, "bev_seq": bev_worker.seq, "session_id": active_sid}
 
     @app.get("/world/diffusion/bev")
-    async def get_bev_diffusion() -> Response:
+    async def get_bev_diffusion(
+        session_id: str | None = Query(None),
+        generation: int | None = Query(None, ge=0),
+    ) -> Response:
         if bev_worker is None:
             raise HTTPException(503, "Diffusion engine unavailable.")
-        seq, latest, _running, err = bev_worker.latest()
+        seq, latest, ident, _running, err = bev_worker.latest_with_identity()
         if err is not None and latest is None:
             raise HTTPException(500, err)
         if latest is None:
             return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        resolved = ident or _world_identity(owner["session_id"] if owner is not None else "local")
+        if session_id is not None and resolved.get("session_id") != session_id:
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        if generation is not None and resolved.get("generation") != generation:
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
         h, w = latest.rgba.shape[:2]
         cell_m = float(world._world.bev_cell_m) if world is not None and hasattr(world, "_world") else 0.2
         meta = {
+            "schema_version": DIFFUSION_SCHEMA_VERSION,
             "kind": "bev",
+            "session_id": str(resolved.get("session_id") or "local"),
+            "generation": int(resolved.get("generation") or 0),
+            "world_seq": resolved.get("world_seq"),
+            "source_id": resolved.get("source_id"),
+            "camera_id": resolved.get("camera_id"),
+            "calibration_rev": resolved.get("calibration_rev"),
+            "media_time_s": resolved.get("media_time_s"),
+            "target_time_s": resolved.get("target_time_s"),
+            "view_rev": None,
             "model": latest.model,
             "steps": int(latest.steps),
             "imagined_share": round(float(latest.imagined_share), 3),
@@ -303,6 +568,7 @@ def create_app(
             "size": int(w),
             "cell_m": cell_m,
             "rollout_s": 0.0,
+            "synthetic": True,
             "provenance": f"{latest.model} BEV diffusion completion; observed road pixels preserved",
         }
         if h != w:
@@ -324,16 +590,29 @@ def create_app(
         guidance: float = Query(4.5, ge=1.0, le=9.0),
         rollout_s: float = Query(0.0, ge=0.0, le=3.0),
         seed: int = Query(0, ge=0, le=2_147_483_647),
+        session_id: str | None = Query(None),
+        generation: int | None = Query(None, ge=0),
+        world_seq: int | None = Query(None, ge=0),
+        source_id: str | None = Query(None),
+        camera_id: str | None = Query(None),
+        calibration_rev: int | None = Query(None, ge=0),
+        media_time_s: float | None = Query(None, ge=0.0),
+        target_time_s: float | None = Query(None, ge=0.0),
+        view_rev: int | None = Query(None, ge=0),
+        viewport_w: int | None = Query(None, ge=1),
+        viewport_h: int | None = Query(None, ge=1),
     ) -> Response:
         nonlocal view_diffusion_busy
         _check_origin(request)
         if diffuser is None or not diffuser.can_run:
             reason = diffuser.unavailable_reason() if diffuser is not None else "Diffusion engine unavailable."
             raise HTTPException(503, reason or "Diffusion engine unavailable.")
+        active_sid = _require_session(request, session_id)
         if request.headers.get("content-type") != "application/octet-stream":
             raise HTTPException(415, "Expected application/octet-stream bundle.")
         if view_diffusion_busy:
             raise HTTPException(429, "Another diffusion render is already running.")
+        _maybe_start_deferred_diffusion(force=True)
         view_diffusion_busy = True
         try:
             payload = await _read_bounded(request, MAX_DIFFUSION_BYTES)
@@ -341,6 +620,7 @@ def create_app(
                 scene_rgb, obs_mask, ref_rgb = _unpack_diffusion_bundle(payload)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
+            snap_ident = _world_identity(active_sid)
             res = await run_in_threadpool(
                 diffuser.diffuse_view,
                 scene_rgb,
@@ -354,7 +634,18 @@ def create_app(
             )
             horizon_note = f" (+{rollout_s:.1f}s rollout)" if rollout_s > 0 else ""
             meta = {
+                "schema_version": DIFFUSION_SCHEMA_VERSION,
                 "kind": "view",
+                "session_id": active_sid,
+                "generation": int(generation if generation is not None else snap_ident["generation"]),
+                "world_seq": world_seq if world_seq is not None else snap_ident["world_seq"],
+                "source_id": source_id if source_id is not None else snap_ident["source_id"],
+                "camera_id": camera_id if camera_id is not None else snap_ident["camera_id"],
+                "calibration_rev": calibration_rev if calibration_rev is not None else snap_ident["calibration_rev"],
+                "media_time_s": media_time_s if media_time_s is not None else snap_ident["media_time_s"],
+                "target_time_s": target_time_s if target_time_s is not None else snap_ident["target_time_s"],
+                "view_rev": view_rev,
+                "viewport": [viewport_w, viewport_h] if (viewport_w is not None and viewport_h is not None) else None,
                 "model": res.model,
                 "steps": int(res.steps),
                 "imagined_share": round(float(res.imagined_share), 3),
@@ -362,6 +653,7 @@ def create_app(
                 "width": int(res.width),
                 "height": int(res.height),
                 "rollout_s": round(float(rollout_s), 2),
+                "synthetic": True,
                 "provenance": f"{res.model} novel-view diffusion{horizon_note}; observed pixels preserved",
             }
             validate("preview_diffusion", meta)
@@ -402,17 +694,33 @@ def main() -> None:
     parser.add_argument("--no-vace-lora", action="store_true", help="Use base Wan2.1-VACE without finetuned LoRA")
     parser.add_argument("--no-mask-rcnn", action="store_true", help="Use Faster R-CNN boxes instead of Mask R-CNN")
     parser.add_argument("--no-diffusion", action="store_true", help="Disable local Wan2.1-VACE diffusion engine")
+    parser.add_argument(
+        "--eager-diffusion",
+        action="store_true",
+        help="Start loading Wan2.1-VACE immediately on startup instead of waiting for live path stability",
+    )
+    parser.add_argument("--no-warmup", action="store_true", help="Skip synthetic single-session engine warm-up")
     args = parser.parse_args()
     if args.sample and not args.sample.is_file():
         parser.error(f"Missing sample: {args.sample}")
     dev = device()
     print(f"Loading outdoor depth, traffic detector, and visual odometry on {dev} …", flush=True)
+    t_load = time.perf_counter()
     predict_depth = load_fast_depth_model(dev, adapter_path=args.depth_adapter, use_adapter=not args.no_depth_adapter)
     raw_detector = load_raw_detector(dev, prefer_masks=not args.no_mask_rcnn)
     feature_backend = LearnedFeatureBackend(max_keypoints=512, device=dev)
     engine = LiveWorldEngine(predict_depth, raw_detector, feature_backend)
+    model_load_ms = round((time.perf_counter() - t_load) * 1000.0, 1)
+    if not args.no_warmup:
+        warm = engine.warmup()
+        print(
+            f"Warmed live world engine with synthetic frames in {warm['total_ms']:.1f} ms "
+            f"(pnp={warm['pnp_warmup_ms']:.1f} ms, f0={warm['frame0_ms']:.1f} ms, f1={warm['frame1_ms']:.1f} ms); map cleared.",
+            flush=True,
+        )
 
     diffuser: VaceWorldDiffuser | None = None
+    defer_diffusion = not args.eager_diffusion
     if not args.no_diffusion:
         diffuser = VaceWorldDiffuser(
             model_dir=args.vace_model,
@@ -422,14 +730,20 @@ def main() -> None:
             eager_load=False,
         )
         if diffuser.can_run:
-            # Warm up Transformer+VAE in a background daemon thread so HTTP starts immediately (~10s).
-            def _warmup() -> None:
-                try:
-                    diffuser.ensure_loaded()
-                except Exception as exc:
-                    print(f"Wan2.1-VACE background warmup failed: {exc}", flush=True)
+            if args.eager_diffusion:
 
-            threading.Thread(target=_warmup, name="daycube-vace-warmup", daemon=True).start()
+                def _warmup() -> None:
+                    try:
+                        diffuser.ensure_loaded()
+                    except Exception as exc:
+                        print(f"Wan2.1-VACE background warmup failed: {exc}", flush=True)
+
+                threading.Thread(target=_warmup, name="daycube-vace-warmup", daemon=True).start()
+            else:
+                print(
+                    f"Wan2.1-VACE ready on demand (deferred until {STABLE_LIVE_FRAMES} live frames stabilize).",
+                    flush=True,
+                )
         else:
             print(f"Live diffusion unavailable: {diffuser.unavailable_reason()}", flush=True)
 
@@ -440,8 +754,17 @@ def main() -> None:
     model_info = {
         "depth_adapter": getattr(predict_depth, "adapter_name", None),
         "detector": getattr(raw_detector, "detector_name", "fasterrcnn_resnet50_fpn_v2"),
+        "model_load_ms": model_load_ms,
     }
-    app = create_app(predict_depth, args.sample, legacy_detect, world=engine, diffuser=diffuser, model_info=model_info)
+    app = create_app(
+        predict_depth,
+        args.sample,
+        legacy_detect,
+        world=engine,
+        diffuser=diffuser,
+        model_info=model_info,
+        defer_diffusion_warmup=defer_diffusion,
+    )
     uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)
 
 

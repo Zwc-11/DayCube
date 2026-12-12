@@ -7,16 +7,18 @@ import os
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from actor_tracker import ActorTracker
 from lora import load_and_merge_adapter
-from odometry import FeatureBackend, VisualOdometry, depth_edges
-from rolling_world import RollingStaticWorld, pack_world_delta
+from odometry import FeatureBackend, VisualOdometry, depth_edges, warm_pnp
+from rolling_world import RollingStaticWorld, pack_world_delta, pack_world_frame_packet
 from street_objects import RawDetection, extract_observations, rescale_observations
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DEPTH_ADAPTER = ROOT / ".cache" / "finetuned" / "dav2-metric-lora.pt"
+WORLD_SCHEMA_VERSION = 2
 
 
 def resolve_depth_adapter(explicit: Path | None = None) -> Path | None:
@@ -93,27 +95,156 @@ class LiveWorldEngine:
         self._odometry = VisualOdometry(backend=feature_backend)
         self._world = RollingStaticWorld(max_surfels=max_surfels, bev_cell_m=0.15)
         self._tracker = ActorTracker()
+        self._generation = 1
         self._seq = 0
+        self._has_frame = False
+        self._source_frame_counter = 0
         self._prev_time: float | None = None
         self._last_scale = 1.0
         self._last_hfov = 75.0
         self._last_shape: tuple[int, int] | None = None
         self._last_ego_xz: tuple[float, float] = (0.0, 0.0)
-        self._latest_live_mesh: tuple[dict, bytes] | None = None
+        self._last_session_id = "local"
+        self._last_source_id = "default"
+        self._last_camera_id = "default"
+        self._last_calibration_rev = 0
+        self._last_media_time_s = 0.0
+        self._last_target_time_s = 0.0
+        self._latest_live_mesh: tuple[dict[str, Any], bytes] | None = None
+        self._warmup_report: dict[str, Any] | None = None
 
-    def reset(self) -> None:
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    @property
+    def seq(self) -> int:
+        return self._seq
+
+    @property
+    def last_accepted_seq(self) -> int | None:
+        return (self._seq - 1) if self._has_frame and self._seq > 0 else None
+
+    @property
+    def warmup_report(self) -> dict[str, Any] | None:
+        return dict(self._warmup_report) if self._warmup_report is not None else None
+
+    def identity_snapshot(self) -> dict[str, Any]:
+        """Current server-owned map identity for binding async overlays (e.g. BEV diffusion)."""
+        return {
+            "session_id": self._last_session_id,
+            "generation": self._generation,
+            "world_seq": self.last_accepted_seq,
+            "source_id": self._last_source_id,
+            "camera_id": self._last_camera_id,
+            "calibration_rev": self._last_calibration_rev,
+            "media_time_s": self._last_media_time_s,
+            "target_time_s": self._last_target_time_s,
+        }
+
+    def reset(self, *, reason: str = "client") -> int:
+        """Reset odometry, static map, and tracks into a fresh server-owned generation."""
+        _ = reason
         self._odometry.reset()
         self._world.reset()
         self._tracker.reset()
+        self._generation += 1
         self._seq = 0
+        self._has_frame = False
         self._prev_time = None
         self._last_shape = None
         self._last_ego_xz = (0.0, 0.0)
         self._latest_live_mesh = None
+        return self._generation
 
-    def latest_live_mesh(self) -> tuple[dict, bytes] | None:
-        """Return the latest static-masked half-res centimetre depth grid + camera pose for photographic 3D projection."""
+    def warmup(self, width: int = 384, height: int = 216) -> dict[str, Any]:
+        """Preload PnP and warm GPU kernels with clearly synthetic frames, then clear the temporary map."""
+        started = time.perf_counter()
+        pnp_ok, pnp_ms = warm_pnp()
+        ys, xs = np.mgrid[0:height, 0:width]
+        synth0 = np.stack(
+            [
+                ((xs * 3 + ys * 2) % 256).astype(np.uint8),
+                ((xs * 5 + 40) % 256).astype(np.uint8),
+                ((ys * 4 + 90) % 256).astype(np.uint8),
+            ],
+            axis=-1,
+        )
+        synth1 = np.roll(synth0, shift=-6, axis=1)
+        meta0, _ = self.process_frame(
+            synth0,
+            media_time_s=0.0,
+            hfov_deg=75.0,
+            user_scale=1.0,
+            force_reset=True,
+            session_id="synthetic-warmup",
+            source_id="synthetic-warmup",
+            source_frame_id=0,
+            camera_id="synthetic",
+            calibration_rev=0,
+            synthetic=True,
+            reset_reason_override="session",
+        )
+        meta1, _ = self.process_frame(
+            synth1,
+            media_time_s=0.1,
+            hfov_deg=75.0,
+            user_scale=1.0,
+            force_reset=False,
+            session_id="synthetic-warmup",
+            source_id="synthetic-warmup",
+            source_frame_id=1,
+            camera_id="synthetic",
+            calibration_rev=0,
+            synthetic=True,
+        )
+        # Clear every synthetic surfel, BEV texel, mesh, and track before admitting real frames.
+        self.reset(reason="session")
+        self._source_frame_counter = 0
+        report = {
+            "completed": True,
+            "synthetic": True,
+            "size": [width, height],
+            "pnp_available": pnp_ok,
+            "pnp_warmup_ms": pnp_ms,
+            "frame0_ms": meta0["stats"]["inference_ms"],
+            "frame1_ms": meta1["stats"]["inference_ms"],
+            "stages_frame0_ms": {
+                k: meta0["stats"][k]
+                for k in ("depth_ms", "detect_ms", "odometry_ms", "integrate_ms", "track_ms", "mesh_ms", "pack_ms")
+            },
+            "stages_frame1_ms": {
+                k: meta1["stats"][k]
+                for k in ("depth_ms", "detect_ms", "odometry_ms", "integrate_ms", "track_ms", "mesh_ms", "pack_ms")
+            },
+            "total_ms": round((time.perf_counter() - started) * 1000.0, 2),
+        }
+        self._warmup_report = report
+        return dict(report)
+
+    def latest_live_mesh(self) -> tuple[dict[str, Any], bytes] | None:
+        """Return the latest static-masked half-res centimetre depth grid + identity/pose metadata."""
         return self._latest_live_mesh
+
+    def latest_live_mesh_for(
+        self,
+        *,
+        session_id: str | None = None,
+        generation: int | None = None,
+        seq: int | None = None,
+    ) -> tuple[dict[str, Any], bytes] | None:
+        """Return the latest live mesh only when its identity matches any requested constraints."""
+        latest = self._latest_live_mesh
+        if latest is None:
+            return None
+        meta, payload = latest
+        if session_id is not None and meta.get("session_id") != session_id:
+            return None
+        if generation is not None and meta.get("generation") != generation:
+            return None
+        if seq is not None and meta.get("seq") != seq:
+            return None
+        return meta, payload
 
     @staticmethod
     def _build_live_mesh(
@@ -124,7 +255,10 @@ class LiveWorldEngine:
         hfov_deg: float,
         ground_y: float,
         seq: int,
-    ) -> tuple[dict, bytes]:
+        *,
+        session_id: str = "local",
+        generation: int = 1,
+    ) -> tuple[dict[str, Any], bytes]:
         """Pack a compact static-masked half-res uint16 cm depth map (movers, sky, hood, overhang zeroed)."""
         s = 2 if min(depth.shape) >= 96 else 1
         z = depth[::s, ::s].astype(np.float32, copy=True)
@@ -174,15 +308,22 @@ class LiveWorldEngine:
             & (edges < 0.09)
         )
         cm = np.where(keep, np.clip(np.rint(z * 100.0), 1, 65000), 0).astype("<u2")
+        payload = cm.tobytes()
         mesh_meta = {
+            "session_id": session_id,
+            "generation": int(generation),
             "seq": int(seq),
             "width": int(mw),
             "height": int(mh),
+            "encoding": "uint16-le",
+            "units": "cm",
+            "zero_means": "unknown",
+            "byte_length": len(payload),
             "hfov_deg": round(float(hfov_deg), 3),
             "ground_y": round(float(ground_y), 3),
             "c2w": [round(float(v), 5) for v in c2w_gl[:3, :4].ravel()],
         }
-        return mesh_meta, cm.tobytes()
+        return mesh_meta, payload
 
     def bev_snapshot(
         self,
@@ -207,47 +348,87 @@ class LiveWorldEngine:
         hfov_deg: float = 75.0,
         user_scale: float = 1.0,
         force_reset: bool = False,
-    ) -> tuple[dict, bytes]:
-        """Run one causal live-world step and return ``(validated_metadata_dict, DCW1_delta_bytes)``."""
+        session_id: str = "local",
+        source_id: str = "default",
+        source_frame_id: int | None = None,
+        camera_id: str = "default",
+        calibration_rev: int = 0,
+        target_time_s: float | None = None,
+        synthetic: bool = False,
+        reset_reason_override: str | None = None,
+    ) -> tuple[dict[str, Any], bytes]:
+        """Run one causal live-world step and return ``(validated_metadata_dict, DCW2_delta_bytes)``."""
         started = time.perf_counter()
         shape = (int(rgb.shape[0]), int(rgb.shape[1]))
-        scale_changed = abs(user_scale - self._last_scale) / max(self._last_scale, 1e-6) > 0.02
-        hfov_changed = abs(hfov_deg - self._last_hfov) > 0.25
+        h, w = shape
+        if source_frame_id is None:
+            frame_id = self._source_frame_counter
+            self._source_frame_counter += 1
+        else:
+            frame_id = max(0, int(source_frame_id))
+            self._source_frame_counter = max(self._source_frame_counter, frame_id + 1)
+
+        scale_changed = self._has_frame and abs(user_scale - self._last_scale) / max(self._last_scale, 1e-6) > 0.02
+        hfov_changed = self._has_frame and abs(hfov_deg - self._last_hfov) > 0.25
         shape_changed = self._last_shape is not None and self._last_shape != shape
-        need_reset = force_reset or scale_changed or hfov_changed or shape_changed
-        if need_reset:
-            self.reset()
+
+        reset_reason = "none"
+        explicit_reset = force_reset or scale_changed or hfov_changed or shape_changed
+        if force_reset:
+            reset_reason = reset_reason_override or "client"
+        elif shape_changed:
+            reset_reason = "shape"
+        elif scale_changed or hfov_changed:
+            reset_reason = "calibration"
+        elif not self._has_frame:
+            reset_reason = "init"
+
+        need_reset = explicit_reset or not self._has_frame
+        if explicit_reset:
+            self.reset(reason=reset_reason)
         self._last_scale = user_scale
         self._last_hfov = hfov_deg
         self._last_shape = shape
 
         # 1. Inference: metric depth + road object detection.
+        t_depth = time.perf_counter()
         raw_depth = self._predict_depth(rgb)
+        depth_ms = (time.perf_counter() - t_depth) * 1000.0
         if raw_depth.shape != rgb.shape[:2]:
             raise RuntimeError("Depth size differs from the source frame.")
-        raw_det = self._detect_raw(rgb)
 
-        # 2. Extract foreground dynamic mask and lifted observations once on calibrated depth.
+        t_detect = time.perf_counter()
+        raw_det = self._detect_raw(rgb)
         cal_depth = raw_depth.astype(np.float32) * float(user_scale)
         prelim_obs, dynamic_mask = extract_observations(raw_det, rgb, cal_depth, hfov_deg)
+        detect_ms = (time.perf_counter() - t_detect) * 1000.0
 
-        # 3. Masked visual odometry + temporal depth-scale lock + scene-cut detection.
+        # 2. Masked visual odometry + temporal depth-scale lock + scene-cut detection.
+        t_odom = time.perf_counter()
         odom = self._odometry.step(rgb, cal_depth, dynamic_mask, hfov_deg, media_time_s)
+        odometry_ms = (time.perf_counter() - t_odom) * 1000.0
         if odom.reset:
+            if not need_reset:
+                self._generation += 1
             self._world.reset()
             self._tracker.reset()
             self._seq = 0
             self._prev_time = None
             need_reset = True
+            if odom.motion_state == "cut":
+                reset_reason = "cut"
+            elif reset_reason == "none":
+                reset_reason = "init"
 
         # Apply stabilized scale so consecutive frames agree metrically without depth breathing.
         depth_scale = float(odom.depth_scale)
         stable_depth = cal_depth if abs(depth_scale - 1.0) <= 1e-4 else cal_depth * depth_scale
 
-        # 4. Rescale lifted 3D observations by the stabilized depth scale without repeating pixel clustering.
-        observations = rescale_observations(prelim_obs, depth_scale, shape[1], shape[0], hfov_deg)
+        # 3. Rescale lifted 3D observations by the stabilized depth scale without repeating pixel clustering.
+        observations = rescale_observations(prelim_obs, depth_scale, w, h, hfov_deg)
 
-        # 5. Carve stale static ghosts, fuse static surfels, evict far-behind window, sample live dynamic pts.
+        # 4. Carve stale static ghosts, fuse static surfels, evict far-behind window, sample live dynamic pts.
+        t_int = time.perf_counter()
         delta = self._world.integrate(
             rgb=rgb,
             depth=stable_depth,
@@ -256,8 +437,10 @@ class LiveWorldEngine:
             hfov_deg=hfov_deg,
             ground_y=odom.ground_y,
         )
+        integrate_ms = (time.perf_counter() - t_int) * 1000.0
 
-        # 6. Update world-space 3D Kalman object tracks & 2.5 s world-model trajectory rollouts.
+        # 5. Update world-space 3D Kalman object tracks & 2.5 s world-model trajectory rollouts.
+        t_track = time.perf_counter()
         dt = (media_time_s - self._prev_time) if self._prev_time is not None else 0.1
         if dt <= 0.0:
             dt = 0.1
@@ -269,20 +452,82 @@ class LiveWorldEngine:
             ego_speed_mps=odom.speed_mps,
             ego_yaw_rate_rps=odom.yaw_rate_rps,
         )
+        track_ms = (time.perf_counter() - t_track) * 1000.0
 
+        generation = self._generation
+        seq = self._seq
+        base_seq: int | None = None if need_reset else (seq - 1)
+        self._seq += 1
+        self._has_frame = True
         self._prev_time = media_time_s
         self._last_ego_xz = (float(odom.c2w_gl[0, 3]), float(odom.c2w_gl[2, 3]))
-        seq = self._seq
-        self._seq += 1
-        self._latest_live_mesh = self._build_live_mesh(
-            rgb, stable_depth, dynamic_mask, odom.c2w_gl, hfov_deg, odom.ground_y, seq
+        safe_media_s = round(max(0.0, float(media_time_s)), 4)
+        safe_target_s = round(max(0.0, float(media_time_s if target_time_s is None else target_time_s)), 4)
+        self._last_session_id = session_id
+        self._last_source_id = source_id
+        self._last_camera_id = camera_id
+        self._last_calibration_rev = int(calibration_rev)
+        self._last_media_time_s = safe_media_s
+        self._last_target_time_s = safe_target_s
+
+        t_mesh = time.perf_counter()
+        mesh_full_meta, mesh_bytes = self._build_live_mesh(
+            rgb,
+            stable_depth,
+            dynamic_mask,
+            odom.c2w_gl,
+            hfov_deg,
+            odom.ground_y,
+            seq,
+            session_id=session_id,
+            generation=generation,
         )
+        mesh_ms = (time.perf_counter() - t_mesh) * 1000.0
+        self._latest_live_mesh = (mesh_full_meta, mesh_bytes)
+
+        t_pack = time.perf_counter()
+        delta_bytes = pack_world_delta(delta)
+        pack_ms = (time.perf_counter() - t_pack) * 1000.0
         elapsed_ms = (time.perf_counter() - started) * 1000.0
 
-        meta = {
-            "seq": seq,
-            "media_time_s": round(max(0.0, float(media_time_s)), 4),
+        focal = w / (2.0 * math.tan(math.radians(hfov_deg) / 2.0))
+        meta: dict[str, Any] = {
+            "schema_version": WORLD_SCHEMA_VERSION,
+            "session_id": session_id,
+            "generation": int(generation),
+            "seq": int(seq),
+            "base_seq": base_seq,
+            "source_id": source_id,
+            "source_frame_id": frame_id,
+            "camera_id": camera_id,
+            "calibration_rev": int(calibration_rev),
+            "media_time_s": safe_media_s,
+            "target_time_s": safe_target_s,
+            "time_unit": "s",
             "reset": bool(need_reset),
+            "reset_reason": reset_reason,
+            "synthetic": bool(synthetic),
+            "intrinsics": {
+                "width": w,
+                "height": h,
+                "hfov_deg": round(float(hfov_deg), 3),
+                "fx": round(float(focal), 3),
+                "fy": round(float(focal), 3),
+                "cx": round((w - 1) * 0.5, 3),
+                "cy": round((h - 1) * 0.5, 3),
+                "user_scale": round(float(user_scale), 5),
+            },
+            "mesh": {
+                "width": mesh_full_meta["width"],
+                "height": mesh_full_meta["height"],
+                "encoding": mesh_full_meta["encoding"],
+                "units": mesh_full_meta["units"],
+                "zero_means": mesh_full_meta["zero_means"],
+                "byte_length": mesh_full_meta["byte_length"],
+                "hfov_deg": mesh_full_meta["hfov_deg"],
+                "ground_y": mesh_full_meta["ground_y"],
+                "c2w": mesh_full_meta["c2w"],
+            },
             "ego": {
                 "position": [round(float(v), 4) for v in odom.c2w_gl[:3, 3]],
                 "rotation": [round(float(v), 5) for v in odom.c2w_gl[:3, :3].ravel()],
@@ -312,6 +557,28 @@ class LiveWorldEngine:
                 "bev_cells": int(delta.bev.active_cells),
                 "dynamic_pixels_gated": int(delta.dynamic_pixels_gated),
                 "inference_ms": round(elapsed_ms, 2),
+                "depth_ms": round(depth_ms, 2),
+                "detect_ms": round(detect_ms, 2),
+                "odometry_ms": round(odometry_ms, 2),
+                "integrate_ms": round(integrate_ms, 2),
+                "track_ms": round(track_ms, 2),
+                "mesh_ms": round(mesh_ms, 2),
+                "pack_ms": round(pack_ms, 2),
             },
         }
-        return meta, pack_world_delta(delta)
+        return meta, delta_bytes
+
+    def process_frame_packet(
+        self,
+        rgb: np.ndarray,
+        **kwargs: Any,
+    ) -> tuple[dict[str, Any], bytes]:
+        """Run one live-world step and return ``(meta, atomic_DCW3_packet_bytes)`` binding delta + mesh."""
+        meta, delta_bytes = self.process_frame(rgb, **kwargs)
+        latest_mesh = self._latest_live_mesh
+        if latest_mesh is None:
+            raise RuntimeError("Live mesh was not produced alongside world frame.")
+        mesh_meta, mesh_bytes = latest_mesh
+        if mesh_meta["generation"] != meta["generation"] or mesh_meta["seq"] != meta["seq"]:
+            raise RuntimeError("Live mesh identity diverged from world frame identity.")
+        return meta, pack_world_frame_packet(meta["generation"], meta["seq"], delta_bytes, mesh_bytes)

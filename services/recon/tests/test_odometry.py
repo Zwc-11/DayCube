@@ -81,12 +81,7 @@ def test_visual_odometry_recovers_forward_motion_and_scene_cut() -> None:
     p3_1 = p3 - np.array([0.0, 0.0, 1.2])
     uv0 = np.column_stack([u0, v0])
     uv1 = np.column_stack([p3_1[:, 0] / p3_1[:, 2] * focal + cx, p3_1[:, 1] / p3_1[:, 2] * focal + cy])
-    inside = (
-        (uv1[:, 0] > 3)
-        & (uv1[:, 0] < w - 3)
-        & (uv1[:, 1] > 3)
-        & (uv1[:, 1] < h - 3)
-    )
+    inside = (uv1[:, 0] > 3) & (uv1[:, 0] < w - 3) & (uv1[:, 1] > 3) & (uv1[:, 1] < h - 3)
     uv0, uv1 = uv0[inside], uv1[inside]
     depth1 = np.maximum(1.0, depth0 - 1.2).astype(np.float32)
 
@@ -104,11 +99,18 @@ def test_visual_odometry_recovers_forward_motion_and_scene_cut() -> None:
     # Three.js forward is -Z: moving 1.2 m forward puts ego near z = -1.2 m.
     assert -1.45 < u1.c2w_gl[2, 3] < -0.95
 
-    # Hard cut resets pose back to origin.
+    # Hard cut resets pose back to origin without calling feature detection twice.
     u_cut = vo.step(rgb_cut, depth1, no_dyn, hfov_deg=hfov, media_time_s=0.2)
     assert u_cut.motion_state == "cut"
     assert u_cut.reset is True
+    assert backend._i == 3
     np.testing.assert_allclose(u_cut.c2w_gl[:3, 3], [0.0, 0.0, 0.0], atol=1e-6)
+
+    # Rewind (time moves backwards) resets cleanly with a single detect call.
+    u_rewind = vo.step(rgb_scene, depth0, no_dyn, hfov_deg=hfov, media_time_s=0.05)
+    assert u_rewind.motion_state == "init"
+    assert u_rewind.reset is True
+    assert backend._i == 4
 
 
 def test_estimate_ground_y_recovers_flat_road_plane() -> None:

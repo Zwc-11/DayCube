@@ -8,14 +8,50 @@ World coordinates use Three.js right-handed Y-up axes (+X right, +Y up, -Z forwa
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 
 # Conjugation between OpenCV camera axes (+X right, +Y down, +Z forward) and Three.js/OpenGL
 # camera axes (+X right, +Y up, -Z forward). Pure 180° rotation about X (det = +1).
 CV_TO_GL = np.diag([1.0, -1.0, -1.0, 1.0])
+
+_PYCOLMAP: Any | None = None
+_PYCOLMAP_CHECKED = False
+
+
+def preload_pnp() -> bool:
+    """Import pycolmap once up front so the first moving frame after startup or a cut never stalls."""
+    global _PYCOLMAP, _PYCOLMAP_CHECKED
+    if not _PYCOLMAP_CHECKED:
+        _PYCOLMAP_CHECKED = True
+        try:
+            import pycolmap  # type: ignore[import-not-found]
+
+            _PYCOLMAP = pycolmap
+        except ImportError:
+            _PYCOLMAP = None
+    return _PYCOLMAP is not None
+
+
+def warm_pnp() -> tuple[bool, float]:
+    """Preload pycolmap and run one tiny synthetic PnP call to warm native RANSAC code paths."""
+    started = time.perf_counter()
+    if not preload_pnp():
+        return False, round((time.perf_counter() - started) * 1000.0, 2)
+    w, h = 160, 90
+    focal = 104.0
+    cx, cy = (w - 1) * 0.5, (h - 1) * 0.5
+    rng = np.random.default_rng(0)
+    u = rng.uniform(16.0, w - 16.0, 20)
+    v = rng.uniform(12.0, h - 12.0, 20)
+    z = rng.uniform(6.0, 18.0, 20)
+    pts3 = np.column_stack([(u - cx) * z / focal, (v - cy) * z / focal, z])
+    pts2 = np.column_stack([u, v])
+    _solve_pnp(pts2, pts3, focal, w, h)
+    return True, round((time.perf_counter() - started) * 1000.0, 2)
 
 
 class FeatureBackend(Protocol):
@@ -136,32 +172,29 @@ def _solve_pnp(
     pts2: np.ndarray, pts3: np.ndarray, focal: float, width: int, height: int
 ) -> tuple[np.ndarray | None, int]:
     """LO-RANSAC PnP returning relative camera pose ``curr_from_prev`` (4x4 OpenCV) and inlier count."""
-    if len(pts2) < 12:
+    if len(pts2) < 12 or not preload_pnp():
         return None, 0
-    try:
-        import pycolmap
-
-        camera = pycolmap.Camera(
-            model="PINHOLE",
-            width=width,
-            height=height,
-            params=[focal, focal, width * 0.5, height * 0.5],
-        )
-        options = pycolmap.AbsolutePoseEstimationOptions()
-        options.ransac.max_error = 4.0
-        result = pycolmap.estimate_and_refine_absolute_pose(
-            pts2.astype(np.float64) + 0.5,
-            pts3.astype(np.float64),
-            camera,
-            options,
-        )
-        if result is None:
-            return None, 0
-        curr_from_prev = np.eye(4, dtype=np.float64)
-        curr_from_prev[:3, :4] = np.asarray(result["cam_from_world"].matrix(), dtype=np.float64)
-        return curr_from_prev, int(result["num_inliers"])
-    except ImportError:
+    pycolmap = _PYCOLMAP
+    assert pycolmap is not None
+    camera = pycolmap.Camera(
+        model="PINHOLE",
+        width=width,
+        height=height,
+        params=[focal, focal, width * 0.5, height * 0.5],
+    )
+    options = pycolmap.AbsolutePoseEstimationOptions()
+    options.ransac.max_error = 4.0
+    result = pycolmap.estimate_and_refine_absolute_pose(
+        pts2.astype(np.float64) + 0.5,
+        pts3.astype(np.float64),
+        camera,
+        options,
+    )
+    if result is None:
         return None, 0
+    curr_from_prev = np.eye(4, dtype=np.float64)
+    curr_from_prev[:3, :4] = np.asarray(result["cam_from_world"].matrix(), dtype=np.float64)
+    return curr_from_prev, int(result["num_inliers"])
 
 
 class VisualOdometry:
@@ -201,6 +234,43 @@ class VisualOdometry:
     def _c2w_gl(self) -> np.ndarray:
         return CV_TO_GL @ self._c2w_cv @ CV_TO_GL
 
+    def _init_from_frame(
+        self,
+        raw_depth: np.ndarray,
+        dynamic_mask: np.ndarray,
+        hfov_deg: float,
+        media_time_s: float,
+        thumb: np.ndarray,
+        found: object | None,
+        *,
+        motion_state: str,
+    ) -> OdometryUpdate:
+        """Initialize odometry anchor on the current frame without running feature detection a second time."""
+        self._initialized = True
+        self._c2w_cv = np.eye(4, dtype=np.float64)
+        self._velocity_gl = np.zeros(3, dtype=np.float64)
+        self._yaw_rate_rps = 0.0
+        self._depth_scale = 1.0
+        c2w_gl = self._c2w_gl()
+        g_y = estimate_ground_y(raw_depth, dynamic_mask, hfov_deg, c2w_gl)
+        self._ground_y = g_y if g_y is not None else -1.55
+        self._prev_found = found
+        self._prev_depth = raw_depth.copy()
+        self._prev_mask = dynamic_mask.copy()
+        self._prev_thumb = thumb
+        self._prev_time = media_time_s
+        return OdometryUpdate(
+            c2w_gl=c2w_gl,
+            velocity_gl=self._velocity_gl.copy(),
+            speed_mps=0.0,
+            yaw_rate_rps=0.0,
+            motion_state=motion_state,
+            inliers=0,
+            depth_scale=self._depth_scale,
+            ground_y=self._ground_y,
+            reset=True,
+        )
+
     def step(
         self,
         rgb: np.ndarray,
@@ -214,57 +284,33 @@ class VisualOdometry:
         focal = w / (2.0 * math.tan(math.radians(hfov_deg) / 2.0))
         cx, cy = (w - 1) * 0.5, (h - 1) * 0.5
         thumb = _gray_thumb(rgb)
-        found = self._backend.detect(rgb) if self._backend is not None else None
 
         if not self._initialized or self._prev_depth is None or self._prev_thumb is None:
-            self._initialized = True
-            self._c2w_cv = np.eye(4, dtype=np.float64)
-            self._velocity_gl = np.zeros(3, dtype=np.float64)
-            self._depth_scale = 1.0
-            c2w_gl = self._c2w_gl()
-            g_y = estimate_ground_y(raw_depth, dynamic_mask, hfov_deg, c2w_gl)
-            self._ground_y = g_y if g_y is not None else -1.55
-            self._prev_found = found
-            self._prev_depth = raw_depth.copy()
-            self._prev_mask = dynamic_mask.copy()
-            self._prev_thumb = thumb
-            self._prev_time = media_time_s
-            return OdometryUpdate(
-                c2w_gl=c2w_gl,
-                velocity_gl=self._velocity_gl.copy(),
-                speed_mps=0.0,
-                yaw_rate_rps=0.0,
-                motion_state="init",
-                inliers=0,
-                depth_scale=self._depth_scale,
-                ground_y=self._ground_y,
-                reset=True,
+            found = self._backend.detect(rgb) if self._backend is not None else None
+            return self._init_from_frame(
+                raw_depth, dynamic_mask, hfov_deg, media_time_s, thumb, found, motion_state="init"
             )
 
         dt = media_time_s - (self._prev_time if self._prev_time is not None else media_time_s)
-        # Rewind / loop jump triggers a clean world reset instead of corrupting the map.
+        # Rewind / loop jump triggers a clean world reset without running feature detection twice.
         if dt < -0.05 or dt > 2.5:
             self.reset()
-            return self.step(rgb, raw_depth, dynamic_mask, hfov_deg, media_time_s)
+            found = self._backend.detect(rgb) if self._backend is not None else None
+            return self._init_from_frame(
+                raw_depth, dynamic_mask, hfov_deg, media_time_s, thumb, found, motion_state="init"
+            )
         dt = max(dt, 1.0 / 30.0)
 
         corr = _thumb_correlation(self._prev_thumb, thumb)
         luma_jump = abs(float(thumb.mean() - self._prev_thumb.mean()))
         if corr < self._cut_corr_thresh and luma_jump > 14.0:
             self.reset()
-            update = self.step(rgb, raw_depth, dynamic_mask, hfov_deg, media_time_s)
-            return OdometryUpdate(
-                c2w_gl=update.c2w_gl,
-                velocity_gl=update.velocity_gl,
-                speed_mps=0.0,
-                yaw_rate_rps=0.0,
-                motion_state="cut",
-                inliers=0,
-                depth_scale=update.depth_scale,
-                ground_y=update.ground_y,
-                reset=True,
+            found = self._backend.detect(rgb) if self._backend is not None else None
+            return self._init_from_frame(
+                raw_depth, dynamic_mask, hfov_deg, media_time_s, thumb, found, motion_state="cut"
             )
 
+        found = self._backend.detect(rgb) if self._backend is not None else None
         motion_state = "stationary"
         inliers = 0
         delta_cv = np.eye(4, dtype=np.float64)
@@ -296,19 +342,10 @@ class VisualOdometry:
                     & (z1_raw <= 55.0)
                 )
                 if static_ok.sum() < 10 and corr < 0.72:
-                    # Hard scene cut with almost no static feature continuity.
+                    # Hard scene cut with almost no static feature continuity; reuse already-detected features.
                     self.reset()
-                    update = self.step(rgb, raw_depth, dynamic_mask, hfov_deg, media_time_s)
-                    return OdometryUpdate(
-                        c2w_gl=update.c2w_gl,
-                        velocity_gl=update.velocity_gl,
-                        speed_mps=0.0,
-                        yaw_rate_rps=0.0,
-                        motion_state="cut",
-                        inliers=0,
-                        depth_scale=update.depth_scale,
-                        ground_y=update.ground_y,
-                        reset=True,
+                    return self._init_from_frame(
+                        raw_depth, dynamic_mask, hfov_deg, media_time_s, thumb, found, motion_state="cut"
                     )
                 if static_ok.sum() >= 12:
                     sp0 = p0[static_ok]

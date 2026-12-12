@@ -19,6 +19,8 @@ import numpy as np
 from odometry import depth_edges
 
 MAGIC = b"DCW2"
+PACKET_MAGIC = b"DCW3"
+PACKET_HEADER_BYTES = 20
 KEY_BIAS = 1 << 19  # ±524,288 voxel indices per axis inside 20-bit signed slots
 
 TIER_LIMITS_M = (16.0, 34.0, 58.0)
@@ -116,6 +118,18 @@ def pack_world_delta(delta: WorldDelta) -> bytes:
             np.ascontiguousarray(delta.bev_upserts, dtype=BEV_UPSERT_DTYPE).tobytes(),
         )
     )
+
+
+def pack_world_frame_packet(generation: int, seq: int, delta_bytes: bytes, mesh_bytes: bytes) -> bytes:
+    """Wrap an inner DCW2 delta and its matching uint16-le centimetre mesh in one atomic DCW3 packet."""
+    if generation < 1 or seq < 0:
+        raise ValueError("DCW3 packet requires generation >= 1 and seq >= 0.")
+    if not delta_bytes.startswith(MAGIC):
+        raise ValueError("DCW3 inner delta payload must start with DCW2 magic.")
+    if len(mesh_bytes) % 2 != 0:
+        raise ValueError("DCW3 mesh payload must be an even byte length (uint16-le centimetres).")
+    header = struct.pack("<4sIIII", PACKET_MAGIC, generation, seq, len(delta_bytes), len(mesh_bytes))
+    return b"".join((header, delta_bytes, mesh_bytes))
 
 
 def _pack_keys(tiers: np.ndarray, gx: np.ndarray, gy: np.ndarray, gz: np.ndarray) -> np.ndarray:

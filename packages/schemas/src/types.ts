@@ -312,13 +312,60 @@ export interface StreetDetection {
   depth_m: number | null;
 }
 /**
- * Provenance and geometry metadata for live Wan2.1-VACE diffusion completion passes over the 4D world model.
+ * Versioned provenance, identity, and geometry metadata for live Wan2.1-VACE diffusion completion passes over the 4D world model.
  */
 export interface PreviewDiffusionMeta {
+  /**
+   * Preview diffusion metadata contract version.
+   */
+  schema_version: number;
   /**
    * Whether this diffusion pass completed the world-space BEV road layer or a rendered novel view.
    */
   kind: "bev" | "view";
+  /**
+   * Server writer session identifier that owned the world state at capture time.
+   */
+  session_id: string;
+  /**
+   * Server map generation at capture time.
+   */
+  generation: number;
+  /**
+   * Map sequence at capture time (null if unavailable).
+   */
+  world_seq: number | null;
+  /**
+   * Source stream identifier at capture time.
+   */
+  source_id: string | null;
+  /**
+   * Camera identifier at capture time.
+   */
+  camera_id: string | null;
+  /**
+   * Client calibration revision at capture time.
+   */
+  calibration_rev: number | null;
+  /**
+   * Source media timestamp in seconds at capture time.
+   */
+  media_time_s: number | null;
+  /**
+   * Target display timeline timestamp in seconds at capture time.
+   */
+  target_time_s: number | null;
+  /**
+   * Client render-only camera/viewport revision at capture time (separate from map sequence).
+   */
+  view_rev: number | null;
+  /**
+   * Client canvas viewport [width, height] in CSS pixels at capture time.
+   *
+   * @minItems 2
+   * @maxItems 2
+   */
+  viewport?: [number, number] | null;
   /**
    * Local diffusion model identifier used to synthesize unseen pixels.
    */
@@ -368,6 +415,10 @@ export interface PreviewDiffusionMeta {
    */
   rollout_s: number;
   /**
+   * Always true: diffusion completion outputs are synthesized illustrations, never raw observations.
+   */
+  synthetic: boolean;
+  /**
    * Explicit provenance disclosure distinguishing observed pixels from diffusion-synthesized fill.
    */
   provenance: string;
@@ -409,21 +460,71 @@ export type Vec33 = [number, number, number];
 export type Vec34 = [number, number, number];
 
 /**
- * Incremental live 4D street world-model update: ego pose/yaw-rate, rolling BEV ground patch, tracked actors with future trajectory rollouts, and eviction telemetry.
+ * Versioned incremental live 4D street world-model update with session/generation/sequence identity, intrinsics, paired depth mesh metadata, ego pose/yaw-rate, rolling BEV ground patch, tracked actors with future trajectory rollouts, and stage/eviction telemetry.
  */
 export interface PreviewWorldFrame {
   /**
-   * Monotonic accepted frame counter within the current session.
+   * Preview world contract version.
+   */
+  schema_version: number;
+  /**
+   * Server-issued writer session identifier owning the active live world state.
+   */
+  session_id: string;
+  /**
+   * Server-owned map generation incremented on every reset, scene cut, or recalibration so seq=0 never aliases an earlier map.
+   */
+  generation: number;
+  /**
+   * Monotonic accepted frame counter within the current server generation.
    */
   seq: number;
   /**
-   * Source video or camera timestamp in seconds.
+   * Predecessor sequence in the same generation that this incremental delta builds on; null when reset is true.
+   */
+  base_seq: number | null;
+  /**
+   * Client-declared source video or camera stream identifier.
+   */
+  source_id: string;
+  /**
+   * Monotonic source frame counter assigned by the capture callback before input skipping.
+   */
+  source_frame_id: number;
+  /**
+   * Camera or recording source identifier.
+   */
+  camera_id: string;
+  /**
+   * Client calibration revision incremented whenever horizontal FOV or metric distance scale changes.
+   */
+  calibration_rev: number;
+  /**
+   * Source video or camera capture timestamp in seconds.
    */
   media_time_s: number;
   /**
-   * True when the viewer must clear prior static surfels, BEV map, and tracks.
+   * Target timeline timestamp being illustrated in seconds (equals media_time_s in Live mode).
+   */
+  target_time_s: number;
+  /**
+   * Explicit timestamp unit for media_time_s and target_time_s.
+   */
+  time_unit: "s";
+  /**
+   * True when the viewer must clear prior static surfels, BEV map, and tracks before applying this frame.
    */
   reset: boolean;
+  /**
+   * Explicit cause of the current generation reset, or none for incremental updates.
+   */
+  reset_reason: "none" | "init" | "client" | "cut" | "calibration" | "shape" | "session";
+  /**
+   * True only for synthetic warm-up frames; false for real video or camera observations.
+   */
+  synthetic: boolean;
+  intrinsics: WorldIntrinsics;
+  mesh: WorldMeshMeta;
   ego: WorldEgo;
   bev: WorldBev;
   /**
@@ -433,6 +534,39 @@ export interface PreviewWorldFrame {
    */
   actors: WorldActor[];
   stats: WorldStats;
+}
+/**
+ * Pinhole camera intrinsics at the engine input resolution.
+ */
+export interface WorldIntrinsics {
+  width: number;
+  height: number;
+  hfov_deg: number;
+  fx: number;
+  fy: number;
+  cx: number;
+  cy: number;
+  user_scale: number;
+}
+/**
+ * Descriptor for the paired live static-masked depth grid carried in the same update.
+ */
+export interface WorldMeshMeta {
+  width: number;
+  height: number;
+  encoding: "uint16-le";
+  units: "cm";
+  zero_means: "unknown";
+  byte_length: number;
+  hfov_deg: number;
+  ground_y: number;
+  /**
+   * Row-major 3x4 camera-to-world transform in Three.js world axes (metres).
+   *
+   * @minItems 12
+   * @maxItems 12
+   */
+  c2w: [number, number, number, number, number, number, number, number, number, number, number, number];
 }
 export interface WorldEgo {
   position: Vec3;
@@ -554,6 +688,13 @@ export interface WorldStats {
   bev_cells: number;
   dynamic_pixels_gated: number;
   inference_ms: number;
+  depth_ms: number;
+  detect_ms: number;
+  odometry_ms: number;
+  integrate_ms: number;
+  track_ms: number;
+  mesh_ms: number;
+  pack_ms: number;
 }
 export type Ids = string[];
 

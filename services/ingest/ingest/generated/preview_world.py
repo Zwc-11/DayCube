@@ -13,11 +13,88 @@ from pydantic import (
     RootModel,
     confloat,
     conint,
+    constr,
 )
+
+
+class TimeUnit(Enum):
+    """
+    Explicit timestamp unit for media_time_s and target_time_s.
+    """
+
+    s = "s"
+
+
+class ResetReason(Enum):
+    """
+    Explicit cause of the current generation reset, or none for incremental updates.
+    """
+
+    none = "none"
+    init = "init"
+    client = "client"
+    cut = "cut"
+    calibration = "calibration"
+    shape = "shape"
+    session = "session"
 
 
 class Vec3(RootModel[list[float]]):
     root: list[float] = Field(..., max_length=3, min_length=3)
+
+
+class WorldIntrinsics(BaseModel):
+    """
+    Pinhole camera intrinsics at the engine input resolution.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    width: conint(ge=1)
+    height: conint(ge=1)
+    hfov_deg: confloat(le=179.0, gt=0.0)
+    fx: PositiveFloat
+    fy: PositiveFloat
+    cx: confloat(ge=0.0)
+    cy: confloat(ge=0.0)
+    user_scale: PositiveFloat
+
+
+class Encoding(Enum):
+    uint16_le = "uint16-le"
+
+
+class Units(Enum):
+    cm = "cm"
+
+
+class ZeroMeans(Enum):
+    unknown = "unknown"
+
+
+class WorldMeshMeta(BaseModel):
+    """
+    Descriptor for the paired live static-masked depth grid carried in the same update.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    width: conint(ge=1)
+    height: conint(ge=1)
+    encoding: Encoding
+    units: Units
+    zero_means: ZeroMeans
+    byte_length: conint(ge=2)
+    hfov_deg: confloat(le=179.0, gt=0.0)
+    ground_y: float
+    c2w: list[float] = Field(
+        ...,
+        description="Row-major 3x4 camera-to-world transform in Three.js world axes (metres).",
+        max_length=12,
+        min_length=12,
+    )
 
 
 class RotationItem(RootModel[confloat(ge=-1.01, le=1.01)]):
@@ -159,22 +236,72 @@ class WorldStats(BaseModel):
     bev_cells: conint(ge=0)
     dynamic_pixels_gated: conint(ge=0)
     inference_ms: confloat(ge=0.0)
+    depth_ms: confloat(ge=0.0)
+    detect_ms: confloat(ge=0.0)
+    odometry_ms: confloat(ge=0.0)
+    integrate_ms: confloat(ge=0.0)
+    track_ms: confloat(ge=0.0)
+    mesh_ms: confloat(ge=0.0)
+    pack_ms: confloat(ge=0.0)
 
 
 class PreviewWorldFrame(BaseModel):
     """
-    Incremental live 4D street world-model update: ego pose/yaw-rate, rolling BEV ground patch, tracked actors with future trajectory rollouts, and eviction telemetry.
+    Versioned incremental live 4D street world-model update with session/generation/sequence identity, intrinsics, paired depth mesh metadata, ego pose/yaw-rate, rolling BEV ground patch, tracked actors with future trajectory rollouts, and stage/eviction telemetry.
     """
 
     model_config = ConfigDict(
         extra="forbid",
     )
-    seq: conint(ge=0) = Field(..., description="Monotonic accepted frame counter within the current session.")
-    media_time_s: confloat(ge=0.0) = Field(..., description="Source video or camera timestamp in seconds.")
+    schema_version: conint(ge=1) = Field(..., description="Preview world contract version.")
+    session_id: constr(min_length=1) = Field(
+        ...,
+        description="Server-issued writer session identifier owning the active live world state.",
+    )
+    generation: conint(ge=1) = Field(
+        ...,
+        description="Server-owned map generation incremented on every reset, scene cut, or recalibration so seq=0 never aliases an earlier map.",
+    )
+    seq: conint(ge=0) = Field(
+        ...,
+        description="Monotonic accepted frame counter within the current server generation.",
+    )
+    base_seq: conint(ge=0) | None = Field(
+        ...,
+        description="Predecessor sequence in the same generation that this incremental delta builds on; null when reset is true.",
+    )
+    source_id: constr(min_length=1) = Field(
+        ..., description="Client-declared source video or camera stream identifier."
+    )
+    source_frame_id: conint(ge=0) = Field(
+        ...,
+        description="Monotonic source frame counter assigned by the capture callback before input skipping.",
+    )
+    camera_id: constr(min_length=1) = Field(..., description="Camera or recording source identifier.")
+    calibration_rev: conint(ge=0) = Field(
+        ...,
+        description="Client calibration revision incremented whenever horizontal FOV or metric distance scale changes.",
+    )
+    media_time_s: confloat(ge=0.0) = Field(..., description="Source video or camera capture timestamp in seconds.")
+    target_time_s: confloat(ge=0.0) = Field(
+        ...,
+        description="Target timeline timestamp being illustrated in seconds (equals media_time_s in Live mode).",
+    )
+    time_unit: TimeUnit = Field(..., description="Explicit timestamp unit for media_time_s and target_time_s.")
     reset: bool = Field(
         ...,
-        description="True when the viewer must clear prior static surfels, BEV map, and tracks.",
+        description="True when the viewer must clear prior static surfels, BEV map, and tracks before applying this frame.",
     )
+    reset_reason: ResetReason = Field(
+        ...,
+        description="Explicit cause of the current generation reset, or none for incremental updates.",
+    )
+    synthetic: bool = Field(
+        ...,
+        description="True only for synthetic warm-up frames; false for real video or camera observations.",
+    )
+    intrinsics: WorldIntrinsics
+    mesh: WorldMeshMeta
     ego: WorldEgo
     bev: WorldBev
     actors: list[WorldActor] = Field(

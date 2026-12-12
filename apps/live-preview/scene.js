@@ -101,7 +101,7 @@ function createNightSkyDome() {
   };
 }
 
-export function createScene(stage, { onOrbitChange } = {}) {
+export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
   let tangent = Math.tan(THREE.MathUtils.degToRad(75 / 2));
   const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
@@ -186,6 +186,10 @@ export function createScene(stage, { onOrbitChange } = {}) {
   let rolloutS = 0;
   const captureCanvas = document.createElement("canvas");
   const captureCtx = captureCanvas.getContext("2d", { alpha: false });
+  const maskCanvas = document.createElement("canvas");
+  const maskCtx = maskCanvas.getContext("2d", { alpha: false });
+  const refCanvas = document.createElement("canvas");
+  const refCtx = refCanvas.getContext("2d", { alpha: false });
 
   const tags = Array.from({ length: 24 }, () => {
     const tag = document.createElement("span");
@@ -219,6 +223,21 @@ export function createScene(stage, { onOrbitChange } = {}) {
   let paused = false;
   let rafId = 0;
   let renderFrames = 0;
+  let viewRev = 0;
+  let firstDrawMs = null;
+  let firstShaderCompileMs = null;
+
+  function bumpView(reason) {
+    viewRev += 1;
+    onViewChange?.(viewRev, reason);
+    return viewRev;
+  }
+
+  function releaseTransientBuffers() {
+    captureCanvas.width = captureCanvas.height = 0;
+    maskCanvas.width = maskCanvas.height = 0;
+    refCanvas.width = refCanvas.height = 0;
+  }
 
   function isWorldMode() {
     return mode === "world" || mode === "world-observed";
@@ -388,8 +407,14 @@ export function createScene(stage, { onOrbitChange } = {}) {
       viewportWidth = stage.clientWidth;
       viewportHeight = stage.clientHeight;
       renderer.setSize(viewportWidth, viewportHeight, false);
+      bumpView("viewport");
     }
+    const renderStart = renderFrames === 0 ? performance.now() : 0;
     renderer.render(scene, camera);
+    if (renderFrames === 0) {
+      firstDrawMs = performance.now();
+      firstShaderCompileMs = Number((firstDrawMs - renderStart).toFixed(2));
+    }
     renderFrames++;
     placeTags();
     return animating;
@@ -513,6 +538,33 @@ export function createScene(stage, { onOrbitChange } = {}) {
     if (!paused) wakeLoop();
   }
 
+  /** Atomically apply one validated world delta and its exact paired depth mesh + color texture in one render pass. */
+  function updateWorldFrame(meta, delta, meshCm, colorSource) {
+    const nowMs = performance.now();
+    if (meta.reset) {
+      interpolator.clear();
+    }
+    worldLayer.applyDelta(delta, meta);
+    if (meta.mesh && meshCm && colorSource) {
+      worldLayer.updateLiveMesh(
+        {
+          ...meta.mesh,
+          session_id: meta.session_id,
+          generation: meta.generation,
+          seq: meta.seq,
+        },
+        meshCm,
+        colorSource,
+      );
+    }
+    lastEgo = meta.ego;
+    lastEgoMs = nowMs;
+    hasWorldFrame = true;
+    interpolator.ingest(meta.actors, nowMs);
+    renderOnce(nowMs);
+    if (!paused) wakeLoop();
+  }
+
   // Interactive 360-degree touch/mouse orbit + wheel zoom + double-click recenter directly on the full-screen canvas.
   let dragging = false;
   let dragX = 0;
@@ -533,6 +585,7 @@ export function createScene(stage, { onOrbitChange } = {}) {
     dragY = event.clientY;
     angle = ((((angle - dx * 0.45 + 180) % 360) + 360) % 360) - 180;
     pitchOffset = THREE.MathUtils.clamp(pitchOffset + dy * 0.35, -14, 48);
+    bumpView("orbit");
     onOrbitChange?.(Math.round(angle));
     draw();
   }
@@ -547,6 +600,7 @@ export function createScene(stage, { onOrbitChange } = {}) {
     angle = 0;
     pitchOffset = 0;
     zoomScale = 1;
+    bumpView("recenter");
     onOrbitChange?.(0);
     draw();
   }
@@ -554,6 +608,7 @@ export function createScene(stage, { onOrbitChange } = {}) {
     if (view === "driver") return;
     event.preventDefault();
     zoomScale = THREE.MathUtils.clamp(zoomScale * (1 + event.deltaY * 0.001), 0.42, 2.35);
+    bumpView("zoom");
     draw();
   }
 
@@ -571,6 +626,7 @@ export function createScene(stage, { onOrbitChange } = {}) {
   return {
     update,
     updateWorld,
+    updateWorldFrame,
     updateLiveMesh(meshMeta, cm, colorSource) {
       worldLayer.updateLiveMesh(meshMeta, cm, colorSource);
       draw();
@@ -588,6 +644,7 @@ export function createScene(stage, { onOrbitChange } = {}) {
         pitchOffset = 0;
         zoomScale = 1;
       }
+      bumpView("view");
       draw();
     },
     setLabels(value) {
@@ -612,7 +669,27 @@ export function createScene(stage, { onOrbitChange } = {}) {
       worldLayer.clearDiffusionBev();
       draw();
     },
-    async captureObservedPair(outW = 512, outH = 320) {
+    getViewState() {
+      return {
+        viewRev,
+        view,
+        angle,
+        pitchOffset,
+        zoomScale,
+        rolloutS,
+        viewport: [viewportWidth || stage.clientWidth, viewportHeight || stage.clientHeight],
+      };
+    },
+    getRenderStats() {
+      return {
+        renderFrames,
+        firstDrawMs,
+        firstShaderCompileMs,
+        viewRev,
+      };
+    },
+    releaseTransientBuffers,
+    async captureObservedPair(outW = 512, outH = 320, refSource = null) {
       if (!isWorldMode() || !hasWorldFrame) return null;
       const savedGrid = grid.visible;
       const savedSky = skyDome.mesh.visible;
@@ -621,54 +698,87 @@ export function createScene(stage, { onOrbitChange } = {}) {
       const savedTone = renderer.toneMapping;
       const savedClear = renderer.getClearColor(new THREE.Color());
       const nowMs = performance.now();
+      const stamp = {
+        viewRev,
+        view,
+        angle,
+        pitchOffset,
+        zoomScale,
+        rolloutS,
+        viewport: [viewportWidth || stage.clientWidth, viewportHeight || stage.clientHeight],
+        capturedAtMs: nowMs,
+      };
 
-      positionCamera(nowMs);
-      grid.visible = false;
-      skyDome.mesh.visible = false;
-      actors.group.visible = false;
-      scene.fog = null;
-      renderer.toneMapping = THREE.NoToneMapping;
-      worldLayer.setShowDiffusionBev(false);
+      // Freeze reference image synchronously from the exact same render state before async encoding.
+      const hasRef = Boolean(refSource && refSource.width > 0 && refSource.height > 0);
+      if (hasRef) {
+        if (refCanvas.width !== refSource.width || refCanvas.height !== refSource.height) {
+          refCanvas.width = refSource.width;
+          refCanvas.height = refSource.height;
+        }
+        refCtx.drawImage(refSource, 0, 0);
+      }
 
       if (captureCanvas.width !== outW || captureCanvas.height !== outH) {
         captureCanvas.width = outW;
         captureCanvas.height = outH;
       }
+      if (maskCanvas.width !== outW || maskCanvas.height !== outH) {
+        maskCanvas.width = outW;
+        maskCanvas.height = outH;
+      }
 
-      // Pass 1: clean observed static 3D world (raw observed BEV + carved 3D surfels, no procedural asphalt/sky/proxies).
-      worldLayer.setMaskCaptureMode(false, true);
-      worldLayer.updateEgo(lastEgo, false, false, rolloutS, nowMs);
-      worldLayer.updatePredictions([], lastEgo.ground_y, false);
-      renderer.setClearColor(0x808080);
-      renderer.render(scene, camera);
-      captureCtx.drawImage(renderer.domElement, 0, 0, outW, outH);
-      const sceneBlob = await new Promise((resolve) => captureCanvas.toBlob(resolve, "image/png"));
+      // Render both observed scene and exact binary mask synchronously from one frozen state,
+      // and always restore live scene state in finally before any async blob encoding.
+      try {
+        positionCamera(nowMs);
+        grid.visible = false;
+        skyDome.mesh.visible = false;
+        actors.group.visible = false;
+        scene.fog = null;
+        renderer.toneMapping = THREE.NoToneMapping;
+        worldLayer.setShowDiffusionBev(false);
 
-      // Pass 2: exact binary observed-pixel mask (white = observed static geometry, black = unseen void).
-      worldLayer.setMaskCaptureMode(true, true);
-      renderer.setClearColor(0x000000);
-      renderer.render(scene, camera);
-      captureCtx.drawImage(renderer.domElement, 0, 0, outW, outH);
-      const maskBlob = await new Promise((resolve) => captureCanvas.toBlob(resolve, "image/png"));
+        // Pass 1: clean observed static 3D world (raw observed BEV + carved 3D surfels, no procedural asphalt/sky/proxies).
+        worldLayer.setMaskCaptureMode(false, true);
+        worldLayer.updateEgo(lastEgo, false, false, rolloutS, nowMs);
+        worldLayer.updatePredictions([], lastEgo.ground_y, false);
+        renderer.setClearColor(0x808080);
+        renderer.render(scene, camera);
+        captureCtx.drawImage(renderer.domElement, 0, 0, outW, outH);
 
-      // Restore live scene state cleanly.
-      worldLayer.setMaskCaptureMode(false, false);
-      renderer.setClearColor(savedClear);
-      renderer.toneMapping = savedTone;
-      grid.visible = savedGrid;
-      skyDome.mesh.visible = savedSky;
-      actors.group.visible = savedActors;
-      scene.fog = savedFog;
-      worldLayer.setShowDiffusionBev(mode === "world" && showDiffusionBev);
-      renderOnce(nowMs);
-      return { sceneBlob, maskBlob };
+        // Pass 2: exact binary observed-pixel mask (white = observed static geometry, black = unseen void).
+        worldLayer.setMaskCaptureMode(true, true);
+        renderer.setClearColor(0x000000);
+        renderer.render(scene, camera);
+        maskCtx.drawImage(renderer.domElement, 0, 0, outW, outH);
+      } finally {
+        worldLayer.setMaskCaptureMode(false, false);
+        renderer.setClearColor(savedClear);
+        renderer.toneMapping = savedTone;
+        grid.visible = savedGrid;
+        skyDome.mesh.visible = savedSky;
+        actors.group.visible = savedActors;
+        scene.fog = savedFog;
+        worldLayer.setShowDiffusionBev(mode === "world" && showDiffusionBev);
+        renderOnce(nowMs);
+      }
+
+      const [sceneBlob, maskBlob, refBlob] = await Promise.all([
+        new Promise((resolve) => captureCanvas.toBlob(resolve, "image/png")),
+        new Promise((resolve) => maskCanvas.toBlob(resolve, "image/png")),
+        hasRef ? new Promise((resolve) => refCanvas.toBlob(resolve, "image/jpeg", 0.9)) : Promise.resolve(null),
+      ]);
+      return { sceneBlob, maskBlob, refBlob, stamp };
     },
     setRollout(seconds) {
       rolloutS = Math.max(0, Math.min(3, Number(seconds) || 0));
+      bumpView("rollout");
       draw();
     },
     setMode(nextMode) {
       mode = nextMode;
+      bumpView("mode");
       if (!isWorldMode()) {
         stopLoop();
         for (let i = 0; i < tagCount; i++) {
@@ -697,6 +807,7 @@ export function createScene(stage, { onOrbitChange } = {}) {
       stopLoop();
       width = 0;
       hasWorldFrame = false;
+      releaseTransientBuffers();
       worldLayer.clear();
       interpolator.clear();
       actors.clear();
@@ -711,6 +822,7 @@ export function createScene(stage, { onOrbitChange } = {}) {
     },
     dispose() {
       stopLoop();
+      releaseTransientBuffers();
       resize.disconnect();
       canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("pointermove", onPointerMove);
