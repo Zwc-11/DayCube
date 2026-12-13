@@ -1230,10 +1230,15 @@ async function resume() {
   running = true;
   scene.setPaused(false);
   try {
-    if (video.ended) {
+    const wasEnded = video.ended;
+    if (wasEnded) {
       video.currentTime = 0;
       worldNeedsReset = true;
       lastPresentedFrames = null;
+    }
+    if (isWorldMode() && (!activeSessionId || wasEnded)) {
+      const claimed = await claimWorldSession(activeSourceId, activeCameraId);
+      if (!claimed || current !== generation) return;
     }
     video.srcObject?.getVideoTracks().forEach((track) => {
       track.enabled = true;
