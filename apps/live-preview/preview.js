@@ -459,6 +459,7 @@ async function runDiffuseView() {
       view_rev: String(captureStamp.viewRev),
       viewport_w: String(Math.max(1, Math.round(captureStamp.viewport[0] || 512))),
       viewport_h: String(Math.max(1, Math.round(captureStamp.viewport[1] || 320))),
+      format: "png",
     });
     const res = await fetch("/world/diffusion/view?" + query.toString(), {
       method: "POST",
@@ -490,7 +491,7 @@ async function runDiffuseView() {
     const pct = Math.round((meta.imagined_share ?? 0) * 100);
     const rolloutTag = (meta.rollout_s ?? 0) > 0 ? ` · +${meta.rollout_s.toFixed(1)}s rollout` : "";
     const secs = ((meta.inference_ms ?? 0) / 1000).toFixed(1);
-    $("#diffusion-badge").textContent = `Wan2.1-VACE · Imagined ${pct}%${rolloutTag} · ${secs}s`;
+    $("#diffusion-badge").textContent = `Illustrative (synthetic) · Wan2.1-VACE · Generated ${pct}%${rolloutTag} · ${secs}s · observed exact`;
     $("#diffusion-overlay").hidden = false;
     generatedCompletions += 1;
     diffusionInfo.loaded = true;

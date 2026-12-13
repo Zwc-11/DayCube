@@ -103,6 +103,12 @@ async def _read_jpeg(request: Request) -> np.ndarray:
         raise HTTPException(422, str(exc)) from exc
 
 
+def _encode_png(rgb: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(rgb.astype(np.uint8)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def _unpack_diffusion_bundle(payload: bytes) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     """Decode [u32 scene_len][u32 mask_len][u32 ref_len][scene][mask][ref] binary bundle."""
     if len(payload) < 12:
@@ -601,6 +607,7 @@ def create_app(
         view_rev: int | None = Query(None, ge=0),
         viewport_w: int | None = Query(None, ge=1),
         viewport_h: int | None = Query(None, ge=1),
+        format: str = Query("jpeg", pattern="^(jpeg|png)$"),
     ) -> Response:
         nonlocal view_diffusion_busy
         _check_origin(request)
@@ -661,6 +668,8 @@ def create_app(
                 "Cache-Control": "no-store",
                 "X-Diffusion": json.dumps(meta, separators=(",", ":"), allow_nan=False),
             }
+            if format == "png":
+                return Response(_encode_png(res.rgb), media_type="image/png", headers=headers)
             return Response(_encode_jpeg(res.rgb), media_type="image/jpeg", headers=headers)
         finally:
             view_diffusion_busy = False

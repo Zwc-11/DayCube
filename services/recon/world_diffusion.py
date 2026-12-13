@@ -191,6 +191,60 @@ def prepare_prompt_cache(model_dir: Path, cache_dir: Path = DEFAULT_PROMPT_CACHE
     return {k: _prompt_cache_file(cache_dir, model_dir.name, k) for k in PROMPTS}
 
 
+PROVENANCE_UNAVAILABLE = 0
+PROVENANCE_RECORDED = 1
+PROVENANCE_REPROJECTED = 2
+PROVENANCE_GENERATED = 3
+PROVENANCE_PREDICTED = 4
+
+
+def composite_observed_preserving(
+    scene_arr: np.ndarray,
+    raw_generated: np.ndarray,
+    observed_mask: np.ndarray,
+    *,
+    seam_px: int = 2,
+    preserve_observed_exact: bool = True,
+    observed_code: int = PROVENANCE_REPROJECTED,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Composite generated pixels strictly outside observed pixels and return an explicit status buffer.
+
+    When ``preserve_observed_exact=True`` (the default required by Cycle E), every observed pixel —
+    including seam pixels — is copied bit-for-bit identically from ``scene_arr`` before encoding.
+    """
+    obs_bool = observed_mask.astype(bool)
+    imagined_mask = ~obs_bool
+    provenance = np.where(obs_bool, np.uint8(observed_code), np.uint8(PROVENANCE_GENERATED))
+    if preserve_observed_exact or seam_px <= 0 or not obs_bool.any():
+        composited = np.where(imagined_mask[..., None], raw_generated, scene_arr)
+        return composited.astype(np.uint8, copy=False), provenance
+
+    obs_pil = Image.fromarray(np.where(obs_bool, 255, 0).astype(np.uint8))
+    eroded = np.asarray(obs_pil.filter(ImageFilter.MinFilter(2 * seam_px + 1))) >= 128
+    if not eroded.any():
+        composited = np.where(imagined_mask[..., None], raw_generated, scene_arr)
+        return composited.astype(np.uint8, copy=False), provenance
+    keep_alpha = (
+        np.asarray(
+            Image.fromarray(np.where(eroded, 255, 0).astype(np.uint8)).filter(
+                ImageFilter.GaussianBlur(radius=float(seam_px))
+            )
+        ).astype(np.float32)
+        / 255.0
+    )
+    keep_alpha = np.where(eroded, 1.0, np.where(obs_bool, keep_alpha, 0.0))[..., None]
+    composited = (
+        np.clip(
+            scene_arr.astype(np.float32) * keep_alpha + raw_generated.astype(np.float32) * (1.0 - keep_alpha),
+            0.0,
+            255.0,
+        )
+        .round()
+        .astype(np.uint8)
+    )
+    return composited, provenance
+
+
 @dataclass(frozen=True)
 class DiffusionViewResult:
     """Output of one novel-view / future-rollout diffusion completion pass."""
@@ -203,6 +257,7 @@ class DiffusionViewResult:
     model: str
     width: int
     height: int
+    provenance_mask: np.ndarray | None = None  # optional (H, W) uint8 PROVENANCE_* status buffer
 
 
 @dataclass(frozen=True)
@@ -361,6 +416,7 @@ class VaceWorldDiffuser:
         guidance: float = 4.5,
         seed: int = 0,
         seam_px: int = 2,
+        preserve_observed_exact: bool = True,
     ) -> DiffusionViewResult:
         """Complete unseen areas of a rendered 3D world view while preserving exact observed pixels."""
         self.ensure_loaded()
@@ -421,27 +477,14 @@ class VaceWorldDiffuser:
 
         # Output shape is (B, T, H, W, 3) in [0, 1]; take final frame (reference frame if any is stripped by diffusers).
         raw = (np.clip(out[0, -1], 0.0, 1.0) * 255.0).round().astype(np.uint8)
-        # Preserve interior observed pixels exactly while feathering only the 2 px seam rim into diffusion.
+        composited, provenance_mask = composite_observed_preserving(
+            scene_arr,
+            raw,
+            obs_arr,
+            seam_px=seam_px,
+            preserve_observed_exact=preserve_observed_exact,
+        )
         imagined_mask = ~obs_arr
-        if seam_px > 0 and eroded.any():
-            keep_alpha = (
-                np.asarray(
-                    Image.fromarray(np.where(eroded, 255, 0).astype(np.uint8)).filter(
-                        ImageFilter.GaussianBlur(radius=float(seam_px))
-                    )
-                ).astype(np.float32)
-                / 255.0
-            )
-            keep_alpha = np.where(eroded, 1.0, np.where(obs_arr, keep_alpha, 0.0))[..., None]
-            composited = (
-                np.clip(
-                    scene_arr.astype(np.float32) * keep_alpha + raw.astype(np.float32) * (1.0 - keep_alpha), 0.0, 255.0
-                )
-                .round()
-                .astype(np.uint8)
-            )
-        else:
-            composited = np.where(imagined_mask[..., None], raw, scene_arr)
         share = float(imagined_mask.mean())
         self._last_imagined_share = share
 
@@ -457,6 +500,7 @@ class VaceWorldDiffuser:
             model=model_name,
             width=w,
             height=h,
+            provenance_mask=provenance_mask,
         )
 
     def diffuse_bev(

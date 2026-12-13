@@ -15,10 +15,13 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from live_preview import create_app  # noqa: E402
 from world_diffusion import (  # noqa: E402
+    PROVENANCE_GENERATED,
+    PROVENANCE_REPROJECTED,
     DiffusionBevResult,
     DiffusionViewResult,
     VaceWorldDiffuser,
     build_bev_paint_mask,
+    composite_observed_preserving,
 )
 
 
@@ -130,15 +133,26 @@ class _StubDiffuser:
         seed: int = 0,
     ) -> DiffusionViewResult:
         out = np.full((height, width, 3), 96, dtype=np.uint8)
+        scene_rs = np.asarray(Image.fromarray(scene_rgb).resize((width, height), Image.Resampling.NEAREST))
+        mask_rs = (
+            np.asarray(
+                Image.fromarray(np.where(observed_mask, 255, 0).astype(np.uint8)).resize(
+                    (width, height), Image.Resampling.NEAREST
+                )
+            )
+            >= 128
+        )
+        comp, prov = composite_observed_preserving(scene_rs, out, mask_rs, preserve_observed_exact=True)
         return DiffusionViewResult(
-            rgb=out,
+            rgb=comp,
             raw_generated=out,
-            imagined_share=0.61,
+            imagined_share=float((~mask_rs).mean()),
             inference_ms=22.4,
             steps=steps,
             model="Stub-VACE-1.3B",
             width=width,
             height=height,
+            provenance_mask=prov,
         )
 
 
@@ -249,6 +263,47 @@ def test_diffusion_endpoints_validate_contracts_and_reset_cleanly() -> None:
     assert "rollout" in vmeta["provenance"]
     with Image.open(io.BytesIO(view_res.content)) as im:
         assert im.size == (256, 192)
+
+
+def test_composite_observed_preserving_keeps_seam_pixels_bit_exact_and_png_wire() -> None:
+    rng = np.random.default_rng(7)
+    scene = rng.integers(0, 256, size=(64, 96, 3), dtype=np.uint8)
+    raw = np.full((64, 96, 3), 200, dtype=np.uint8)
+    obs = np.zeros((64, 96), dtype=bool)
+    obs[16:48, 20:76] = True
+
+    exact, prov = composite_observed_preserving(scene, raw, obs, seam_px=2, preserve_observed_exact=True)
+    # Every observed pixel including the 2 px seam rim must match scene bit-for-bit.
+    assert np.array_equal(exact[obs], scene[obs])
+    assert np.array_equal(exact[~obs], raw[~obs])
+    assert np.all(prov[obs] == PROVENANCE_REPROJECTED)
+    assert np.all(prov[~obs] == PROVENANCE_GENERATED)
+
+    # Lossless PNG endpoint preserves observed pixels bit-for-bit over HTTP (unlike lossy JPEG).
+    app = create_app(
+        lambda rgb: np.full(rgb.shape[:2], 5.0, dtype=np.float32),
+        world=_StubWorld(),
+        diffuser=_StubDiffuser(),
+    )
+    client = TestClient(app)
+    scene_256 = np.full((192, 256, 3), 137, dtype=np.uint8)
+    scene_256[40:120, 60:180] = (17, 211, 89)
+    mask_256 = np.zeros((192, 256), dtype=np.uint8)
+    mask_256[40:120, 60:180] = 255
+    scene_b = _png_bytes(scene_256)
+    mask_b = _png_bytes(mask_256)
+    bundle = struct.pack("<III", len(scene_b), len(mask_b), 0) + scene_b + mask_b
+    res = client.post(
+        "/world/diffusion/view?width=256&height=192&steps=4&format=png",
+        content=bundle,
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert res.status_code == 200
+    assert res.headers["content-type"] == "image/png"
+    with Image.open(io.BytesIO(res.content)) as im:
+        decoded = np.asarray(im.convert("RGB"))
+    obs_b = mask_256 >= 128
+    assert np.array_equal(decoded[obs_b], scene_256[obs_b])
 
 
 def test_diffusion_unavailable_is_explicit_503() -> None:
