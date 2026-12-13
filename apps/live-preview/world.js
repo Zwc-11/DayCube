@@ -109,7 +109,7 @@ void main() {
   }
   vec2 rel = vWorldPos.xz - uEgoPos.xz;
   float dist = length(rel);
-  float fade = 1.0 - smoothstep(uMaxDist * 0.62, uMaxDist, dist);
+  float fade = 1.0 - smoothstep(uMaxDist * 0.72, uMaxDist, dist);
   if (fade <= 0.01) discard;
 
   // Soft vignette fade on frame borders so projected 3D photographic street keyframes blend cleanly.
@@ -458,7 +458,7 @@ function createPhotographicFrustumRing(initialSlots = 5, horizonHex = 0x07070c, 
   const maxBufferedSlots = 2;
   const maxVerts = 200 * 200; // Covers both landscape (192x108) and portrait (144x192) without truncation!
   const maxIndices = 199 * 199 * 6;
-  const maxTexLongSide = 448;
+  const maxTexLongSide = 768;
 
   const policy = createHistoryPolicy({
     maxSlots: initialSlots,
@@ -471,7 +471,7 @@ function createPhotographicFrustumRing(initialSlots = 5, horizonHex = 0x07070c, 
     uEgoFwd: new THREE.Vector2(0, -1),
     uHorizonColor: new THREE.Color(horizonHex),
     uBraking: { value: 0.0 },
-    uNightTint: { value: 0.55 },
+    uNightTint: { value: 0.08 },
     uMaskOnly: { value: 0.0 },
     uLayerMode: { value: 0.0 },
   };
@@ -510,7 +510,7 @@ function createPhotographicFrustumRing(initialSlots = 5, horizonHex = 0x07070c, 
         uEgoPos: { value: sharedUniforms.uEgoPos },
         uEgoFwd: { value: sharedUniforms.uEgoFwd },
         uHorizonColor: { value: sharedUniforms.uHorizonColor },
-        uMaxDist: { value: 48.0 },
+        uMaxDist: { value: 160.0 },
         uOpacity: { value: isLive ? 0.99 : isBufferedFill ? 0.94 : 0.94 },
         uNightTint: sharedUniforms.uNightTint,
         uBraking: sharedUniforms.uBraking,

@@ -14,6 +14,7 @@ from actor_tracker import ActorTracker
 from lora import load_and_merge_adapter
 from odometry import FeatureBackend, VisualOdometry, depth_edges, warm_pnp
 from rolling_world import RollingStaticWorld, pack_world_delta, pack_world_frame_packet
+from scipy import ndimage
 from street_objects import RawDetection, extract_observations, rescale_observations
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -336,19 +337,27 @@ class LiveWorldEngine:
             too_high = world_y > ground_y + 9.0
             max_z = 42.0
         else:
-            # Street scenes: let the rolling 0.15 m/cell BEV own flat asphalt and suppress overcast monocular
-            # sky curtains / top watermarks over the central lane while preserving roadside facades, trees, and barriers.
-            hood = ((ys >= mh * 0.77) & (luma < 56.0) & (luma_grad < 12.0)) | ((ys >= mh * 0.86) & (z < 12.0))
-            sky = (
-                ((ys < mh * 0.50) & (luma_grad < 10.5) & (chroma < 30.0))
-                | ((ys < mh * 0.48) & (z >= 13.0) & (luma_grad < 7.0))
-                | ((ys < mh * 0.18) & (z >= 5.5) & (luma_grad < 18.0))
+            # Street scenes: remove only top-border-connected smooth sky (prevents overcast monocular sky
+            # curtains without erasing multi-story buildings, trees, streetlamps, or crisp photographic road).
+            hood = (ys >= mh * 0.84) & (luma < 48.0) & (luma_grad < 10.0)
+            smooth_upper = (ys < mh * 0.56) & (
+                ((luma_grad < 4.8) & (z >= 7.5)) | ((ys < mh * 0.16) & (luma_grad < 7.5) & (z >= 4.5))
             )
-            road_surface = world_y < ground_y + 0.14
-            sky_canopy = (world_y > ground_y + 0.85) & (np.abs(cam_x) < 4.4)
-            too_high = world_y > ground_y + 5.6
-            max_z = 44.0
+            if smooth_upper.any():
+                lbl, _ = ndimage.label(smooth_upper)
+                top_labels = np.unique(lbl[: min(5, mh), :])
+                top_labels = top_labels[top_labels > 0]
+                sky = np.isin(lbl, top_labels)
+                if sky.any():
+                    sky = ndimage.binary_dilation(sky, iterations=1) & (ys < mh * 0.58)
+            else:
+                sky = np.zeros((mh, mw), dtype=bool)
+            road_surface = np.zeros((mh, mw), dtype=bool)
+            sky_canopy = np.zeros((mh, mw), dtype=bool)
+            too_high = world_y > ground_y + 38.0
+            max_z = 145.0
 
+        max_edge = 0.15 if scene_type == "street" else 0.09
         keep = (
             np.isfinite(z)
             & (z >= 0.45)
@@ -359,7 +368,7 @@ class LiveWorldEngine:
             & (~road_surface)
             & (~sky_canopy)
             & (~too_high)
-            & (edges < 0.09)
+            & (edges < max_edge)
         )
         sharpness = float(np.mean(luma_grad[keep])) if keep.any() else 0.0
         cm = np.where(keep, np.clip(np.rint(z * 100.0), 1, 65000), 0).astype("<u2")

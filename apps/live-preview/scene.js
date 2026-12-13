@@ -115,8 +115,8 @@ export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
   const envTarget = createNightEnvMap(renderer);
   scene.environment = envTarget.texture;
 
-  const worldFog = new THREE.FogExp2(0x07070c, 0.0102);
-  const camera = new THREE.PerspectiveCamera(54, 1, 0.08, 240);
+  const worldFog = new THREE.FogExp2(0x07070c, 0.0052);
+  const camera = new THREE.PerspectiveCamera(54, 1, 0.08, 320);
 
   // Night-street studio lighting + overhead streetlamp follow-light so metallic cars gleam in 3D.
   const hemiLight = new THREE.HemisphereLight(0xd2e0ff, 0x242030, 1.45);

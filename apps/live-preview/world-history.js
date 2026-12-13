@@ -43,10 +43,10 @@ export function rebuildValidatedIndices(
   hfovDeg,
   outIndices,
   {
-    maxJumpAbsM = 0.38,
-    maxJumpRel = 0.12,
+    maxJumpAbsM = 0.42,
+    maxJumpRel = 0.16,
     minViewCos = 0.12,
-    maxStretchPixels = 7.5,
+    maxStretchPixels = 10.5,
     maxEdgeFloorM = 0.9,
   } = {},
 ) {
