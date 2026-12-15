@@ -2,6 +2,8 @@
 
 **15 December 2026 · Proposed engineering plan for a single 12 GB RTX 5070**
 
+**For the new training experiment, [start with Gemini's local training brief](../GEMINI-WORLD-TRAINING.md).** It includes a measured CPU control and a proposal to learn source selection and alignment jointly. The visibility benchmark below remains a prerequisite for evaluating a viewer change.
+
 Read [the branch diagnosis and measurements](world-model-audit.md) first. Only the frame-pairing corrections, camera telemetry and error audit described there have landed. The system below is a design to test.
 
 ## What Google has published
