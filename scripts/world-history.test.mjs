@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildPhotographicGeometry,
+  cameraDisplacement,
   carveHistorySlotAgainstLive,
   createBufferedTimeline,
   createHistoryPolicy,
@@ -167,6 +168,9 @@ test("createBufferedTimeline isolates Live mode, refines 500 ms window, and enfo
   // Raw primary entry stays immutable while refinedEgo interpolates smoothly.
   assert.equal(bufPlan.primary.ego.position[0], 0.25);
   assert.ok(bufPlan.refinedEgo.position[0] > 0.25 && bufPlan.refinedEgo.position[0] < 0.5);
+  const aligned = tl.select(1780, 1.78, "buffered", false);
+  assert.equal(aligned.refinedEgo, aligned.primary.ego);
+  assert.equal(aligned.refinedActors, aligned.primary.actors);
 
   // Hard drop (> 2 s behind) drops optional fill and catches up to latest.
   const latePlan = tl.select(4500, 4.5, "buffered");
@@ -174,6 +178,64 @@ test("createBufferedTimeline isolates Live mode, refines 500 ms window, and enfo
   assert.equal(latePlan.deadlineMissed, true);
   assert.equal(latePlan.fillEntries.length, 0);
   assert.equal(latePlan.primary.seq, 3);
+});
+
+test("buffered rendering applies each map delta once, only through the displayed primary", () => {
+  const timeline = createBufferedTimeline();
+  const applied = [];
+  const write = (delta, meta) => applied.push([delta.id, meta.seq, meta.reset]);
+  for (let seq = 0; seq <= 4; seq++) {
+    timeline.push({
+      seq, generation: 2, mediaTimeS: seq * 0.125, receivedMs: seq * 125, byteSize: 128,
+      meta: { seq, generation: 2, reset: seq === 0, base_seq: seq ? seq - 1 : null },
+      delta: { id: seq },
+    });
+  }
+  const start = timeline.select(500, 0.5, "buffered");
+  assert.equal(timeline.applyThrough(start.primary, write), true);
+  assert.equal(timeline.applyThrough(start.primary, write), true);
+  assert.deepEqual(applied, [[0, 0, true]]);
+  const jump = timeline.select(750, 0.75, "buffered");
+  assert.equal(timeline.applyThrough(jump.primary, write), true);
+  assert.equal(timeline.displayed().seq, 2);
+  assert.equal(timeline.getStats().bufferedBytes, 384);
+  assert.deepEqual(applied.slice(1), [[1, 1, false], [2, 2, false]]);
+  const latest = timeline.select(750, 0.75, "live");
+  assert.equal(timeline.applyThrough(latest.primary, write), true);
+  assert.deepEqual(applied.slice(3), [[3, 3, false], [4, 4, false]]);
+  timeline.clear();
+  assert.equal(timeline.displayed(), null);
+  assert.equal(timeline.applyThrough(latest.primary, write), false);
+});
+
+test("a lost buffered predecessor never applies a partial chain, and a fresh generation recovers", () => {
+  const timeline = createBufferedTimeline({ maxBytes: 256 });
+  const applied = [];
+  const write = (delta) => applied.push(delta.id);
+  function push(generation, seq) {
+    const frame = {
+      seq, generation, mediaTimeS: seq, byteSize: 128, delta: { id: seq },
+      meta: { seq, generation, base_seq: seq ? seq - 1 : null },
+    };
+    timeline.push(frame);
+    return frame;
+  }
+  assert.equal(timeline.applyThrough(push(1, 7), write), true);
+  push(1, 8);
+  push(1, 9);
+  assert.equal(timeline.applyThrough(push(1, 10), write), false);
+  assert.deepEqual(applied, [7]);
+  assert.equal(timeline.applyThrough(push(2, 0), write), true);
+  assert.deepEqual(applied, [7, 0]);
+});
+
+test("camera displacement measures the rendered position from the ego along rotated axes", () => {
+  const report = {};
+  const ego = { x: 0, y: 1.55, z: 0 };
+  cameraDisplacement({ x: 0, y: 6.25, z: 16.8 - 5.6 }, ego, 0, report);
+  assert.deepEqual(report, { egoBackM: 11.2, egoRightM: 0, egoRiseM: 4.7 });
+  cameraDisplacement({ x: 2, y: 1.55, z: -4 }, ego, Math.PI / 2, report);
+  assert.deepEqual(report, { egoBackM: 2, egoRightM: 4, egoRiseM: 0 });
 });
 
 test("selectAdaptiveCameraOffset preserves fixed heights exactly and reports achieved adaptive retreat", () => {
@@ -186,6 +248,7 @@ test("selectAdaptiveCameraOffset preserves fixed heights exactly and reports ach
       poseQuality: 0.1,
     });
     assert.equal(fixed.achievedHeightM, rise);
+    assert.equal(fixed.supportScore, null);
     assert.equal(fixed.achievedBackM, 2.0);
   }
   const lowSupport = selectAdaptiveCameraOffset({

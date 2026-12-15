@@ -2,7 +2,7 @@ import * as THREE from "/three/three.module.js";
 import { createActors } from "./actors.js";
 import { createWorldLayer } from "./world.js";
 import { createActorInterpolator, rolloutEgoPose } from "./world-protocol.js";
-import { selectAdaptiveCameraOffset } from "./world-history.js";
+import { cameraDisplacement, selectAdaptiveCameraOffset } from "./world-history.js";
 
 function createNightEnvMap(renderer) {
   // Procedural night-city street reflection map baked via PMREMGenerator so metallic clearcoat
@@ -244,7 +244,7 @@ export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
     achievedHeightM: 5.2,
     requestedBackM: 16.8,
     achievedBackM: 16.8,
-    supportScore: 1,
+    supportScore: null,
     chosenFraction: 1,
   };
 
@@ -368,7 +368,7 @@ export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
           achievedHeightM: 0,
           requestedBackM: 0,
           achievedBackM: 0,
-          supportScore: 1,
+          supportScore: null,
           chosenFraction: 1,
         };
         camera.position.copy(egoPos);
@@ -426,6 +426,9 @@ export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
         lastCameraReport = { ...sel, view, sceneType };
         const useBack = cameraFixedMode ? reqBack : Math.max(4.0, sel.achievedBackM);
         const useHeight = cameraFixedMode ? reqHeight : Math.max(1.15, sel.achievedHeightM);
+        lastCameraReport.achievedBackM = Number(useBack.toFixed(4));
+        lastCameraReport.achievedHeightM = Number(useHeight.toFixed(4));
+        lastCameraReport.offsetOrigin = "look-at";
         camTarget.set(
           egoPos.x - Math.sin(egoYaw) * lookAhead,
           lastEgo.ground_y + 1.05,
@@ -435,6 +438,8 @@ export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
         camera.position.copy(camTarget).add(camOffset);
         camera.lookAt(camTarget);
       }
+      lastCameraReport.offsetOrigin ??= "ego";
+      cameraDisplacement(camera.position, egoPos, egoYaw, lastCameraReport);
       grid.position.set(
         Math.round(egoPos.x / 2) * 2,
         lastEgo.ground_y - 0.03,
@@ -664,6 +669,11 @@ export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
   /** Atomically apply one validated world delta and its exact paired depth mesh + color texture in one render pass. */
   function updateWorldFrame(meta, delta, meshCm, colorSource, options = {}) {
     const nowMs = performance.now();
+    if (options.repeatPrimary) {
+      worldLayer.setBufferedFillEntries(options.fillEntries, meta.mesh.c2w, meshCm, meta.mesh);
+      renderOnce(nowMs);
+      return;
+    }
     if (meta.reset) {
       interpolator.clear();
       prevAdaptiveHeightM = null;
@@ -758,6 +768,7 @@ export function createScene(stage, { onOrbitChange, onViewChange } = {}) {
     update,
     updateWorld,
     updateWorldFrame,
+    applyWorldDelta: worldLayer.applyDelta,
     updateLiveMesh(meshMeta, cm, colorSource) {
       worldLayer.updateLiveMesh(meshMeta, cm, colorSource);
       draw();

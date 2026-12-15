@@ -341,7 +341,7 @@ export function createWorldSyncTracker() {
     if (meta.reset_reason === "cut") counters.cutResets++;
   }
 
-  function evaluateOverlayReply(diffMeta, captureStamp = null) {
+  function evaluateOverlayReply(diffMeta, captureStamp = null, displayedSeq = appliedSeq) {
     if (!diffMeta || typeof diffMeta !== "object") {
       counters.overlayInvalidations++;
       return { ok: false, reason: "invalid_overlay_meta" };
@@ -371,7 +371,7 @@ export function createWorldSyncTracker() {
       return { ok: false, reason: "overlay_calibration_changed" };
     }
     if (diffMeta.kind === "view" && captureStamp) {
-      if (diffMeta.world_seq !== captureStamp.worldSeq || appliedSeq !== captureStamp.worldSeq) {
+      if (diffMeta.world_seq !== captureStamp.worldSeq || displayedSeq !== captureStamp.worldSeq) {
         counters.overlayInvalidations++;
         return { ok: false, reason: "overlay_world_advanced" };
       }

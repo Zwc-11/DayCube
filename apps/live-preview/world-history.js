@@ -655,6 +655,7 @@ export function createBufferedTimeline({
   const queue = [];
   let totalBytes = 0;
   let activeGeneration = null;
+  let displayedSeq = null;
   let deadlineMisses = 0;
   let optionalDrops = 0;
 
@@ -662,6 +663,7 @@ export function createBufferedTimeline({
     queue.length = 0;
     totalBytes = 0;
     activeGeneration = null;
+    displayedSeq = null;
   }
 
   function evictOldest() {
@@ -674,6 +676,8 @@ export function createBufferedTimeline({
     if (activeGeneration !== null && entry.generation !== activeGeneration) {
       clear();
     }
+    // When entering Buffered mid-stream, the live map already contains this predecessor.
+    if (activeGeneration === null) displayedSeq = entry.meta?.base_seq ?? null;
     activeGeneration = entry.generation;
     queue.push(entry);
     totalBytes += entry.byteSize || 0;
@@ -682,7 +686,30 @@ export function createBufferedTimeline({
     }
   }
 
-  function select(nowMs, ingestMediaTimeS, mode = "live") {
+  // The transport can run ahead of presentation. Validate the whole prefix before mutating
+  // the map, apply each incremental delta once, and retain the primary for repeated draws.
+  function applyThrough(primary, applyDelta) {
+    const end = queue.indexOf(primary);
+    if (end < 0 || primary.generation !== activeGeneration) return false;
+    const start = queue[0].seq === displayedSeq ? 1 : 0;
+    let predecessor = displayedSeq;
+    for (let i = start; i <= end; i++) {
+      const { meta, delta, seq, generation } = queue[i];
+      if (!delta || meta?.seq !== seq || meta.generation !== generation || meta.base_seq !== predecessor) {
+        return false;
+      }
+      predecessor = seq;
+    }
+    for (let i = start; i <= end; i++) {
+      const entry = queue[i];
+      applyDelta(entry.delta, entry.meta);
+      displayedSeq = entry.seq;
+    }
+    while (queue[0] !== primary) evictOldest();
+    return true;
+  }
+
+  function select(nowMs, ingestMediaTimeS, mode = "live", interpolate = true) {
     if (!queue.length) return null;
     const latest = queue[queue.length - 1];
     const safeIngestS = Number.isFinite(ingestMediaTimeS) ? Math.max(ingestMediaTimeS, latest.mediaTimeS) : latest.mediaTimeS;
@@ -750,7 +777,9 @@ export function createBufferedTimeline({
       }
     }
 
-    const refined = refineBufferedState(primary, fillEntries, clamp(desiredTargetS, primary.mediaTimeS, targetTimeS + lookaheadS));
+    const refined = interpolate
+      ? refineBufferedState(primary, fillEntries, clamp(desiredTargetS, primary.mediaTimeS, targetTimeS + lookaheadS))
+      : primary;
     return {
       mode: "buffered",
       primary,
@@ -770,8 +799,11 @@ export function createBufferedTimeline({
   return {
     push,
     select,
+    applyThrough,
+    displayed: () => (queue.length && queue[0].seq === displayedSeq ? queue[0] : null),
     clear,
     getStats: () => ({
+      displayedSeq,
       bufferedCount: queue.length,
       bufferedBytes: totalBytes,
       maxBytes,
@@ -781,8 +813,17 @@ export function createBufferedTimeline({
   };
 }
 
+// Signed distances from the rendered ego along its axes, after orbit and camera clamps.
+export function cameraDisplacement(camera, ego, yaw, report) {
+  const dx = camera.x - ego.x;
+  const dz = camera.z - ego.z;
+  report.egoBackM = Number((dx * Math.sin(yaw) + dz * Math.cos(yaw)).toFixed(4));
+  report.egoRightM = Number((dx * Math.cos(yaw) - dz * Math.sin(yaw)).toFixed(4));
+  report.egoRiseM = Number((camera.y - ego.y).toFixed(4));
+}
+
 /**
- * Evidence-based camera offset selector.
+ * Source mesh quality heuristic. Target-view support is unmeasured.
  * When `fixedMode` is true, requested height/back offsets are returned strictly unchanged (revealing gaps honestly).
  * When `fixedMode` is false, tests candidate fractions [0, 0.25, 0.5, 0.75, 1.0] against observed support and eases smoothly.
  */
@@ -806,7 +847,7 @@ export function selectAdaptiveCameraOffset({
       achievedHeightM: Number(reqH.toFixed(4)),
       requestedBackM: Number(reqB.toFixed(4)),
       achievedBackM: Number(reqB.toFixed(4)),
-      supportScore: 1,
+      supportScore: null,
       chosenFraction: 1,
     };
   }

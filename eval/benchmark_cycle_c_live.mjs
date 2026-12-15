@@ -70,6 +70,11 @@ function summarize(values) {
 }
 
 function summarizeRun(samples, summary, wallMs, shots) {
+  for (const sample of samples) {
+    assert.equal(sample.meshSeq, sample.displayedSeq, "Mesh must match the displayed map");
+    assert.ok(sample.displayedSeq <= sample.seq, "Map must not advance beyond accepted transport");
+    if (sample.timingMode === "live") assert.equal(sample.displayedSeq, sample.seq);
+  }
   const warm = samples.slice(3);
   const intervals = warm.slice(1).map((v, k) => v.appliedMs - warm[k].appliedMs);
   const prevAgeNext = warm.slice(1).map((v, k) => Math.max(0, v.videoAtApply - warm[k].mediaTimeS) * 1000);
@@ -81,7 +86,7 @@ function summarizeRun(samples, summary, wallMs, shots) {
   const cutCount = samples.filter((s) => s.reset && s.resetReason === "cut").length;
   const sceneCounts = {};
   for (const s of warm) {
-    const st = s.sceneType || "street";
+    const st = s.displayedSceneType ?? "unknown";
     sceneCounts[st] = (sceneCounts[st] || 0) + 1;
   }
   const dominantScene =

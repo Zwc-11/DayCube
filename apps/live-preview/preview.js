@@ -156,6 +156,28 @@ function snapshotBufferedColor(sourceCanvas) {
   return { canvas: c, bytes: cw * ch * 4 };
 }
 
+function presentPlan(plan) {
+  const frame = plan.primary;
+  const repeatPrimary = bufferedTimeline.displayed() === frame;
+  if (!bufferedTimeline.applyThrough(frame, scene.applyWorldDelta)) {
+    // An unapplied predecessor fell out of the bounded queue. A partial map is unsafe to publish.
+    clearBufferedPresentation();
+    syncTracker.markRecovering("buffered_predecessor_lost");
+    worldNeedsReset = true;
+    recordTraceEvent("buffered_predecessor_lost", { seq: frame.seq });
+    status.textContent = "Resyncing buffered world…";
+    return false;
+  }
+  lastPublishedDelayMs = plan.actualDelayMs;
+  lastDisplayedTimeS = plan.targetTimeS;
+  // The mesh, actors and HUD share the primary timestamp. Future entries are static fill only.
+  scene.updateWorldFrame(frame.meta, null, frame.meshCm, frame.colorCanvas, {
+    fillEntries: plan.fillEntries,
+    repeatPrimary,
+  });
+  return true;
+}
+
 function clearTransientBuffers() {
   inFlightColor.width = inFlightColor.height = 0;
   scene?.releaseTransientBuffers?.();
@@ -255,7 +277,7 @@ function isWorldMode() {
 function updateFidelityNote() {
   const mode = $("#style").value;
   if (mode === "world") {
-    const diffOn = $("#diffusion-bev")?.checked && diffusionInfo.loaded;
+    const diffOn = timingMode === "live" && $("#diffusion-bev")?.checked && diffusionInfo.loaded;
     $("#fidelity").textContent = diffOn
       ? "Observed road and carved 3D surfels stay exact. Wan2.1-VACE diffusion fills unseen shoulders; 3D vehicles and rollouts are tracked estimates."
       : "Rolling static world from observed pixels (free-space carved). 3D vehicle models and ego path are tracked estimates.";
@@ -274,7 +296,10 @@ function updateDiffusionControls() {
   const el = $("#diffusion-status");
   const btn = $("#diffuse-view");
   const chk = $("#diffusion-bev");
-  if (chk) chk.disabled = !worldFull || !diffusionInfo.available;
+  if (chk) {
+    chk.disabled = !worldFull || !diffusionInfo.available || timingMode === "buffered";
+    chk.title = timingMode === "buffered" ? "The generated road overlay follows the latest Live map." : "";
+  }
   if (btn) {
     btn.disabled = !active || !isWorldMode() || !diffusionInfo.available || diffViewBusy;
     btn.textContent = diffViewBusy ? "Diffusing…" : "Diffuse view";
@@ -326,7 +351,7 @@ function closeDiffusionView() {
 }
 
 async function fetchBevDiffusion() {
-  if (fetchingBevDiff || !activeSessionId) return;
+  if (timingMode !== "live" || fetchingBevDiff || !activeSessionId) return;
   const snap = syncTracker.snapshot();
   if (snap.appliedGeneration === null) return;
   fetchingBevDiff = true;
@@ -345,7 +370,7 @@ async function fetchBevDiffusion() {
     if (!rawMeta) return;
     const meta = JSON.parse(rawMeta);
     const bytes = new Uint8Array(await res.arrayBuffer());
-    if (current !== generation || document.hidden) return;
+    if (current !== generation || document.hidden || timingMode !== "live") return;
     const check = syncTracker.evaluateOverlayReply(meta);
     if (!check.ok) {
       recordTraceEvent("bev_overlay_rejected", { reason: check.reason, metaGeneration: meta.generation });
@@ -411,7 +436,9 @@ async function runDiffuseView() {
   diffAbort = controller;
   const timer = setTimeout(() => controller.abort("timeout"), 120000);
   try {
-    const refCanvasSource = acceptedColor.width > 0 && acceptedColor.height > 0 ? acceptedColor : small;
+    const displayed = bufferedTimeline.displayed();
+    const refCanvasSource =
+      displayed?.colorCanvas ?? (acceptedColor.width > 0 && acceptedColor.height > 0 ? acceptedColor : small);
     const pair = await scene.captureObservedPair(512, 320, refCanvasSource);
     if (!pair || !pair.sceneBlob || !pair.maskBlob) throw Error("No 3D world frame available to diffuse.");
     if (current !== generation || document.hidden || controller.signal.aborted) return null;
@@ -419,12 +446,12 @@ async function runDiffuseView() {
     const captureStamp = {
       sessionId: syncSnap.sessionId,
       generation: syncSnap.appliedGeneration,
-      worldSeq: syncSnap.appliedSeq,
+      worldSeq: displayed?.seq ?? syncSnap.appliedSeq,
       sourceId: syncSnap.sourceId,
       cameraId: syncSnap.cameraId,
       calibrationRev: syncSnap.calibrationRev,
-      mediaTimeS: syncSnap.appliedMediaTimeS ?? 0,
-      targetTimeS: syncSnap.appliedTargetTimeS ?? 0,
+      mediaTimeS: displayed?.mediaTimeS ?? syncSnap.appliedMediaTimeS ?? 0,
+      targetTimeS: displayed?.mediaTimeS ?? syncSnap.appliedTargetTimeS ?? 0,
       viewRev: pair.stamp.viewRev,
       rolloutS: pair.stamp.rolloutS,
       viewport: pair.stamp.viewport,
@@ -478,7 +505,7 @@ async function runDiffuseView() {
     const meta = JSON.parse(res.headers.get("X-Diffusion") || "{}");
     const jpg = await res.blob();
     if (current !== generation || document.hidden || controller.signal.aborted) return null;
-    const verdict = syncTracker.evaluateOverlayReply(meta, captureStamp);
+    const verdict = syncTracker.evaluateOverlayReply(meta, captureStamp, bufferedTimeline.displayed()?.seq);
     if (!verdict.ok) {
       recordTraceEvent("view_overlay_rejected", { reason: verdict.reason, captureStamp, meta });
       status.textContent = "Discarded stale diffused view (scene changed)";
@@ -869,7 +896,10 @@ async function processFrame(time, frameMeta = null) {
       const syncSnap = syncTracker.snapshot();
       const resetFlag = worldNeedsReset || syncSnap.appliedGeneration === null;
       const wantBevDiff =
-        $("#style").value === "world" && Boolean($("#diffusion-bev")?.checked) && Boolean(diffusionInfo.loaded);
+        timingMode === "live" &&
+        $("#style").value === "world" &&
+        Boolean($("#diffusion-bev")?.checked) &&
+        Boolean(diffusionInfo.loaded);
       const safeMediaTime = Math.max(0, time);
       const requestedTargetTime = timingMode === "buffered" ? Math.max(0, safeMediaTime - 0.5) : safeMediaTime;
       const query = new URLSearchParams({
@@ -1002,6 +1032,7 @@ async function processFrame(time, frameMeta = null) {
         invalidateOverlays(`world_reset_${meta.reset_reason}`);
       }
 
+      let displayedMeta = meta;
       let displayTargetTimeS = meta.media_time_s;
       let displayedAgeMs = Number((Math.max(0, video.currentTime - meta.media_time_s) * 1000).toFixed(2));
       let bufferedFillCount = 0;
@@ -1010,7 +1041,6 @@ async function processFrame(time, frameMeta = null) {
 
       if (meshCm && timingMode === "buffered") {
         const snapColor = snapshotBufferedColor(acceptedColor);
-        const meshCopy = new Uint16Array(meshCm);
         bufferedTimeline.push({
           generation: meta.generation,
           seq: meta.seq,
@@ -1018,26 +1048,24 @@ async function processFrame(time, frameMeta = null) {
           receivedMs: bodyMs,
           meta,
           meshMeta: meta.mesh,
-          meshCm: meshCopy,
+          delta,
+          meshCm,
           colorCanvas: snapColor.canvas,
           ego: meta.ego,
           actors: meta.actors,
-          byteSize: snapColor.bytes + meshCopy.byteLength,
+          // Delta and mesh normally share the same immutable DCW3 packet.
+          byteSize: snapColor.bytes + bytes.byteLength + (meshCm.buffer === bytes ? 0 : meshCm.byteLength),
         });
-        const plan = bufferedTimeline.select(performance.now(), video.currentTime, "buffered");
+        // Present the actual primary time, including when the ideal playhead falls between frames.
+        const plan = bufferedTimeline.select(performance.now(), video.currentTime, "buffered", false);
         if (plan) {
           displayTargetTimeS = plan.targetTimeS;
           displayedAgeMs = plan.actualDelayMs;
           bufferedFillCount = plan.fillEntries.length;
           deadlineMissed = plan.deadlineMissed;
           droppedOptional = plan.droppedOptional;
-          lastPublishedDelayMs = plan.actualDelayMs;
-          lastDisplayedTimeS = plan.targetTimeS;
-          scene.updateWorldFrame(plan.primary.meta, delta, plan.primary.meshCm, plan.primary.colorCanvas, {
-            fillEntries: plan.fillEntries,
-            refinedEgo: plan.refinedEgo,
-            refinedActors: plan.refinedActors,
-          });
+          if (!presentPlan(plan)) return;
+          displayedMeta = plan.primary.meta;
           if (pipBuffered && pipBufferedCtx) {
             const pc = plan.primary.colorCanvas;
             if (pipBuffered.width !== pc.width || pipBuffered.height !== pc.height) {
@@ -1062,7 +1090,7 @@ async function processFrame(time, frameMeta = null) {
         scene.updateWorld(meta, delta);
       }
       syncTracker.commitFrame(meta);
-      showTelemetry(meta);
+      showTelemetry(displayedMeta);
       const appliedMs = performance.now();
       const videoAtApply = video.currentTime;
       const histStats = scene.getHistoryStats();
@@ -1075,6 +1103,9 @@ async function processFrame(time, frameMeta = null) {
         baseSeq: meta.base_seq,
         sourceId: meta.source_id,
         sourceFrameId: meta.source_frame_id,
+        displayedSeq: displayedMeta.seq,
+        displayedSourceFrameId: displayedMeta.source_frame_id,
+        displayedSceneType: displayedMeta.ego.scene_type ?? null,
         calibrationRev: meta.calibration_rev,
         timingMode,
         sceneType: meta.ego.scene_type ?? "street",
@@ -1113,11 +1144,15 @@ async function processFrame(time, frameMeta = null) {
         stretchFraction: histStats.stretchFraction,
         cameraRequestedHeightM: camReport.requestedHeightM,
         cameraAchievedHeightM: camReport.achievedHeightM,
+        cameraOffsetOrigin: camReport.offsetOrigin,
+        cameraEgoBackM: camReport.egoBackM,
+        cameraEgoRiseM: camReport.egoRiseM,
+        cameraEgoRightM: camReport.egoRightM,
         packetFormat: format,
         packetBytes: bytes.byteLength,
-        meshBytes: meta.mesh.byte_length,
-        meshGeneration: meta.generation,
-        meshSeq: meta.seq,
+        meshBytes: displayedMeta.mesh.byte_length,
+        meshGeneration: displayedMeta.generation,
+        meshSeq: displayedMeta.seq,
         inferenceMs: meta.stats.inference_ms,
         stagesMs: {
           depth: meta.stats.depth_ms,
@@ -1422,9 +1457,16 @@ function setTimingMode(nextMode) {
   document
     .querySelectorAll("[data-timing]")
     .forEach((b) => b.setAttribute("aria-pressed", b.dataset.timing === timingMode));
+  invalidateOverlays("timing_mode_changed");
   if (timingMode === "live") {
+    const latest = bufferedTimeline.select(performance.now(), video.currentTime, "live");
+    if (latest && presentPlan(latest)) showTelemetry(latest.primary.meta);
     clearBufferedPresentation();
+  } else {
+    scene.clearDiffusionBev();
+    appliedBevDiffSeq = 0;
   }
+  updateDiffusionControls();
   recordTraceEvent("timing_mode_changed", { timingMode });
   updateFidelityNote();
 }
@@ -1526,7 +1568,7 @@ window.__liveDiffusion = {
   getStatus: () => diffusionInfo,
   diffuseView: runDiffuseView,
   triggerBev: async (steps = 6) => {
-    if (!activeSessionId) return false;
+    if (!activeSessionId || timingMode !== "live") return false;
     const r = await fetch(`/world/diffusion/bev?steps=${steps}&session_id=${encodeURIComponent(activeSessionId)}`, {
       method: "POST",
       headers: { "X-World-Session": activeSessionId },

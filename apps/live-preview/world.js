@@ -1519,12 +1519,11 @@ export function createWorldLayer({
 
   function updateLiveMesh(meshMeta, cm, colorSource, frameMeta = null, bufferedFillEntries = null) {
     if (meshMeta?.scene_type) currentSceneType = meshMeta.scene_type;
-    if (photoRing.update(meshMeta, cm, colorSource, frameMeta)) {
-      if (bufferedFillEntries !== null) {
-        photoRing.setBufferedFillEntries(bufferedFillEntries, meshMeta.c2w, cm, meshMeta);
-      }
-      syncStructureVisibility();
+    const hasMesh = photoRing.update(meshMeta, cm, colorSource, frameMeta);
+    if (bufferedFillEntries !== null) {
+      photoRing.setBufferedFillEntries(hasMesh ? bufferedFillEntries : null, meshMeta.c2w, cm, meshMeta);
     }
+    syncStructureVisibility();
   }
 
   function setBufferedFillEntries(entries, primaryC2w, primaryCm, primaryMeta) {

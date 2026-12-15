@@ -322,8 +322,12 @@ test("createWorldSyncTracker guards stale replies, repeated seq=0 resets, missin
     rollout_s: 0,
   };
   assert.equal(sync.evaluateOverlayReply(overlayMeta, stamp).ok, true);
+  assert.equal(sync.evaluateOverlayReply(overlayMeta, stamp, 1).reason, "overlay_world_advanced");
+  sync.commitFrame({ ...cut, seq: 1, base_seq: 0, reset: false, reset_reason: null });
+  assert.equal(sync.evaluateOverlayReply(overlayMeta, stamp).reason, "overlay_world_advanced");
+  assert.equal(sync.evaluateOverlayReply(overlayMeta, stamp, 0).ok, true);
   sync.bumpViewRev();
-  assert.equal(sync.evaluateOverlayReply(overlayMeta, stamp).reason, "overlay_view_changed");
+  assert.equal(sync.evaluateOverlayReply(overlayMeta, stamp, 0).reason, "overlay_view_changed");
   assert.equal(
     sync.evaluateOverlayReply({ ...overlayMeta, kind: "bev", generation: 2 }).reason,
     "overlay_generation_changed",
