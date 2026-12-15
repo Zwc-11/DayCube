@@ -1,0 +1,168 @@
+{
+  "torch": "2.9.1+cu128",
+  "cache": "cycle-d-v1",
+  "visits": {
+    "nov27_concourse": {
+      "synthetic": false,
+      "split": "test_real",
+      "cache_sha256": "abed07b61682730c89fc36c7b86db2a17d38ae81316f114e3a96e361195c428c",
+      "past": {
+        "frames": 42,
+        "pixels": 2064384,
+        "covered_pct": 79.2026,
+        "covered_mae": 25.1352,
+        "hole_anchor_mae": 37.1472,
+        "full_anchor_mae": 27.6334,
+        "perfect_holes_full_mae": 19.9077,
+        "covered_error_share_pct": 72.0423,
+        "nearest_copy_on_covered_mae": null
+      },
+      "fill": {
+        "frames": 42,
+        "pixels": 2064384,
+        "covered_pct": 94.5868,
+        "covered_mae": 24.5725,
+        "hole_anchor_mae": 34.0334,
+        "full_anchor_mae": 25.0846,
+        "perfect_holes_full_mae": 23.2423,
+        "covered_error_share_pct": 92.6556,
+        "nearest_copy_on_covered_mae": 42.5437
+      }
+    },
+    "vlog_mixed": {
+      "synthetic": false,
+      "split": "test_real",
+      "cache_sha256": "dda127cd587bf153f5c41fe87bb49b286db869d19caa6341bcaed359d6f442ef",
+      "past": {
+        "frames": 87,
+        "pixels": 3207168,
+        "covered_pct": 92.4151,
+        "covered_mae": 23.3824,
+        "hole_anchor_mae": 35.3355,
+        "full_anchor_mae": 24.289,
+        "perfect_holes_full_mae": 21.6089,
+        "covered_error_share_pct": 88.9656,
+        "nearest_copy_on_covered_mae": null
+      },
+      "fill": {
+        "frames": 87,
+        "pixels": 3207168,
+        "covered_pct": 97.6931,
+        "covered_mae": 23.591,
+        "hole_anchor_mae": 38.4349,
+        "full_anchor_mae": 23.9335,
+        "perfect_holes_full_mae": 23.0468,
+        "covered_error_share_pct": 96.2954,
+        "nearest_copy_on_covered_mae": 29.2321
+      }
+    },
+    "sim_town_behind_gt": {
+      "synthetic": true,
+      "split": "test_synthetic",
+      "cache_sha256": "26a39fa7caa369697258f464b5f1d86eea99e32ac6914a474cb6532b4de00bfe",
+      "past": {
+        "frames": 38,
+        "pixels": 1838592,
+        "covered_pct": 39.1428,
+        "covered_mae": 10.3758,
+        "hole_anchor_mae": 33.8416,
+        "full_anchor_mae": 24.6564,
+        "perfect_holes_full_mae": 4.0614,
+        "covered_error_share_pct": 16.4718,
+        "nearest_copy_on_covered_mae": null
+      },
+      "fill": {
+        "frames": 38,
+        "pixels": 1838592,
+        "covered_pct": 40.2355,
+        "covered_mae": 10.6122,
+        "hole_anchor_mae": 33.6177,
+        "full_anchor_mae": 24.3614,
+        "perfect_holes_full_mae": 4.2699,
+        "covered_error_share_pct": 17.5273,
+        "nearest_copy_on_covered_mae": 39.8003
+      }
+    },
+    "sim_town_behind_dav2": {
+      "synthetic": true,
+      "split": "test_synthetic",
+      "cache_sha256": "01a82345ee4d9aa9327835aaf1c5ea0816772f621d054c2383dbe7b10ac7d8a6",
+      "past": {
+        "frames": 38,
+        "pixels": 1838592,
+        "covered_pct": 41.3686,
+        "covered_mae": 12.9076,
+        "hole_anchor_mae": 33.9647,
+        "full_anchor_mae": 25.2537,
+        "perfect_holes_full_mae": 5.3397,
+        "covered_error_share_pct": 21.1443,
+        "nearest_copy_on_covered_mae": null
+      },
+      "fill": {
+        "frames": 38,
+        "pixels": 1838592,
+        "covered_pct": 42.6155,
+        "covered_mae": 13.2584,
+        "hole_anchor_mae": 33.7162,
+        "full_anchor_mae": 24.998,
+        "perfect_holes_full_mae": 5.6501,
+        "covered_error_share_pct": 22.6023,
+        "nearest_copy_on_covered_mae": 40.0504
+      }
+    },
+    "sim_town_above_gt": {
+      "synthetic": true,
+      "split": "test_synthetic",
+      "cache_sha256": "1ab65989bfb970323a3756a68e4c3f082d2fd20ca77fa872230dcc0d76b5314e",
+      "past": {
+        "frames": 38,
+        "pixels": 1838592,
+        "covered_pct": 25.2061,
+        "covered_mae": 6.0903,
+        "hole_anchor_mae": 29.6919,
+        "full_anchor_mae": 23.7428,
+        "perfect_holes_full_mae": 1.5351,
+        "covered_error_share_pct": 6.4656,
+        "nearest_copy_on_covered_mae": null
+      },
+      "fill": {
+        "frames": 38,
+        "pixels": 1838592,
+        "covered_pct": 25.5294,
+        "covered_mae": 6.0957,
+        "hole_anchor_mae": 29.5327,
+        "full_anchor_mae": 23.5494,
+        "perfect_holes_full_mae": 1.5562,
+        "covered_error_share_pct": 6.6083,
+        "nearest_copy_on_covered_mae": 47.031
+      }
+    },
+    "sim_town_above_dav2": {
+      "synthetic": true,
+      "split": "test_synthetic",
+      "cache_sha256": "23e9eb5dc50fbf274a8ab248696ab4792886b4869dab767c2ae3c8437440e926",
+      "past": {
+        "frames": 38,
+        "pixels": 1838592,
+        "covered_pct": 25.2795,
+        "covered_mae": 9.0638,
+        "hole_anchor_mae": 29.7761,
+        "full_anchor_mae": 24.5401,
+        "perfect_holes_full_mae": 2.2913,
+        "covered_error_share_pct": 9.3368,
+        "nearest_copy_on_covered_mae": null
+      },
+      "fill": {
+        "frames": 38,
+        "pixels": 1838592,
+        "covered_pct": 25.6104,
+        "covered_mae": 9.1104,
+        "hole_anchor_mae": 29.6081,
+        "full_anchor_mae": 24.3585,
+        "perfect_holes_full_mae": 2.3332,
+        "covered_error_share_pct": 9.5785,
+        "nearest_copy_on_covered_mae": 47.0944
+      }
+    }
+  }
+}
