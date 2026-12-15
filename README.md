@@ -94,6 +94,9 @@ client and converts the API's seconds-since-midnight into the renderer's decimal
 - Live street preview from an iPhone virtual camera or a video file. The Windows PC estimates depth
   and road objects and renders a movable viewpoint. Run `live-preview.cmd`.
   See [setup, measured rates and the LiDAR replay](docs/live-preview.md).
+  The [world model audit](docs/world-model-audit.md) explains why replay and elevated
+  views fail differently. The [architecture and Gemini Neon handoff](docs/gemini-neon-world-architecture.md)
+  describes the next experiment.
 - Speech in recordings: transcripts with word times (Qwen3-ASR and its aligner), who spoke
   (CAM++), emotion per turn (emotion2vec+), laughter and music (SenseVoice) and filler words, in
   English and Mandarin, on the GPU. See [speech](docs/speech.md).

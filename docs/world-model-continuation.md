@@ -1,5 +1,7 @@
 # DAYCUBE Live World — where to resume
 
+**15 December 2026 update.** Start with the [branch audit and measured failure modes](world-model-audit.md) and the [architecture and Gemini Neon handoff](gemini-neon-world-architecture.md). The branch references and milestones below describe the earlier December 12 starting point.
+
 **First priority · finish the single-camera world view on the RTX 5070.** A person should be able to replay a walk from a camera just behind and above them. When the camera turns, a railing should remain attached to the street and a pedestrian should appear once, where they were at the displayed time. When there is no reliable view of a surface, the viewer should be able to show that gap. TakeOne, virtual camera crews and director preferences come later.
 
 This is a continuation of DAYCUBE's December 12 work. “FSD V15” refers to the visual goal and the name in the project's commit history. The milestones below apply to DAYCUBE. They make no claim about Tesla's implementation or performance.

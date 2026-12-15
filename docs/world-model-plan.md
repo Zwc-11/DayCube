@@ -1,5 +1,7 @@
 # A low-latency world model for DAYCUBE
 
+**15 December 2026 update.** Read the [results of cycles A–E](world-model-audit.md) and the [revised architecture and Gemini Neon handoff](gemini-neon-world-architecture.md) before using this earlier plan.
+
 Engineering plan · December 12, 2026 · one RTX 5070 with 12 GB · single camera first
 
 **Start with a half-second buffer and a renderer that can leave a hole.** Draw from the
