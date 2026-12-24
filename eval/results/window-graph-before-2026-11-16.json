@@ -1,0 +1,120 @@
+{
+  "revision": "e535c29c3e1588635b97b137d8e33bce9b59dd7f",
+  "source_hashes": {
+    "apps/viewer/src/components/knowledge/GraphCanvas.tsx": "1fb284c60e10938501c86abb0ee00e9e3676ce2941d413b728ba45ea1935fe2c",
+    "apps/viewer/src/lib/noteGraph.ts": "7906027dac6101710c57307a7b4946cb306e1855104080d85ca672f942eb21cd",
+    "apps/viewer/src/lib/graphLabels.ts": "5da302b572a569ad8cbc492d5c61c008f2441941c55140225ad53ed177e5db53",
+    "apps/viewer/src/lib/graphSim.ts": "f471de177efb768d0a251b78fe58080dbe1d8dc5aefebfbc643fdcaac5e35007",
+    "apps/viewer/e2e/fixtures/graph-profile.tsx": "d3087224d2428db49bdc10a0e7576fb03282cac34d4403911c897a9e2483c5d8",
+    "apps/viewer/e2e/fixtures/graph-profile.html": "faea2fa7c3d46283bac823a6e47e29024bb8741a6d554fde73443785b9eb83f6",
+    "apps/viewer/src/styles/app.css": "1aced6c6d40dc505b3408fd5218725000f7036bdb06992b3f9a5c26db920ed76",
+    "apps/viewer/vite.config.ts": "712742eaa6f910f28343023833ef05ff054a5b4b25fa6ccb34bc3c355eaef09f",
+    "package-lock.json": "1ee9e3cb7eabb2d79c291240637f26363bee8b99e642c4f1ea9109c87d69f4a2",
+    "eval/benchmark_graph_draw.mjs": "10f3684744dc9bd1cc49b01809ab16b3ce847ddfec7d19d3e1c498b1fba0de8d"
+  },
+  "environment": {
+    "platform": "win32",
+    "cpu": "AMD Ryzen 7 9800X3D 8-Core Processor           ",
+    "node": "v24.11.1",
+    "browser": "156.0.8078.4",
+    "gpu": [
+      {
+        "vendorString": "Google Inc. (Google)",
+        "deviceString": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver-5.0.0)"
+      }
+    ]
+  },
+  "workload": {
+    "nodes": 1800,
+    "repeats": 31,
+    "warmups": 5,
+    "viewport": [
+      1600,
+      1000
+    ],
+    "device_scale": 1
+  },
+  "operations": {
+    "selection": {
+      "draw_ms": [
+        0.5,
+        0.5,
+        0.8000000002793968,
+        0.40000000037252903,
+        0.8999999999068677,
+        0.5,
+        0.8000000002793968,
+        0.39999999990686774,
+        0.5,
+        0.5,
+        0.5,
+        0.5,
+        0.7999999998137355,
+        0.7000000001862645,
+        0.599999999627471,
+        0.39999999990686774,
+        0.6999999997206032,
+        0.7999999998137355,
+        0.40000000037252903,
+        0.7000000001862645,
+        0.8000000002793968,
+        0.6000000000931323,
+        0.599999999627471,
+        0.39999999990686774,
+        0.7000000001862645,
+        0.5,
+        0.6000000000931323,
+        0.5,
+        0.5,
+        0.6000000000931323,
+        0.39999999990686774
+      ],
+      "median_ms": 0.5,
+      "p95_ms": 0.8000000002793968,
+      "sampled_allocated_bytes": 8245156,
+      "sha256": "723bfc7490ba42ce827d60141af8978ca128d4456f5d2b687b5b28dc351f567b",
+      "idle_draws": 0
+    },
+    "broad_search": {
+      "draw_ms": [
+        1.3999999999068677,
+        1.6000000000931323,
+        1.3999999999068677,
+        1.6999999997206032,
+        1.6999999997206032,
+        1.2999999998137355,
+        1.6000000000931323,
+        1.3999999999068677,
+        1.2999999998137355,
+        1.1999999997206032,
+        1.6000000000931323,
+        1.900000000372529,
+        1.7999999998137355,
+        1.5,
+        1.2000000001862645,
+        1.400000000372529,
+        1.6999999997206032,
+        1.5,
+        1.3000000002793968,
+        1.6000000000931323,
+        1.6000000000931323,
+        1.7000000001862645,
+        1.2000000001862645,
+        1.5,
+        1.5,
+        1.1000000000931323,
+        1.1999999997206032,
+        1.1000000000931323,
+        1.3000000002793968,
+        1,
+        1.5
+      ],
+      "median_ms": 1.5,
+      "p95_ms": 1.7999999998137355,
+      "sampled_allocated_bytes": 11640552,
+      "sha256": "d7fb123a818f9332335606c7354fdaab0dd8cebbf948892b9d4eb20a548657d4",
+      "idle_draws": 0
+    }
+  },
+  "limits": "Development build, synthetic graph with deterministic saved positions, one headless Chromium run. Redraw callback durations exclude React and waiting for animation frames. Allocation sampling covers the whole page and is statistical. Pixel hashes and idle stopping are checked. No HTTP, user data or inference."
+}

@@ -68,6 +68,11 @@ A whole background round for a day (index, notes, timeline, review, episodes) co
 of one core every ten minutes on those days; the review is the largest part (0.4 to 1.7 s, a
 third of it two `git` calls for the day's commits).
 
+A search while capture writes does not wait for it to stop: the index takes each log up to the size it had when the update began, and leaves
+the rest for the next one ([search](search.md)). A log line that changes no searchable unit (most are geometry) moves the day's stamp and
+rewrites no row. On the synthetic capture of the [November 16 window pass](window-performance-2026-11-16.md), measured on the branch it was
+made on, that took the search after such an append from 145 to 62 ms.
+
 ## A video's frames
 
 A 90.6 s phone video (1080×1920, 30 frames a second, a keyframe every 2.8 s), two CPU cores.

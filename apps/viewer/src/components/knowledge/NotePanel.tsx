@@ -80,7 +80,7 @@ const LinkList: React.FC<{
   );
 };
 
-export const NotePanel: React.FC<NotePanelProps> = ({ path, highlight, dailies, recordedDays, placesDays, kindOf, onOpen, onOpenDay3d, onClose }) => {
+export const NotePanel = React.memo(function NotePanel({ path, highlight, dailies, recordedDays, placesDays, kindOf, onOpen, onOpenDay3d, onClose }: NotePanelProps) {
   const [note, setNote] = useState<Note | null | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   // Bumped when the day's review or labels change: the daily note is written again with them.
@@ -93,12 +93,12 @@ export const NotePanel: React.FC<NotePanelProps> = ({ path, highlight, dailies, 
 
   useEffect(() => {
     let live = true;
+    const controller = new AbortController();
     // The note before stays on screen until this one arrives (dimmed if that takes a moment).
     setLoading(true);
     const load = async () => {
-      // A daily note is brought up to date with the day's records before it is read.
-      if (recorded) await backendBridge.dayNotes(day);
-      const loaded = await backendBridge.note(path);
+      // Refresh and read in one request; the full day graph is not consumed by this panel.
+      const loaded = await backendBridge.note(path, recorded ? day : null, controller.signal);
       if (!live) return;
       setNote(loaded);
       setLoading(false);
@@ -108,6 +108,7 @@ export const NotePanel: React.FC<NotePanelProps> = ({ path, highlight, dailies, 
       day === localToday() ? window.setInterval(() => document.visibilityState === 'visible' && load(), 60_000) : 0;
     return () => {
       live = false;
+      controller.abort();
       window.clearInterval(timer);
     };
   }, [path, day, recorded, version]);
@@ -138,6 +139,12 @@ export const NotePanel: React.FC<NotePanelProps> = ({ path, highlight, dailies, 
     [note]
   );
   const backlinks = useMemo(() => (note?.backlinks ?? []).map((b) => ({ path: b.path, label: b.title })), [note]);
+  // Search input belongs to the parent page. Reuse the note subtree while its actual inputs
+  // are unchanged, so typing does not tokenize/reconcile thousands of recorded lines again.
+  const content = useMemo(
+    () => renderBlocks(blocks, { resolve: (target) => links.get(target), onOpen: (p) => onOpen(p), highlight }, hitRef),
+    [blocks, links, onOpen, highlight]
+  );
 
   const at = day ? dailies.indexOf(path) : -1;
   const prev = at > 0 ? dailies[at - 1] : null;
@@ -209,7 +216,7 @@ export const NotePanel: React.FC<NotePanelProps> = ({ path, highlight, dailies, 
             </div>
             {day && recorded && <DayReview date={day} variant="note" onChanged={reload} />}
             <div className="md">
-              {renderBlocks(blocks, { resolve: (target) => links.get(target), onOpen: (p) => onOpen(p), highlight }, hitRef)}
+              {content}
             </div>
             <div className="np__linked" aria-label="Links">
               <LinkList title="Linked from" items={backlinks} empty="No notes link here." kindOf={kindOf} onOpen={onOpen} />
@@ -220,4 +227,4 @@ export const NotePanel: React.FC<NotePanelProps> = ({ path, highlight, dailies, 
       </div>
     </aside>
   );
-};
+});

@@ -8,6 +8,7 @@ A day's notes are written on first read and again whenever the day's records cha
 from __future__ import annotations
 
 import threading
+from contextlib import suppress
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -49,19 +50,31 @@ class DayNotes:
         """Every recorded day with its daily note, for the vault's graph: a day never written
         is written now. A day already written is refreshed when it is opened (``ensure``), and the
         capture receiver keeps today's current, so the graph does not rewrite every day."""
-        self.store.ensure(quick=True)
+        # The graph is the notes' links, not the days' units: loading it does not index a day that capture is writing.
+        self.store.sync_notes()
         with self.store.connect() as db:
-            missing = db.execute(
-                "SELECT day, stamp FROM days WHERE 'day ' || day NOT IN "
-                "(SELECT identity FROM notes WHERE identity IS NOT NULL) ORDER BY day"
-            ).fetchall()
+            identities = {row[0] for row in db.execute("SELECT identity FROM notes WHERE identity IS NOT NULL")}
+        missing = [day for day in self.store.days() if f"day {day}" not in identities]
         if missing:
             with self._lock:
                 writer = Notes(self.store)  # one writer: the folder's note paths are read once
-                for day, stamp in missing:
+                for day in missing:
+                    self.store.ensure([day])
+                    with self.store.connect() as db:  # before writing: a record that arrives meanwhile writes it again
+                        stamp = db.execute("SELECT stamp FROM days WHERE day = ?", (day,)).fetchone()[0]
                     writer.write_day(day)
                     self._written.put_metadata(day, stamp)
-        self.store.sync_notes()
+            self.store.sync_notes()
+
+    def read(self, relative: str, day: str | None = None) -> Record:
+        """One note. ``day``: the recorded day whose daily note it is, brought up to date first, without the rest of ``view``."""
+        if day is not None:
+            with suppress(FileNotFoundError):  # nothing recorded that day any more: the note is read as it is
+                self.ensure(day)
+        note = read_note(self.store, relative)
+        if day is not None and note["identity"] != f"day {day}":
+            raise ValueError("The note does not belong to the requested day")
+        return note
 
     def view(self, day: str) -> Record:
         """The day's knowledge base: its daily note, the notes it links to, the notes that link to

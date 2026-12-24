@@ -122,3 +122,22 @@ on the small test track: a median frame of 46.2 ms with it and 28.9 ms without. 
 - What nothing filmed stays open: beside somebody near the lens there is a gap the shape of what they hid, filled by the memory layer or the soft backdrop behind it, and a person cut by the picture's edge is cut there.
 - A person is flat. From more than a step aside that shows.
 - What moves but is not in the scan's mask is not a piece, and can still tear.
+
+## The experiment before it
+
+A replay of a prepared scan was made first on the world branch (November and December 2026, `git show c7ac624:docs/scan-replay.md`): at most 80 photographs a scan, from the keyframes alone, made by hand with
+`daycube replay`. The votes above, their tolerances and the two-sided drawing are its. This replay took its place, so that there is one, and its code is in the history alone (`splat/replay.py`, `ReplayView.tsx`,
+`lib/replayPolicy.ts` and `eval/benchmark_scan_replay.py` at `c7ac624`).
+
+It measured, on one real walk of 58 photographs in 23.5 s: 12 of them left out and drawn from the other 46, medians, missing pixels black, 432 x 576:
+
+| Method | Covered | Mean absolute error, of 255 | PSNR |
+| --- | --- | --- | --- |
+| The photograph nearest in time, copied | 100 % | 40.4 | 12.63 dB |
+| The same, reprojected | 73.4 % | 43.8 | 11.49 dB |
+| That replay | 89.3 % | 32.5 | 13.27 dB |
+
+Those pictures lie farther from their neighbours than this page's (0.4 s and not 0.1), so the two tables cannot be compared.
+
+Two things it had and this one does not: a camera that rose only as far as the depth held (1.4 cm in the median on that walk, 24 cm at most; the stands Behind and Above are fixed instead), and a drawing from the
+photographs before the time alone, or with half a second after it, to try what a live view could show. The live world has the second for itself ([live-preview](live-preview.md), **Buffered**).

@@ -1,10 +1,12 @@
 """A day's knowledge base as the viewer reads it: days with only computer capture, the day's
 notes with links and backlinks, one note, and search as you type."""
 
+import pytest
 from conftest import CAPTURE_DAY, DAY, capture_session
 from fastapi.testclient import TestClient
 from ingest.api import create_app
 from ingest.config import Settings
+from ingest.store import LifeStore
 from ingest.vault import Vault
 
 
@@ -76,6 +78,40 @@ def test_new_capture_refreshes_the_days_notes_on_the_next_read(vault: Vault) -> 
         client.get(f"/day/{CAPTURE_DAY}/notes")
         daily = client.get("/note", params={"path": "Daily/2026-10-22.md"}).json()["markdown"]
         assert "“cuckoo hashing”" in daily
+
+
+def test_reading_a_daily_note_refreshes_it_without_building_a_day_view(
+    vault: Vault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture_session(vault)
+    with client_for(vault) as client:
+        client.get("/notes/graph")
+        vault.append_lines(vault.root / "capture" / CAPTURE_DAY / "browser.jsonl", [{"id": "new-search", "kind": "search",
+                           "t": f"{CAPTURE_DAY}T12:00:00-04:00", "query": "cobalt", "engine": "test"}])  # fmt: skip
+
+        def unused_graph(*args: object, **kwargs: object) -> None:
+            raise AssertionError("reading one note must not build the day's graph")
+
+        monkeypatch.setattr(LifeStore, "graph", unused_graph)
+        response = client.get("/note", params={"path": f"Daily/{CAPTURE_DAY}.md", "date": CAPTURE_DAY})
+        assert response.status_code == 200 and "cobalt" in response.json()["markdown"]
+        assert client.get("/note", params={"path": f"Daily/{CAPTURE_DAY}.md", "date": DAY}).status_code == 400
+
+
+def test_loading_an_existing_note_graph_does_not_reindex_live_capture(
+    vault: Vault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture_session(vault)
+    with client_for(vault) as client:
+        response = client.get("/notes/graph")
+        assert response.status_code == 200
+        vault.append_lines(vault.root / "capture" / CAPTURE_DAY / "blocks.jsonl", [{"doc": "new", "blocks": []}])
+
+        def unused_update(*args: object, **kwargs: object) -> None:
+            raise AssertionError("an existing graph reads notes without reindexing capture")
+
+        monkeypatch.setattr(LifeStore, "update", unused_update)
+        assert client.get("/notes/graph", headers={"If-None-Match": response.headers["ETag"]}).status_code == 304
 
 
 def test_search_as_you_type_points_each_result_at_its_note(vault: Vault) -> None:

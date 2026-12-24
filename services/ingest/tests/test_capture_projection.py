@@ -39,6 +39,24 @@ def test_sparse_snapshots_inherit_title_and_text_across_midnight(vault: Vault) -
     assert read_capture(vault, DAY).docs == {"document": ("next", "Original")}
 
 
+def test_an_unterminated_projection_tail_is_revisited_after_completion(vault: Vault) -> None:
+    source = path(vault)
+    vault.write_lines(source, [block("First", "Original")])
+    read_capture(vault, DAY)
+    data = json.dumps(block("中文 final"), ensure_ascii=False).encode()
+    cut = data.index("中".encode()) + 1
+    with source.open("ab") as stream:
+        stream.write(data[:cut])
+    assert read_capture(vault, DAY).texts[("document", "p")][1] == "First"
+    with source.open("ab") as stream:
+        stream.write(data[cut:])
+    # A valid tail without a newline is still readable, but cannot be cached as an append prefix.
+    assert read_capture(vault, DAY).texts[("document", "p")][1] == "中文 final"
+    with source.open("ab") as stream:
+        stream.write(b"\n")
+    assert read_capture(vault, DAY) == read_capture(Vault(vault.root), DAY)
+
+
 def test_unchanged_files_are_not_reparsed_and_results_do_not_share_maps(
     vault: Vault, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -181,3 +199,34 @@ def test_only_the_blocks_a_day_names_are_kept_and_other_documents_are_not_parsed
         ("document", "p"): ("p", "Looked at"),
         ("document", "q"): ("p", "Not looked at"),
     }
+
+
+@pytest.mark.parametrize("change", ["replace", "truncate", "edit"])
+def test_a_rewrite_during_projection_cannot_be_cached(
+    vault: Vault, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    source = path(vault)
+    vault.write_lines(source, [block("Before")])
+    original = synthesize._iter_records
+    once = False
+
+    def changing(path: Path, *args: object):
+        nonlocal once
+        yield from original(path, *args)
+        if path == source and not once:
+            once = True
+            if change == "replace":
+                vault.write_lines(source, [block("Newest")])
+            elif change == "truncate":
+                source.write_text(json.dumps(block("After")) + "\n", encoding="utf-8")
+            else:
+                stat = source.stat()
+                with source.open("r+b") as stream:
+                    stream.write(source.read_bytes().replace(b"Before", b"Newest"))
+                os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(synthesize, "_iter_records", changing)
+        assert read_capture(vault, DAY).texts[("document", "p")][1] == "Before"
+    assert vault.capture_texts.get(source) is None
+    assert read_capture(vault, DAY) == read_capture(Vault(vault.root), DAY)

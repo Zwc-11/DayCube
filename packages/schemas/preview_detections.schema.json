@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PreviewDetections",
+  "description": "Road objects inferred in this RGB frame only, ordered by detector confidence.",
+  "type": "array", "maxItems": 16,
+  "items": {"$ref": "#/$defs/StreetDetection"},
+  "$defs": {"StreetDetection": {
+    "title": "StreetDetection",
+    "type": "object", "additionalProperties": false,
+    "required": ["label", "confidence", "box", "depth_m"],
+    "properties": {
+      "label": {"enum": ["person", "bicycle", "car", "motorcycle", "bus", "truck", "traffic light"]},
+      "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+      "box": {"description": "Left, top, right, bottom as fractions of source width and height.", "type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number", "minimum": 0, "maximum": 1}},
+      "depth_m": {"description": "Median inferred depth in the central part of the box, in metres. Null if unavailable.", "type": ["number", "null"], "minimum": 0.1, "maximum": 80}
+    }
+  }}
+}

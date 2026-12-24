@@ -8,7 +8,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import Response
 
 from ..notes.graph import NoteGraph
-from ..notes.read import DayNotes, read_note
+from ..notes.read import DayNotes
 from ..vault import Record
 from .deps import AUTHORIZED, TheStore, conditional, state
 
@@ -31,9 +31,14 @@ def notes_graph(request: Request, note_graph: Annotated[NoteGraph, state("note_g
 
 
 @router.get("/note")
-def note(store: TheStore, path: str = Query(..., max_length=1000)) -> Record:
-    """One note in vault/notes: its Markdown, its links (each with the note it opens) and backlinks."""
-    return read_note(store, path)
+def note(
+    day_notes: Annotated[DayNotes, state("day_notes")],
+    path: str = Query(..., max_length=1000),
+    date: str | None = None,
+) -> Record:
+    """One note in vault/notes: its Markdown, its links (each with the note it opens) and backlinks.
+    ``date``: the recorded day whose daily note it is, brought up to date with the day's records first."""
+    return day_notes.read(path, date)
 
 
 @router.get("/notes")

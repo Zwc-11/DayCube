@@ -10,11 +10,14 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const folder = path.join(root, 'packages/schemas');
 const files = (await readdir(folder)).filter(file => file.endsWith('.schema.json')).sort();
 const schemas = {};
+// The live world's (services/recon/live_preview.py), checked in Python alone: they have types, and no validator in the viewer's bundle.
+const SERVER_ONLY = /^preview_/;
 let types = '// Generated from *.schema.json. Run npm run schemas.\n';
 for (const file of files) {
   const key = file.replace('.schema.json', '');
-  schemas[key] = JSON.parse(await readFile(path.join(folder, file), 'utf8'));
-  types += await compile(schemas[key], schemas[key].title, {
+  const schema = JSON.parse(await readFile(path.join(folder, file), 'utf8'));
+  if (!SERVER_ONLY.test(key)) schemas[key] = schema;
+  types += await compile(schema, schema.title, {
     bannerComment: '', additionalProperties: false, declareExternallyReferenced: true,
   });
 }

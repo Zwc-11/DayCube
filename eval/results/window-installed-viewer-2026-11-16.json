@@ -1,0 +1,43 @@
+{
+  "kind": "frozen-local-api-installed-viewer-check",
+  "browser": "156.0.8078.4",
+  "results": {
+    "original": {
+      "training": 1,
+      "note_dom_sha256": "31b9c6fe9e95a2440f20d4b568d58a34a109534cdab7b24d084f1af380d7ccee",
+      "graph_pixel_sha256": "74ed1cac8f857db98be5bb28a6f179f8470312e85dd2d3747886302be36b208e",
+      "typing_task_samples_ms": [
+        39.842000000000006,
+        41.67399999999999,
+        48.508000000000024,
+        39.868000000000016,
+        38.05400000000003,
+        42.61399999999998,
+        37.05199999999997
+      ],
+      "typing_task_median_ms": 39.868000000000016,
+      "hidden_draws": 1,
+      "resumed_draws": 1,
+      "errors": []
+    },
+    "staged": {
+      "training": 1,
+      "note_dom_sha256": "31b9c6fe9e95a2440f20d4b568d58a34a109534cdab7b24d084f1af380d7ccee",
+      "graph_pixel_sha256": "74ed1cac8f857db98be5bb28a6f179f8470312e85dd2d3747886302be36b208e",
+      "typing_task_samples_ms": [
+        22.953000000000003,
+        21.51,
+        23.024000000000004,
+        18.056,
+        18.376999999999978,
+        17.520000000000007,
+        21.453
+      ],
+      "typing_task_median_ms": 21.453,
+      "hidden_draws": 0,
+      "resumed_draws": 2,
+      "errors": []
+    }
+  },
+  "limits": "Headless Chromium, frozen API responses from current vault, fixed saved graph positions, reduced motion; seven typing samples after two warmups. Not native WebView2 or interactive frame-rate proof. No API POSTs or direct note-file writes. Baseline API GET /day/notes can perform its normal generated-note refresh."
+}

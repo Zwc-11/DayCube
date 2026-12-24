@@ -90,6 +90,11 @@ export interface ApiCallLog {
 /** The middle of a stage in diorama metres: where a visit's measured positions are centred. */
 const STAGE_MIDDLE: [number, number] = [13, 9];
 
+/** Whether this is the desktop app's window, and not a browser on a checkout. */
+export function inDesktopApp(): boolean {
+  return '__DAYCUBE_DESKTOP__' in globalThis;
+}
+
 /** The vault token the desktop app (apps/desktop) sets on its own window before this script runs,
  * so the app needs no pasting in Settings › Vault connection. Empty in a browser. */
 function desktopToken(): string {
@@ -852,8 +857,8 @@ export class BackendBridge {
     );
   }
 
-  note(path: string) {
-    return this.read<Note>(`/api/note?path=${path}`, () => this.client.note(path), (n) => `${n.links.length} links, ${n.backlinks.length} backlinks`);
+  note(path: string, date?: string | null, signal?: AbortSignal) {
+    return this.read<Note>(`/api/note?path=${path}`, () => this.client.note(path, signal, date), (n) => `${n.links.length} links, ${n.backlinks.length} backlinks`);
   }
 
   /** Search as you type. Not logged: one request per keystroke would flood the request log. */

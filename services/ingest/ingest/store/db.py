@@ -27,13 +27,14 @@ from pathlib import Path
 from time import monotonic
 from zoneinfo import ZoneInfo
 
+from ..cache import SegmentedLRU
 from ..capture import capture_days, capture_stamp, capture_units, read_capture
 from ..capture.synthesize import LOGS, has_capture_day
 from ..graph import Graph, extract
 from ..index.build import UNIT_COLUMNS, collect_units, source_stamp
 from ..index.embed import Embedder
 from ..time import instant
-from ..vault import Record, Vault, stored
+from ..vault import METADATA_CACHE_BYTES, Record, Vault, stored
 from . import cjk
 from . import notes as note_index
 from .graph import entity_view, graph_view
@@ -128,6 +129,25 @@ def digest(text: str) -> bytes:
     return hashlib.blake2b(text.encode(), digest_size=16).digest()
 
 
+def _only_grew(before: str, after: str) -> bool:
+    """Whether a day's source stamp changed at most by capture logs that grew or appeared: what was
+    read of them is still their beginning. Any other change (a rewrite, a truncation, a compaction,
+    another file) means that the day must be collected again."""
+    old, new = json.loads(before), json.loads(after)
+    for name in old.keys() | new.keys():
+        was, now = old.get(name), new.get(name)
+        if was == now:
+            continue
+        if not (name.startswith("capture/") and name.endswith(".jsonl")) or now is None:
+            return False
+        if was is None:
+            if name + ".zst" in old:  # a new plain log in place of the compacted one that was read
+                return False
+        elif now[2] != was[2] or now[1] <= was[1]:  # another file, or not longer
+            return False
+    return True
+
+
 class EmbeddingModelChanged(RuntimeError):
     """A running store cannot compare vectors written with another embedding model."""
 
@@ -138,6 +158,11 @@ def _closing(db: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         yield db
     finally:
         db.close()
+
+
+def _generation(db: sqlite3.Connection, day: str) -> int | None:
+    row = db.execute("SELECT generation FROM days WHERE day = ?", (day,)).fetchone()
+    return None if row is None else row[0]
 
 
 class LifeStore:
@@ -160,6 +185,8 @@ class LifeStore:
         self._notes: dict[str, tuple[int, int]] | None = None  # the notes folder as last synced
         self._everything_at = -FULL_CHECK_S  # when every day's files were last checked (monotonic)
         self._newest: list[str] = []  # the two newest days at that check
+        # What each day's rows were last written from: (generation, digest of its content, texts with vectors).
+        self._contents: SegmentedLRU[str, tuple[int, bytes, int]] = SegmentedLRU(METADATA_CACHE_BYTES)
 
     @property
     def vectors(self) -> bool:
@@ -208,6 +235,7 @@ class LifeStore:
         self._notes = None
         self.fresh.clear()
         self.index.clear()
+        self._contents.clear()
 
     def _migrate(self, db: sqlite3.Connection) -> None:
         db.execute("PRAGMA journal_mode = WAL")
@@ -350,7 +378,7 @@ class LifeStore:
             # if that is quick; a day with more waits for fill_backlog (the API runs it).
             fill = self.vectors and row is not None and 0 < row["unembedded"] <= INLINE_EMBED_LIMIT
             if changed or fill:
-                self.update(day, embed_limit=INLINE_EMBED_LIMIT)
+                self.update(day, embed_limit=INLINE_EMBED_LIMIT, skip_unchanged=True)
             else:
                 self.fresh.put_metadata(day, key)
 
@@ -385,11 +413,22 @@ class LifeStore:
             row = db.execute("SELECT unembedded FROM days WHERE day = ?", (day,)).fetchone()
         return row[0] if row else 0
 
-    def update(self, day: str, *, embed_limit: int | None = None) -> Record:
+    def update(self, day: str, *, embed_limit: int | None = None, skip_unchanged: bool = False) -> Record:
         """Replace the day's rows from its files. ``embed_limit`` caps how many new texts this
-        call embeds (None: all); over the cap, the day is stored without the missing vectors."""
+        call embeds (None: all); over the cap, the day is stored without the missing vectors.
+
+        The day is what its files held when the call began, by their stamp: what capture appends
+        while the day is read and embedded is left for the next call, which sees that the stored
+        stamp is behind. Any other change to a file, and another writer's newer rows, mean
+        collecting it again. ``skip_unchanged``: rows whose content is what this store last wrote
+        are kept, and only the stamp moves (most of what capture appends is geometry, which
+        changes no unit)."""
         for _ in range(3):
             with self.vault.lock:
+                with self.connect() as db:
+                    generation = _generation(db, day)
+                key = self._key(day)
+                stamp = self._stamp(day)
                 events: list[Record] = []
                 places: dict[str, str] = {}
                 if self.has_day(day):
@@ -404,21 +443,32 @@ class LifeStore:
                     units, zone = [], self.zone
                 else:
                     raise FileNotFoundError(f"No vault day or capture for {day}")
-                capture = read_capture(self.vault, day)
+                capture = read_capture(self.vault, day, stamp=json.loads(stamp))
                 units += capture_units(self.vault, day, capture)
                 graph = extract(day, units, capture, events, places)
-                key = self._key(day)
-                stamp = self._stamp(day)
             hashes = [digest(unit["text"]) for unit in units]
             vectors = self._vectors(day, units, hashes, embed_limit) if self.vectors else {}
+            model = self.embedder.name if self.embedder is not None else None
+            content = digest(json.dumps([zone, model, units, graph.mentions, graph.links], sort_keys=True))
+            embedded = sum(h in vectors for h in hashes)
             with self.vault.lock:
-                if self._stamp(day) != stamp:
-                    continue  # the day changed while its text was embedded: collect it again
+                if not _only_grew(stamp, self._stamp(day)):
+                    continue  # rewritten while its text was embedded: collect it again
                 with self.connect() as db, self._write(db):
                     self._check_model(db)
-                    embedded = self._replace(db, day, zone, stamp, units, hashes, vectors)
-                    self._graph(db, day, graph)
-                self.fresh.put_metadata(day, key)
+                    if _generation(db, day) != generation:
+                        continue  # another process wrote the day since: never put older rows over its
+                    if skip_unchanged and self._contents.get(day) == (generation, content, embedded):
+                        db.execute("UPDATE days SET stamp = ? WHERE day = ?", (stamp, day))
+                    else:
+                        embedded = self._replace(db, day, zone, stamp, units, hashes, vectors)
+                        self._graph(db, day, graph)
+                    generation = _generation(db, day)
+                self._contents.put_metadata(day, (generation, content, embedded))
+                if self._key(day) == key and self._stamp(day) == stamp:
+                    self.fresh.put_metadata(day, key)
+                else:
+                    self.fresh.pop(day)  # what arrived meanwhile is read on the next search
             engine = "sqlite-fts5+int8-vectors" if self.vectors else "sqlite-fts5"
             return {"date": day, "units": len(units), "engine": engine, "unembedded": len(units) - embedded}
         raise RuntimeError(f"{day} kept changing while it was being indexed")

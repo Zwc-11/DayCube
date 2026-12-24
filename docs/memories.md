@@ -162,8 +162,8 @@ own guess: the split is as good as they are.
 ## Licence
 
 SHARP's weights are licensed for research, not for a commercial product. A product path is a
-licensed depth model with one splat per pixel: Depth Anything V2 metric is Apache-2.0 per its
-card. In the trail test it rendered about as well as SHARP did through the eval's approximate renderer, but its
+licensed depth model with one splat per pixel: Depth Anything V2 metric's Small model is Apache-2.0.
+Its Large one is not a product path: its card says Apache-2.0, its authors' page CC BY-NC 4.0. In the trail test Large rendered about as well as SHARP did through the eval's approximate renderer, but its
 metric scale was off by 3× there, so the scale has to come from elsewhere.
 
 ## Tests

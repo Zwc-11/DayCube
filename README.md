@@ -62,6 +62,9 @@ too. `npm run build && npm run media` makes them again.
 - **Your memory for AI agents.** `daycube mcp` lets Claude, Cursor and other MCP clients search
   your days, read a day's review, timeline and notes, read-only and on your computer; a policy
   file says what they may see ([mcp](docs/mcp.md)).
+- **Live world.** From the repository, a phone's camera or a driving video becomes a street in 3D as it
+  plays: depth, the road users and where they are heading, from a camera you move. An experiment, run
+  on its own (`live-preview.cmd`) and not part of the app ([live preview](docs/live-preview.md)).
 - **Items.** The things in a scan or a video are found, named and placed in 3D, shown where they
   were and found by name, so you can ask where something was and when you last saw it
   ([items](docs/items.md)).
@@ -98,14 +101,15 @@ connection**, paste `vault\.token` (`Get-Content -Raw .\vault\.token | Set-Clipb
 
 ```text
 apps/viewer/            The interface: React, three.js (days in 3D, notes graph, Ask, settings)
+apps/live-preview/      The live world's page (services/recon/live_preview.py serves it)
 apps/desktop/           The Windows app: Tauri 2 shell, bundled Python, installer (docs/desktop.md)
-packages/schemas/       Twelve JSON Schema contracts; generated TypeScript types and validators
+packages/schemas/       Fifteen JSON Schema contracts; generated TypeScript types and validators
 packages/api-client/    Typed client for the API, responses validated
 services/ingest/        Vault, API (FastAPI), search, notes, timeline and review, phone import, 3D jobs
 services/capture-win/   Capture receiver: browser and screen records, gaze, input counts, jobs
 services/gaze/          Webcam eye tracker (EyeTrax), its own environment
 services/speech/        Transcripts, speakers and emotion on the GPU, its own environment
-services/recon/         Photo and scan to 3D (SHARP, COLMAP), its own environment
+services/recon/         Photo and scan to 3D (SHARP, COLMAP) and the live world, its own environment
 services/poses/         A video's camera poses (Depth Anything 3), its own environment
 extensions/chrome/      DayCube Capture extension (Opera, Chrome, Edge)
 fixtures/               Fictional sample day, phone day and capture morning

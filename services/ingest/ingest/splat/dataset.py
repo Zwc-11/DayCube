@@ -471,6 +471,21 @@ def read_maps(paths: list[Path], pix_fmt: str, dtype: str) -> np.ndarray:
     return maps
 
 
+def read_confidence(capture: Path, frames: list[int]) -> np.ndarray | None:
+    """The confidence maps (0 to 2) of the given frames, in order; None for a capture that has none of them. A frame whose own map is missing
+    gets zeros, so that its depth is not used: nothing says how good it is. (All the frames' depth was taken as sure when one map was lost.)"""
+    paths = [capture / "confidence" / f"{frame:06d}.png" for frame in frames]
+    have = [k for k, path in enumerate(paths) if path.is_file()]
+    if not have:
+        return None
+    found = read_maps([paths[k] for k in have], "gray", "u1")
+    if len(have) == len(paths):
+        return found
+    maps = np.zeros((len(paths), *found.shape[1:]), np.uint8)
+    maps[have] = found
+    return maps
+
+
 def unproject(u: np.ndarray, v: np.ndarray, z: np.ndarray, K: np.ndarray, c2w: np.ndarray, s: float) -> np.ndarray:
     """World points of depth-map pixels (u, v) at depth z; K at the video's resolution, ``s`` the
     depth map's width over the video's."""
@@ -720,7 +735,6 @@ def build(
     # The check needs 5 pairs: a model's keyframes, a second apart, are used in every pair, not every third.
     pair_every = 3 if source.reach_m is None else 1
     lidar = "LiDAR " if source.reach_m is None else ""  # what the log calls a scanner's depth
-    conf_dir = capture / "confidence"
     say(f"Scoring {n} frames for sharpness")
     scores = sharpness(video, width, height)[:n]
     n = len(scores)  # a video can decode a frame short of its packet count
@@ -757,8 +771,7 @@ def build(
     if with_depth:
         say(f"Fusing {lidar}depth from {len(with_depth)} frames")
         depth = read_maps([depth_of[int(odo.frame[picks[k]])] for k in with_depth], "gray16le", "<u2")
-        conf_paths = [conf_dir / f"{int(odo.frame[picks[k]]):06d}.png" for k in with_depth]
-        conf = read_maps(conf_paths, "gray", "u1") if all(p.is_file() for p in conf_paths) else None
+        conf = read_confidence(capture, [int(odo.frame[picks[k]]) for k in with_depth])
         moving = None if moving_all is None else moving_all[with_depth]
         rng = np.random.default_rng(0)
         # Frames about 0.9 s apart are compared: closer, a wrong pose barely moves anything.

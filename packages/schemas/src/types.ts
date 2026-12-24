@@ -147,6 +147,587 @@ export interface Ocr {
     dwell_ms: number | null;
   }[];
 }
+/**
+ * Road objects inferred in this RGB frame only, ordered by detector confidence.
+ *
+ * @maxItems 16
+ */
+export type PreviewDetections =
+  | []
+  | [StreetDetection]
+  | [StreetDetection, StreetDetection]
+  | [StreetDetection, StreetDetection, StreetDetection]
+  | [StreetDetection, StreetDetection, StreetDetection, StreetDetection]
+  | [StreetDetection, StreetDetection, StreetDetection, StreetDetection, StreetDetection]
+  | [StreetDetection, StreetDetection, StreetDetection, StreetDetection, StreetDetection, StreetDetection]
+  | [
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection
+    ]
+  | [
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection
+    ]
+  | [
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection
+    ]
+  | [
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection
+    ]
+  | [
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection
+    ]
+  | [
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection
+    ]
+  | [
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection
+    ]
+  | [
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection
+    ]
+  | [
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection
+    ]
+  | [
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection,
+      StreetDetection
+    ];
+
+export interface StreetDetection {
+  label: "person" | "bicycle" | "car" | "motorcycle" | "bus" | "truck" | "traffic light";
+  confidence: number;
+  /**
+   * Left, top, right, bottom as fractions of source width and height.
+   *
+   * @minItems 4
+   * @maxItems 4
+   */
+  box: [number, number, number, number];
+  /**
+   * Median inferred depth in the central part of the box, in metres. Null if unavailable.
+   */
+  depth_m: number | null;
+}
+/**
+ * Versioned provenance, identity, and geometry metadata for live Wan2.1-VACE diffusion completion passes over the 4D world model.
+ */
+export interface PreviewDiffusionMeta {
+  /**
+   * Preview diffusion metadata contract version.
+   */
+  schema_version: number;
+  /**
+   * Whether this diffusion pass completed the world-space BEV road layer or a rendered novel view.
+   */
+  kind: "bev" | "view";
+  /**
+   * Server writer session identifier that owned the world state at capture time.
+   */
+  session_id: string;
+  /**
+   * Server map generation at capture time.
+   */
+  generation: number;
+  /**
+   * Map sequence at capture time (null if unavailable).
+   */
+  world_seq: number | null;
+  /**
+   * Source stream identifier at capture time.
+   */
+  source_id: string | null;
+  /**
+   * Camera identifier at capture time.
+   */
+  camera_id: string | null;
+  /**
+   * Client calibration revision at capture time.
+   */
+  calibration_rev: number | null;
+  /**
+   * Source media timestamp in seconds at capture time.
+   */
+  media_time_s: number | null;
+  /**
+   * Target display timeline timestamp in seconds at capture time.
+   */
+  target_time_s: number | null;
+  /**
+   * Client render-only camera/viewport revision at capture time (separate from map sequence).
+   */
+  view_rev: number | null;
+  /**
+   * Client canvas viewport [width, height] in CSS pixels at capture time.
+   *
+   * @minItems 2
+   * @maxItems 2
+   */
+  viewport?: [number, number] | null;
+  /**
+   * Local diffusion model identifier used to synthesize unseen pixels.
+   */
+  model: string;
+  /**
+   * Number of denoising steps executed for this pass.
+   */
+  steps: number;
+  /**
+   * Fraction of covered output pixels synthesized by diffusion in [0, 1]; observed pixels remain unmodified.
+   */
+  imagined_share: number;
+  /**
+   * Count of unseen BEV texels populated by diffusion (for kind=bev).
+   */
+  imagined_cells?: number;
+  /**
+   * Measured diffusion wall-clock time in milliseconds.
+   */
+  inference_ms: number;
+  /**
+   * World X coordinate (metres) of BEV column 0 at the moment diffusion ran (for kind=bev).
+   */
+  origin_x?: number;
+  /**
+   * World Z coordinate (metres) of BEV row 0 at the moment diffusion ran (for kind=bev).
+   */
+  origin_z?: number;
+  /**
+   * Square BEV texture side in texels (for kind=bev).
+   */
+  size?: number;
+  /**
+   * Metres per BEV texel (for kind=bev).
+   */
+  cell_m?: number;
+  /**
+   * Output image width in pixels (for kind=view).
+   */
+  width?: number;
+  /**
+   * Output image height in pixels (for kind=view).
+   */
+  height?: number;
+  /**
+   * Forward rollout horizon in seconds at capture time (0 for present, >0 for imagined future).
+   */
+  rollout_s: number;
+  /**
+   * Always true: diffusion completion outputs are synthesized illustrations, never raw observations.
+   */
+  synthetic: boolean;
+  /**
+   * Explicit provenance disclosure distinguishing observed pixels from diffusion-synthesized fill.
+   */
+  provenance: string;
+}
+/**
+ * Camera world position [x, y, z] in metres (Three.js right-handed Y-up, initial forward -Z).
+ *
+ * @minItems 3
+ * @maxItems 3
+ */
+export type Vec3 = [number, number, number];
+/**
+ * Estimated camera velocity [vx, vy, vz] in world m/s.
+ *
+ * @minItems 3
+ * @maxItems 3
+ */
+export type Vec31 = [number, number, number];
+/**
+ * Filtered 3D world position [x, y, z] in metres.
+ *
+ * @minItems 3
+ * @maxItems 3
+ */
+export type Vec32 = [number, number, number];
+/**
+ * Filtered 3D world velocity [vx, vy, vz] in m/s.
+ *
+ * @minItems 3
+ * @maxItems 3
+ */
+export type Vec33 = [number, number, number];
+/**
+ * Estimated [width, height, length] in metres.
+ *
+ * @minItems 3
+ * @maxItems 3
+ */
+export type Vec34 = [number, number, number];
+
+/**
+ * Versioned incremental live 4D street world-model update with session/generation/sequence identity, intrinsics, paired depth mesh metadata, ego pose/yaw-rate, rolling BEV ground patch, tracked actors with future trajectory rollouts, and stage/eviction telemetry.
+ */
+export interface PreviewWorldFrame {
+  /**
+   * Preview world contract version.
+   */
+  schema_version: number;
+  /**
+   * Server-issued writer session identifier owning the active live world state.
+   */
+  session_id: string;
+  /**
+   * Server-owned map generation incremented on every reset, scene cut, or recalibration so seq=0 never aliases an earlier map.
+   */
+  generation: number;
+  /**
+   * Monotonic accepted frame counter within the current server generation.
+   */
+  seq: number;
+  /**
+   * Predecessor sequence in the same generation that this incremental delta builds on; null when reset is true.
+   */
+  base_seq: number | null;
+  /**
+   * Client-declared source video or camera stream identifier.
+   */
+  source_id: string;
+  /**
+   * Monotonic source frame counter assigned by the capture callback before input skipping.
+   */
+  source_frame_id: number;
+  /**
+   * Camera or recording source identifier.
+   */
+  camera_id: string;
+  /**
+   * Client calibration revision incremented whenever horizontal FOV or metric distance scale changes.
+   */
+  calibration_rev: number;
+  /**
+   * Source video or camera capture timestamp in seconds.
+   */
+  media_time_s: number;
+  /**
+   * Target timeline timestamp being illustrated in seconds (equals media_time_s in Live mode).
+   */
+  target_time_s: number;
+  /**
+   * Explicit timestamp unit for media_time_s and target_time_s.
+   */
+  time_unit: "s";
+  /**
+   * True when the viewer must clear prior static surfels, BEV map, and tracks before applying this frame.
+   */
+  reset: boolean;
+  /**
+   * Explicit cause of the current generation reset, or none for incremental updates.
+   */
+  reset_reason: "none" | "init" | "client" | "cut" | "calibration" | "shape" | "session";
+  /**
+   * True only for synthetic warm-up frames; false for real video or camera observations.
+   */
+  synthetic: boolean;
+  intrinsics: WorldIntrinsics;
+  mesh: WorldMeshMeta;
+  ego: WorldEgo;
+  bev: WorldBev;
+  /**
+   * Live tracked 3D road users and static landmarks in world coordinates, with predicted future trajectories.
+   *
+   * @maxItems 24
+   */
+  actors: WorldActor[];
+  stats: WorldStats;
+}
+/**
+ * Pinhole camera intrinsics at the engine input resolution.
+ */
+export interface WorldIntrinsics {
+  width: number;
+  height: number;
+  hfov_deg: number;
+  fx: number;
+  fy: number;
+  cx: number;
+  cy: number;
+  user_scale: number;
+}
+/**
+ * Descriptor for the paired live static-masked depth grid carried in the same update.
+ */
+export interface WorldMeshMeta {
+  width: number;
+  height: number;
+  encoding: "uint16-le";
+  units: "cm";
+  zero_means: "unknown";
+  byte_length: number;
+  hfov_deg: number;
+  ground_y: number;
+  /**
+   * Row-major 3x4 camera-to-world transform in Three.js world axes (metres).
+   *
+   * @minItems 12
+   * @maxItems 12
+   */
+  c2w: [number, number, number, number, number, number, number, number, number, number, number, number];
+  /**
+   * Mean static-region gradient sharpness score used to prioritize crisp keyframes.
+   */
+  sharpness?: number;
+  /**
+   * Causal scene classification separating outdoor street corridors from indoor/general spaces.
+   */
+  scene_type?: "street" | "indoor" | "general";
+}
+export interface WorldEgo {
+  position: Vec3;
+  /**
+   * Row-major 3x3 camera-to-world rotation matrix in Three.js world axes.
+   *
+   * @minItems 9
+   * @maxItems 9
+   */
+  rotation: [number, number, number, number, number, number, number, number, number];
+  velocity: Vec31;
+  /**
+   * Estimated camera speed in m/s.
+   */
+  speed_mps: number;
+  /**
+   * Smoothed camera yaw rate around world +Y in radians/second for curved ego-path prediction.
+   */
+  yaw_rate_rps: number;
+  motion_state: "init" | "stationary" | "moving" | "cut";
+  /**
+   * Geometric static-background PnP inlier count for this pose update.
+   */
+  inliers: number;
+  /**
+   * Running temporal depth scale factor applied to keep monocular depth consistent across frames.
+   */
+  depth_scale: number;
+  /**
+   * Estimated road-surface Y coordinate in world metres near the ego vehicle.
+   */
+  ground_y: number;
+  /**
+   * True when visual odometry held a reliable geometric lock; false when tracking degraded and persistent map writes paused.
+   */
+  tracking_ok?: boolean;
+  /**
+   * Normalized pose reliability score in [0, 1] combining PnP inlier count, inlier ratio, and reprojection error.
+   */
+  pose_quality?: number;
+  /**
+   * Median static PnP reprojection error in input pixels (0 when stationary or initializing).
+   */
+  reproj_error_px?: number;
+  /**
+   * Causal scene classification for environment rendering rules.
+   */
+  scene_type?: "street" | "indoor" | "general";
+}
+export interface WorldBev {
+  /**
+   * Square BEV road-texture grid side in cells.
+   */
+  size: number;
+  /**
+   * Ground-plane metres per BEV texel.
+   */
+  cell_m: number;
+  /**
+   * World X coordinate (metres) of cell column 0.
+   */
+  origin_x: number;
+  /**
+   * World Z coordinate (metres) of cell row 0.
+   */
+  origin_z: number;
+  /**
+   * Integer cell shift along +X since the previous frame (for incremental GPU texture scroll).
+   */
+  shift_x: number;
+  /**
+   * Integer cell shift along +Z since the previous frame (for incremental GPU texture scroll).
+   */
+  shift_z: number;
+}
+export interface WorldActor {
+  id: number;
+  label: "person" | "bicycle" | "car" | "motorcycle" | "bus" | "truck" | "traffic light";
+  /**
+   * True for movable road users excluded from static memory; false for static landmarks.
+   */
+  dynamic: boolean;
+  confidence: number;
+  /**
+   * Latest normalized 2D bounding box [x0, y0, x1, y1] in the source frame.
+   *
+   * @minItems 4
+   * @maxItems 4
+   */
+  box: [number, number, number, number];
+  position: Vec32;
+  velocity: Vec33;
+  /**
+   * Heading angle in radians around world +Y (0 faces -Z).
+   */
+  yaw: number;
+  size: Vec34;
+  /**
+   * Sampled dominant foreground sRGB color [r, g, b] in 0..255.
+   *
+   * @minItems 3
+   * @maxItems 3
+   */
+  color: [number, number, number];
+  /**
+   * Heuristic brake/signal glow intensity in [0, 1].
+   */
+  brake: number;
+  /**
+   * Predicted near-horizon ego-path conflict score in [0, 1] over the 2.5 s rollout.
+   */
+  risk: number;
+  /**
+   * Predicted world [x, z] waypoints at 0.5 s intervals up to 2.5 s ahead (empty for stationary/static actors).
+   *
+   * @maxItems 6
+   */
+  future:
+    | []
+    | [[number, number]]
+    | [[number, number], [number, number]]
+    | [[number, number], [number, number], [number, number]]
+    | [[number, number], [number, number], [number, number], [number, number]]
+    | [[number, number], [number, number], [number, number], [number, number], [number, number]]
+    | [[number, number], [number, number], [number, number], [number, number], [number, number], [number, number]];
+  age: number;
+  missed: number;
+}
+export interface WorldStats {
+  active_surfels: number;
+  upserted_surfels: number;
+  carved_surfels: number;
+  window_evicted_surfels: number;
+  total_carved: number;
+  bev_cells: number;
+  dynamic_pixels_gated: number;
+  inference_ms: number;
+  depth_ms: number;
+  detect_ms: number;
+  odometry_ms: number;
+  integrate_ms: number;
+  track_ms: number;
+  mesh_ms: number;
+  pack_ms: number;
+  /**
+   * Pixels flagged as moving by camera-motion-compensated photometric residual outside object detector masks.
+   */
+  residual_motion_pixels?: number;
+  /**
+   * True when persistent static map fusion was skipped to prevent bad-pose corruption.
+   */
+  map_frozen?: boolean;
+}
 export type Ids = string[];
 
 /**

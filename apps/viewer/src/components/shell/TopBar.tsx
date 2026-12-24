@@ -1,5 +1,6 @@
 import React from 'react';
-import { NotebookText, PanelLeft, PanelRight, Search, Settings } from 'lucide-react';
+import { NotebookText, PanelLeft, PanelRight, Radio, Search, Settings } from 'lucide-react';
+import { inDesktopApp } from '../../lib/backendBridge';
 
 export type ViewMode = 'layer' | 'stack' | 'shelf';
 
@@ -87,6 +88,17 @@ export const TopBar = React.memo(function TopBar({
       </div>
 
       <div className="topbar__right">
+        {!inDesktopApp() && ( // the app does not carry the live world's server (live-preview.cmd): the link would open nothing there
+          <a
+            className="btn btn--secondary btn--sm"
+            href="http://127.0.0.1:7786/"
+            target="_blank"
+            rel="noreferrer"
+            data-tip="The live world, a street in 3D from a camera or a video: run live-preview.cmd first"
+          >
+            <Radio size={14} aria-hidden /> Live world
+          </a>
+        )}
         {onOpenNotes && (
           <button
             type="button"

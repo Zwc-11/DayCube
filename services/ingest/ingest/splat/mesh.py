@@ -110,9 +110,7 @@ def build(
     colours, decoded = dataset.frames_at(video, fused, (dw, dh))
     fused, colours = fused[decoded], colours[decoded]
     depths = dataset.read_maps([depth_of[int(odo.frame[i])] for i in fused], "gray16le", "<u2")
-    conf_dir = capture / "confidence"
-    conf_paths = [conf_dir / f"{int(odo.frame[i]):06d}.png" for i in fused]
-    confs = dataset.read_maps(conf_paths, "gray", "u1") if all(p.is_file() for p in conf_paths) else None
+    confs = dataset.read_confidence(capture, [int(odo.frame[i]) for i in fused])
     moving = dataset.read_movers(capture, [int(odo.frame[i]) for i in fused], depths.shape[1:])
     if moving is not None:
         depths = np.where(moving, 0, depths).astype(
@@ -246,8 +244,7 @@ def _check(
     if not len(held) or not len(mesh.triangles):
         return {"points": 0, "median_m": None, "p90_m": None}
     depths = dataset.read_maps([depth_of[int(odo.frame[i])] for i in held], "gray16le", "<u2")
-    conf_paths = [capture / "confidence" / f"{int(odo.frame[i]):06d}.png" for i in held]
-    confs = dataset.read_maps(conf_paths, "gray", "u1") if all(p.is_file() for p in conf_paths) else None
+    confs = dataset.read_confidence(capture, [int(odo.frame[i]) for i in held])
     moving = dataset.read_movers(
         capture, [int(odo.frame[i]) for i in held], depths.shape[1:]
     )  # not the mesh's to match

@@ -64,7 +64,7 @@ METHODS = {
     "flat": "the photo itself, no 3D",
     "lidar": "the phone's LiDAR depth (glasses have none): the reference",
     "depth-pro": "Depth Pro (Apple, research licence): metric depth from the photo, given its focal length",
-    "dav2-metric": "Depth Anything V2 Metric Outdoor Large (Apache-2.0 per its model card): metric depth from the photo",
+    "dav2-metric": "Depth Anything V2 Metric Outdoor Large (CC BY-NC 4.0 by its authors' page: evaluation only): metric depth from the photo",
     "sharp": "SHARP (Apple, research licence): 3D Gaussians from the photo",
 }
 DEPTH_MODELS = {
@@ -327,10 +327,8 @@ def lidar_of(capture: Path, scene: Scene, frames: list[int]) -> dict[int, tuple[
     if not have:
         return {}
     depth = dataset.read_maps([paths[i] for i in have], "gray16le", "<u2").astype(np.float32) / 1000.0
-    conf_paths = [capture / "confidence" / f"{int(scene.frame[i]):06d}.png" for i in have]
-    if all(p.is_file() for p in conf_paths):
-        conf = dataset.read_maps(conf_paths, "gray", "u1")
-    else:
+    conf = dataset.read_confidence(capture, [int(scene.frame[i]) for i in have])
+    if conf is None:
         conf = np.full(depth.shape, 2, np.uint8)
     return {i: (depth[k], conf[k]) for k, i in enumerate(have)}
 

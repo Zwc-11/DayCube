@@ -206,6 +206,23 @@ def test_a_capture_becomes_a_training_set_with_opengl_poses_and_lidar_points(tmp
     assert len(init) == report["init"]["points"] + report["init"]["far_points"] + report["init"]["sky_points"]
 
 
+def test_a_frame_that_lost_its_confidence_map_is_not_used_and_the_others_are_judged_by_theirs(tmp_path: Path) -> None:
+    from ingest.recon import single
+
+    capture = make_capture(tmp_path / "scan", frames=36, unsure=lambda points: np.ones(points.shape[:2], bool))
+    sure = make_capture(tmp_path / "sure", frames=36) / "confidence" / "000023.png"
+    shutil.copy(sure, capture / "confidence" / "000023.png")
+    (capture / "confidence" / "000022.png").unlink()
+    readings = single.lidar_of(capture, single.read_scene(capture, capture / "rgb.mp4"), [21, 22, 23])
+    assert not readings[21][1].any() and not readings[22][1].any()
+    depth, confidence = readings[23]
+    report = dataset.build(capture, tmp_path / "train", target=36, long_side=320, sky_points=0, say=lambda _: None)
+    assert report["init"]["from_points"] == np.count_nonzero((depth > 0.2) & (depth < 5.5) & (confidence >= 1)) > 0
+    shutil.rmtree(capture / "confidence")  # a capture without any: every frame's depth is taken as it is, as before
+    assert dataset.read_confidence(capture, [21, 22]) is None
+    assert (single.lidar_of(capture, single.read_scene(capture, capture / "rgb.mp4"), [22])[22][1] == 2).all()
+
+
 def look_backwards(capture: Path) -> None:
     """The same walk with the camera looking backwards: what reading Stray's poses as OpenGL did."""
     lines = (capture / "odometry.csv").read_text().splitlines()

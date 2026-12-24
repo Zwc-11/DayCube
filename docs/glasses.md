@@ -225,7 +225,7 @@ walk, each the sharpest frame within 0.15 s of its place, at least 6 m from eith
 | `flat` | the photo itself, no 3D: the baseline | — |
 | `lidar` | the phone's LiDAR depth, one splat per pixel: the reference glasses cannot have | — |
 | `depth-pro` | Depth Pro: metric depth from the photo, given its focal length (glasses are calibrated) | Apple research licence: eval only |
-| `dav2-metric` | Depth Anything V2 Metric Outdoor Large: metric depth from the photo | Apache-2.0 per its model card |
+| `dav2-metric` | Depth Anything V2 Metric Outdoor Large: metric depth from the photo | Eval only: CC BY-NC 4.0 by its authors' page, Apache-2.0 by its model card |
 | `sharp` | SHARP: 3D Gaussians from the photo in one pass | Apple research licence: eval only |
 
 - Each depth makes one splat per pixel (at 640×480), sized to the pixel's footprint.

@@ -1,0 +1,7 @@
+# What painting in the live world (world_diffusion.py, Wan 2.1 VACE 1.3B) needs beside this folder's environment: docs/live-preview.md.
+# Not an extra in pyproject.toml: the app's 3D pack is installed from the uv.lock here, and this must not change it.
+# The versions are services/painter/uv.lock's, which paints with the same model.
+diffusers==0.43.0
+accelerate==1.16.0
+ftfy==6.3.1
+sentencepiece==0.2.3

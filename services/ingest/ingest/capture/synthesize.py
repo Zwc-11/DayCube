@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from collections import defaultdict
 from collections.abc import Iterator, Set
 from dataclasses import dataclass, field
@@ -72,13 +73,27 @@ APP_NAMES = {
 LOCK_APPS = frozenset({"lockapp.exe", "logonui.exe"})
 
 
-def _iter_records(path: Path, docs: Set[str] | None = None) -> Iterator[Record]:
+def _lines(path: Path, limit: int | None) -> Iterator[str]:
+    """A log's lines, of a live log only those in its first ``limit`` bytes (None: all of it). A compacted log is
+    finished and is read whole."""
+    source = stored(path)
+    if source != path:
+        yield from text_lines(path)
+        return
+    left = sys.maxsize if limit is None else limit
+    with source.open("rb") as stream:
+        while left > 0 and (line := stream.readline(left)):
+            left -= len(line)
+            yield line.decode("utf-8", "replace")  # a torn append, or the limit, can end inside a character
+
+
+def _iter_records(path: Path, docs: Set[str] | None = None, limit: int | None = None) -> Iterator[Record]:
     """JSON lines, skipping any that do not parse (a torn append, a hand edit): one bad line must
     not hide a day of capture. With ``docs``, a line that names another document before its blocks
-    is passed over unparsed."""
-    if not stored(path).exists():
+    is passed over unparsed. ``limit``: read no further than this many bytes (``_lines``)."""
+    if limit == 0 or not stored(path).exists():
         return
-    for line in text_lines(path):
+    for line in _lines(path, limit):
         if line.strip():
             if docs is not None and (named := DOC.search(line, 0, HEAD)) and named.group(1) not in docs:
                 continue
@@ -90,18 +105,23 @@ def _iter_records(path: Path, docs: Set[str] | None = None) -> Iterator[Record]:
                 yield value
 
 
-def _records(path: Path) -> list[Record]:
-    return list(_iter_records(path))
+def _records(path: Path, limit: int | None = None) -> list[Record]:
+    return list(_iter_records(path, None, limit))
 
 
-def _block_texts(vault: Vault, path: Path, wanted: frozenset[tuple[str, str]]) -> tuple[dict, dict]:
+def _block_texts(
+    vault: Vault, path: Path, wanted: frozenset[tuple[str, str]], limit: int | None = None
+) -> tuple[dict, dict]:
     """The url and title of the documents, and the tag and text of the blocks, that ``wanted``
     names as (document, block): all a day uses of a log that is mostly other pages and geometry.
-    Kept per file for the pairs asked for so far, by the physical file and its write version."""
-    if not wanted:
+    Kept per file for the pairs asked for so far, by the physical file, its write version and how
+    much of it was read (``limit`` bytes; None: all)."""
+    if not wanted or limit == 0:
         return {}, {}
     source = stored(path)
-    key = (source, vault.stamp(path), file_stamp(source))
+    now = file_stamp(source)
+    read = None if limit is None or source != path or (now is not None and limit == now[1]) else limit
+    key = (source, vault.stamp(path), now, read)
     cached = vault.capture_texts.get(path)
     if cached is not None and cached[0] == key:
         if wanted <= cached[1]:
@@ -110,7 +130,7 @@ def _block_texts(vault: Vault, path: Path, wanted: frozenset[tuple[str, str]]) -
     named = {doc for doc, _ in wanted}
     docs: dict = {}
     texts: dict = {}
-    for record in _iter_records(path, named):
+    for record in _iter_records(path, named, limit):
         doc = record.get("doc")
         if doc not in named:
             continue
@@ -119,7 +139,7 @@ def _block_texts(vault: Vault, path: Path, wanted: frozenset[tuple[str, str]]) -
             if block.get("text") and (doc, block["id"]) in wanted:
                 texts[(doc, block["id"])] = (block.get("tag", ""), block["text"])
     # A concurrent append/replacement cannot become a cache entry for the earlier stamp.
-    if key == (stored(path), vault.stamp(path), file_stamp(stored(path))):
+    if key == (stored(path), vault.stamp(path), file_stamp(stored(path)), read):
         vault.capture_texts.put_metadata(path, (key, wanted, docs, texts))
     return docs, texts
 
@@ -158,6 +178,10 @@ def _sources(vault: Vault, day: str) -> list[Path]:
     return [folder / day / name for name in LOGS] + [folder / previous / "blocks.jsonl"]
 
 
+def _stamp_name(vault: Vault, source: Path) -> str:
+    return "capture/" + source.relative_to(vault.root / "capture").as_posix()
+
+
 def capture_stamp(vault: Vault, day: str) -> dict[str, list[int]]:
     """Mtime, size and inode of every log a day's capture units come from (compacted or not)."""
     stamp = {}
@@ -165,7 +189,7 @@ def capture_stamp(vault: Vault, day: str) -> dict[str, list[int]]:
         source = stored(path)
         found = file_stamp(source)
         if found is not None:
-            stamp["capture/" + source.relative_to(vault.root / "capture").as_posix()] = list(found)
+            stamp[_stamp_name(vault, source)] = list(found)
     return stamp
 
 
@@ -236,26 +260,40 @@ class CaptureDay:
     docs: dict[str, tuple[str, str]] = field(default_factory=dict)
 
 
-def read_capture(vault: Vault, day: str) -> CaptureDay:
+def read_capture(vault: Vault, day: str, *, stamp: dict[str, list[int]] | None = None) -> CaptureDay:
+    """The day's records. With ``stamp`` (``capture_stamp``), those its logs held when it was taken:
+    a live log only grows, so its first bytes stay what they were while capture goes on, and what
+    came after (new bytes, new files) is left for the next read. Whether a log was rewritten
+    meanwhile is the caller's to check (``store.db``)."""
     folder = vault.root / "capture" / day
     out = CaptureDay(day)
+
+    def limit(path: Path) -> int | None:
+        if stamp is None:
+            return None
+        found = stamp.get(_stamp_name(vault, stored(path)))
+        return 0 if found is None else found[1]
+
+    def records(name: str) -> list[Record]:
+        return _records(folder / name, limit(folder / name))
+
     ends = {}
-    for record in _records(folder / "attention.jsonl"):
+    for record in records("attention.jsonl"):
         # One per dwell: its end when it ended today, else its start.
         if record.get("kind") == "dwell" and (record.get("phase") == "end" or record.get("dwell") not in ends):
             ends[record.get("dwell")] = record
     out.dwells = sorted(ends.values(), key=lambda r: instant(r["t"]))
-    fixations = _records(folder / "gaze.jsonl")
+    fixations = records("gaze.jsonl")
     # The blocks whose text the day uses: those the eyes rested on, and dwells logged without theirs.
     wanted = frozenset((r["doc"], r["block"]) for r in (*fixations, *(d for d in out.dwells if not d.get("text")))
                        if r.get("doc") and r.get("block"))  # fmt: skip
     previous = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
     for path in (vault.root / "capture" / previous / "blocks.jsonl", folder / "blocks.jsonl"):
-        docs, texts = _block_texts(vault, path, wanted)
+        docs, texts = _block_texts(vault, path, wanted, limit(path))
         for doc, (url, title) in docs.items():
             out.docs[doc] = (url, title or out.docs.get(doc, ("", ""))[1])
         out.texts.update(texts)
-    browser = sorted(_records(folder / "browser.jsonl"), key=lambda r: instant(r["t"]))
+    browser = sorted(records("browser.jsonl"), key=lambda r: instant(r["t"]))
     out.visits = _visits(browser)
     for record in browser:
         kind = record.get("kind")
@@ -268,10 +306,10 @@ def read_capture(vault: Vault, day: str) -> CaptureDay:
         elif kind == "page":
             out.pages.append(record)
     out.media = _media(browser)
-    out.reads = [r for r in _records(folder / "reading.jsonl") if r.get("kind") == "read"]
+    out.reads = [r for r in records("reading.jsonl") if r.get("kind") == "read"]
     out.looks = _looks(fixations, out)
-    out.asks = [r for r in _records(folder / "buddy.jsonl") if r.get("question") and r.get("t")]
-    windows = sorted(_records(folder / "windows.jsonl"), key=lambda r: instant(r["t"]))
+    out.asks = [r for r in records("buddy.jsonl") if r.get("question") and r.get("t")]
+    windows = sorted(records("windows.jsonl"), key=lambda r: instant(r["t"]))
     if windows:
         # The last thing heard that day closes the app in front at the end.
         last = [windows[-1]["t"]] + ([browser[-1]["t"]] if browser else [])

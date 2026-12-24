@@ -1,0 +1,431 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PreviewWorldFrame",
+  "description": "Versioned incremental live 4D street world-model update with session/generation/sequence identity, intrinsics, paired depth mesh metadata, ego pose/yaw-rate, rolling BEV ground patch, tracked actors with future trajectory rollouts, and stage/eviction telemetry.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "session_id",
+    "generation",
+    "seq",
+    "base_seq",
+    "source_id",
+    "source_frame_id",
+    "camera_id",
+    "calibration_rev",
+    "media_time_s",
+    "target_time_s",
+    "time_unit",
+    "reset",
+    "reset_reason",
+    "synthetic",
+    "intrinsics",
+    "mesh",
+    "ego",
+    "bev",
+    "actors",
+    "stats"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "Preview world contract version.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "session_id": {
+      "description": "Server-issued writer session identifier owning the active live world state.",
+      "type": "string",
+      "minLength": 1
+    },
+    "generation": {
+      "description": "Server-owned map generation incremented on every reset, scene cut, or recalibration so seq=0 never aliases an earlier map.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "seq": {
+      "description": "Monotonic accepted frame counter within the current server generation.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "base_seq": {
+      "description": "Predecessor sequence in the same generation that this incremental delta builds on; null when reset is true.",
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "source_id": {
+      "description": "Client-declared source video or camera stream identifier.",
+      "type": "string",
+      "minLength": 1
+    },
+    "source_frame_id": {
+      "description": "Monotonic source frame counter assigned by the capture callback before input skipping.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "camera_id": {
+      "description": "Camera or recording source identifier.",
+      "type": "string",
+      "minLength": 1
+    },
+    "calibration_rev": {
+      "description": "Client calibration revision incremented whenever horizontal FOV or metric distance scale changes.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "media_time_s": {
+      "description": "Source video or camera capture timestamp in seconds.",
+      "type": "number",
+      "minimum": 0
+    },
+    "target_time_s": {
+      "description": "Target timeline timestamp being illustrated in seconds (equals media_time_s in Live mode).",
+      "type": "number",
+      "minimum": 0
+    },
+    "time_unit": {
+      "description": "Explicit timestamp unit for media_time_s and target_time_s.",
+      "enum": ["s"]
+    },
+    "reset": {
+      "description": "True when the viewer must clear prior static surfels, BEV map, and tracks before applying this frame.",
+      "type": "boolean"
+    },
+    "reset_reason": {
+      "description": "Explicit cause of the current generation reset, or none for incremental updates.",
+      "enum": ["none", "init", "client", "cut", "calibration", "shape", "session"]
+    },
+    "synthetic": {
+      "description": "True only for synthetic warm-up frames; false for real video or camera observations.",
+      "type": "boolean"
+    },
+    "intrinsics": { "$ref": "#/$defs/WorldIntrinsics" },
+    "mesh": { "$ref": "#/$defs/WorldMeshMeta" },
+    "ego": { "$ref": "#/$defs/WorldEgo" },
+    "bev": { "$ref": "#/$defs/WorldBev" },
+    "actors": {
+      "description": "Live tracked 3D road users and static landmarks in world coordinates, with predicted future trajectories.",
+      "type": "array",
+      "maxItems": 24,
+      "items": { "$ref": "#/$defs/WorldActor" }
+    },
+    "stats": { "$ref": "#/$defs/WorldStats" }
+  },
+  "$defs": {
+    "Vec3": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "number" }
+    },
+    "WorldIntrinsics": {
+      "title": "WorldIntrinsics",
+      "description": "Pinhole camera intrinsics at the engine input resolution.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height", "hfov_deg", "fx", "fy", "cx", "cy", "user_scale"],
+      "properties": {
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "hfov_deg": { "type": "number", "exclusiveMinimum": 0, "maximum": 179 },
+        "fx": { "type": "number", "exclusiveMinimum": 0 },
+        "fy": { "type": "number", "exclusiveMinimum": 0 },
+        "cx": { "type": "number", "minimum": 0 },
+        "cy": { "type": "number", "minimum": 0 },
+        "user_scale": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "WorldMeshMeta": {
+      "title": "WorldMeshMeta",
+      "description": "Descriptor for the paired live static-masked depth grid carried in the same update.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "width",
+        "height",
+        "encoding",
+        "units",
+        "zero_means",
+        "byte_length",
+        "hfov_deg",
+        "ground_y",
+        "c2w"
+      ],
+      "properties": {
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "encoding": { "enum": ["uint16-le"] },
+        "units": { "enum": ["cm"] },
+        "zero_means": { "enum": ["unknown"] },
+        "byte_length": { "type": "integer", "minimum": 2 },
+        "hfov_deg": { "type": "number", "exclusiveMinimum": 0, "maximum": 179 },
+        "ground_y": { "type": "number" },
+        "c2w": {
+          "description": "Row-major 3x4 camera-to-world transform in Three.js world axes (metres).",
+          "type": "array",
+          "minItems": 12,
+          "maxItems": 12,
+          "items": { "type": "number" }
+        },
+        "sharpness": {
+          "description": "Mean static-region gradient sharpness score used to prioritize crisp keyframes.",
+          "type": "number",
+          "minimum": 0
+        },
+        "scene_type": {
+          "description": "Causal scene classification separating outdoor street corridors from indoor/general spaces.",
+          "enum": ["street", "indoor", "general"]
+        }
+      }
+    },
+    "WorldEgo": {
+      "title": "WorldEgo",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "position",
+        "rotation",
+        "velocity",
+        "speed_mps",
+        "yaw_rate_rps",
+        "motion_state",
+        "inliers",
+        "depth_scale",
+        "ground_y"
+      ],
+      "properties": {
+        "position": {
+          "description": "Camera world position [x, y, z] in metres (Three.js right-handed Y-up, initial forward -Z).",
+          "$ref": "#/$defs/Vec3"
+        },
+        "rotation": {
+          "description": "Row-major 3x3 camera-to-world rotation matrix in Three.js world axes.",
+          "type": "array",
+          "minItems": 9,
+          "maxItems": 9,
+          "items": { "type": "number", "minimum": -1.01, "maximum": 1.01 }
+        },
+        "velocity": {
+          "description": "Estimated camera velocity [vx, vy, vz] in world m/s.",
+          "$ref": "#/$defs/Vec3"
+        },
+        "speed_mps": {
+          "description": "Estimated camera speed in m/s.",
+          "type": "number",
+          "minimum": 0
+        },
+        "yaw_rate_rps": {
+          "description": "Smoothed camera yaw rate around world +Y in radians/second for curved ego-path prediction.",
+          "type": "number"
+        },
+        "motion_state": {
+          "enum": ["init", "stationary", "moving", "cut"]
+        },
+        "inliers": {
+          "description": "Geometric static-background PnP inlier count for this pose update.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "depth_scale": {
+          "description": "Running temporal depth scale factor applied to keep monocular depth consistent across frames.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "ground_y": {
+          "description": "Estimated road-surface Y coordinate in world metres near the ego vehicle.",
+          "type": "number"
+        },
+        "tracking_ok": {
+          "description": "True when visual odometry held a reliable geometric lock; false when tracking degraded and persistent map writes paused.",
+          "type": "boolean"
+        },
+        "pose_quality": {
+          "description": "Normalized pose reliability score in [0, 1] combining PnP inlier count, inlier ratio, and reprojection error.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "reproj_error_px": {
+          "description": "Median static PnP reprojection error in input pixels (0 when stationary or initializing).",
+          "type": "number",
+          "minimum": 0
+        },
+        "scene_type": {
+          "description": "Causal scene classification for environment rendering rules.",
+          "enum": ["street", "indoor", "general"]
+        }
+      }
+    },
+    "WorldBev": {
+      "title": "WorldBev",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["size", "cell_m", "origin_x", "origin_z", "shift_x", "shift_z"],
+      "properties": {
+        "size": {
+          "description": "Square BEV road-texture grid side in cells.",
+          "type": "integer",
+          "minimum": 32,
+          "maximum": 1024
+        },
+        "cell_m": {
+          "description": "Ground-plane metres per BEV texel.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "origin_x": {
+          "description": "World X coordinate (metres) of cell column 0.",
+          "type": "number"
+        },
+        "origin_z": {
+          "description": "World Z coordinate (metres) of cell row 0.",
+          "type": "number"
+        },
+        "shift_x": {
+          "description": "Integer cell shift along +X since the previous frame (for incremental GPU texture scroll).",
+          "type": "integer"
+        },
+        "shift_z": {
+          "description": "Integer cell shift along +Z since the previous frame (for incremental GPU texture scroll).",
+          "type": "integer"
+        }
+      }
+    },
+    "WorldActor": {
+      "title": "WorldActor",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "dynamic",
+        "confidence",
+        "box",
+        "position",
+        "velocity",
+        "yaw",
+        "size",
+        "color",
+        "brake",
+        "risk",
+        "future",
+        "age",
+        "missed"
+      ],
+      "properties": {
+        "id": { "type": "integer", "minimum": 1 },
+        "label": {
+          "enum": ["person", "bicycle", "car", "motorcycle", "bus", "truck", "traffic light"]
+        },
+        "dynamic": {
+          "description": "True for movable road users excluded from static memory; false for static landmarks.",
+          "type": "boolean"
+        },
+        "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "box": {
+          "description": "Latest normalized 2D bounding box [x0, y0, x1, y1] in the source frame.",
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": { "type": "number", "minimum": 0, "maximum": 1 }
+        },
+        "position": {
+          "description": "Filtered 3D world position [x, y, z] in metres.",
+          "$ref": "#/$defs/Vec3"
+        },
+        "velocity": {
+          "description": "Filtered 3D world velocity [vx, vy, vz] in m/s.",
+          "$ref": "#/$defs/Vec3"
+        },
+        "yaw": {
+          "description": "Heading angle in radians around world +Y (0 faces -Z).",
+          "type": "number"
+        },
+        "size": {
+          "description": "Estimated [width, height, length] in metres.",
+          "$ref": "#/$defs/Vec3"
+        },
+        "color": {
+          "description": "Sampled dominant foreground sRGB color [r, g, b] in 0..255.",
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+        },
+        "brake": {
+          "description": "Heuristic brake/signal glow intensity in [0, 1].",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "risk": {
+          "description": "Predicted near-horizon ego-path conflict score in [0, 1] over the 2.5 s rollout.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "future": {
+          "description": "Predicted world [x, z] waypoints at 0.5 s intervals up to 2.5 s ahead (empty for stationary/static actors).",
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "number" }
+          }
+        },
+        "age": { "type": "integer", "minimum": 1 },
+        "missed": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "WorldStats": {
+      "title": "WorldStats",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "active_surfels",
+        "upserted_surfels",
+        "carved_surfels",
+        "window_evicted_surfels",
+        "total_carved",
+        "bev_cells",
+        "dynamic_pixels_gated",
+        "inference_ms",
+        "depth_ms",
+        "detect_ms",
+        "odometry_ms",
+        "integrate_ms",
+        "track_ms",
+        "mesh_ms",
+        "pack_ms"
+      ],
+      "properties": {
+        "active_surfels": { "type": "integer", "minimum": 0 },
+        "upserted_surfels": { "type": "integer", "minimum": 0 },
+        "carved_surfels": { "type": "integer", "minimum": 0 },
+        "window_evicted_surfels": { "type": "integer", "minimum": 0 },
+        "total_carved": { "type": "integer", "minimum": 0 },
+        "bev_cells": { "type": "integer", "minimum": 0 },
+        "dynamic_pixels_gated": { "type": "integer", "minimum": 0 },
+        "inference_ms": { "type": "number", "minimum": 0 },
+        "depth_ms": { "type": "number", "minimum": 0 },
+        "detect_ms": { "type": "number", "minimum": 0 },
+        "odometry_ms": { "type": "number", "minimum": 0 },
+        "integrate_ms": { "type": "number", "minimum": 0 },
+        "track_ms": { "type": "number", "minimum": 0 },
+        "mesh_ms": { "type": "number", "minimum": 0 },
+        "pack_ms": { "type": "number", "minimum": 0 },
+        "residual_motion_pixels": {
+          "description": "Pixels flagged as moving by camera-motion-compensated photometric residual outside object detector masks.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "map_frozen": {
+          "description": "True when persistent static map fusion was skipped to prevent bad-pose corruption.",
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}
