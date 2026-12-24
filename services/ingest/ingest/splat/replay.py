@@ -16,8 +16,9 @@ depth along the camera's axis in millimetres (red the high byte), blue the flags
 that. The pictures and the cameras are the track's own: the entry has the hash of the ``frames.json`` it was made from (``track``), and a replay of another track is not used. A replay that could not be
 made leaves ``{"track": ..., "failed": true}``: it is not tried again for that track.
 
-Only a track whose cameras were put right between the keyframes (``refined`` frames, ``videoscan.bundle``) has one: it was measured with those, and an older scan's Live stays as it is. A long track is
-worked on ``STRETCH`` frames at a time, with those within ``MARGIN_S`` of them, so that the memory it takes does not grow with the video.
+Only a track whose frames say whether their cameras were put right (``refined``, true or false: ``videoscan.track.entry``) has one: a track of before replays says neither, and that scan's Live stays as it is.
+Where they could not be put right the replay is less good, and still better than Live without it (docs/scan-replay.md, "Cameras that were not put right"). A long track is worked on ``STRETCH`` frames at a
+time, with those within ``MARGIN_S`` of them, so that the memory it takes does not grow with the video.
 """
 
 from __future__ import annotations
@@ -337,12 +338,12 @@ def build(moment: Path, between: Callable[[int, int], None] = lambda done, total
 
 
 def wanted(moment: Path) -> bool:
-    """Whether ``moment`` has a track that is replayed: one with ``refined`` frames, and the capture it was made from."""
+    """Whether ``moment`` has a track that is replayed: one whose frames say whether their cameras were put right, either way, and the capture it was made from."""
     try:
         frames = read_track(moment)[0]["frames"]
     except (OSError, ValueError, KeyError, TypeError):
         return False
-    return any(f.get("refined") for f in frames) and (moment / "capture" / "capture.json").is_file()
+    return any("refined" in f for f in frames) and (moment / "capture" / "capture.json").is_file()
 
 
 def tidy(moment: Path, entry: dict[str, Any]) -> None:

@@ -75,7 +75,7 @@ export function cameraAt(k: number, wobble: number): [number, number, number] {
 }
 
 /** ``frames.json``, as the server writes it. The camera looks along -z with y up: OpenCV's x right is the world's +x, its y down is -y, its z forward is -z. */
-export function framesJson(wobble: number, historyS = 3, refined = false): object {
+export function framesJson(wobble: number, historyS = 3, refined?: boolean): object {
   return {
     version: 1, stage: 'track', fps: FPS, history_s: historyS,
     frames: Array.from({ length: FRAMES }, (_, k) => {
@@ -87,7 +87,7 @@ export function framesJson(wobble: number, historyS = 3, refined = false): objec
         image: { file: `${key(k)}.jpg`, w: IMAGE.w, h: IMAGE.h },
         depth: { file: `${key(k)}.f16`, w: DEPTH.w, h: DEPTH.h },
         mask: { file: `${key(k)}.u8`, w: DEPTH.w, h: DEPTH.h },
-        ...(refined ? { refined: true } : {}),
+        ...(refined === undefined ? {} : { refined }),
       };
     }),
   };
@@ -196,8 +196,8 @@ export interface TrackAnswers {
   ground: boolean;
   /** ``scene.replay`` (``REPLAY``), its page served: a replay to draw; null, none and none to ask for; undefined, one that the viewer asks for (``POST /moment/<id>/replay``, which gives it). */
   replay: typeof REPLAY | { track: string; failed: true } | null | undefined;
-  /** The track's cameras were put right between the keyframes: only such a track has a replay. */
-  refined: boolean;
+  /** What the track's frames say of their cameras: put right between the keyframes or not; undefined, nothing, as a track of before replays, which has none. */
+  refined: boolean | undefined;
   /** The track job that ``GET /jobs?kind=track&moment=`` answers: null for none (a scan from before tracks, or an API that has restarted). */
   job: TrackJobAnswer | null;
   /** The jobs route does not answer (503). */
@@ -297,7 +297,7 @@ function ranged(body: Buffer, range: string | undefined, type: string) {
  */
 export async function serveTrack(page: Page, folder: TrackFolder, over: Partial<TrackAnswers> = {}): Promise<TrackAnswers> {
   const answers: TrackAnswers = {
-    track: true, movers: true, wobble: 0, historyS: 3, video: true, markers: false, ground: false, replay: null, refined: false, trackPossible: true, job: null, jobsDown: false,
+    track: true, movers: true, wobble: 0, historyS: 3, video: true, markers: false, ground: false, replay: null, refined: undefined, trackPossible: true, job: null, jobsDown: false,
     retry: { status: 202, body: { job_id: 'job-2' }, then: RETRIED_JOB }, retried: [], asked: new Map(),
     splat: { possible: undefined, model: false, trained: false, job: null, retry: { status: 202, body: { job_id: 'splat-1' }, then: null }, retried: [] }, ...over,
   };

@@ -13,13 +13,13 @@ type Scene = Record<string, unknown>;
 /**
  * The replay that the scan whose ``scene.json`` is ``scene`` (null while it is read) and whose track is ``track`` has listed as it is opened: null where there is none, and while it is switched off.
  *
- * A track that could have one and was not given it (``refined`` frames and no entry: it was made between the two) has it asked for, once, and shows it the next time the scan is opened: the view that a
- * person is in does not change under them. A track of before cameras were put right has none, and is asked for none: its Live stays as it is.
+ * A track that could have one and was not given it (its frames say whether their cameras were put right, ``refined``, either way, and there is no entry) has it asked for, once, and shows it the next time
+ * the scan is opened: the view that a person is in does not change under them. A track of before that says neither, and is asked for none: its Live stays as it is.
  */
 export function useReplay(date: string, moment: string, scene: Scene | null, track: TrackIndex | null): ReplayProp | null {
   const on = replayShown.use()[0] === 'on';
   const listed = scene?.replay;
-  const missing = on && scene !== null && listed === undefined && !!track?.frames.some((frame) => frame.refined);
+  const missing = on && scene !== null && listed === undefined && !!track?.frames.some((frame) => frame.refined !== undefined);
   useEffect(() => {
     if (missing) backendBridge.makeReplay(moment, date).catch(() => undefined); // no token, or an older API: Live is what it is without
   }, [missing, moment, date]);

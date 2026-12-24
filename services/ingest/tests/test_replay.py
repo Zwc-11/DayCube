@@ -30,8 +30,9 @@ pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs FFmpeg
 REACH_M = 6.0  # the test track's: its wall is past it
 
 
-def scan(vault: Vault, tmp_path: Path, mover: bool = False, refined: bool = True) -> Path:
-    """A scan whose track is its own keyframes, cut at ``REACH_M``; with ``mover``, a block of the third frame's ground moves, and one of the wall past the reach."""
+def scan(vault: Vault, tmp_path: Path, mover: bool = False, refined: bool | None = True) -> Path:
+    """A scan whose track is its own keyframes, cut at ``REACH_M``; with ``mover``, a block of the third frame's ground moves, and one of the wall past the reach. ``refined``: what the
+    frames say of their cameras; None, nothing, as a track of before replays."""
     import_phone(vault, [make_model_capture(tmp_path / "drop" / "walk")], transcribe=False, say=lambda _: None)
     moment = next(vault.root.glob("*/moments/mo_scan_*"))
     said = moment / "capture" / "capture.json"
@@ -47,10 +48,11 @@ def scan(vault: Vault, tmp_path: Path, mover: bool = False, refined: bool = True
         (out / "all" / f"{n:05d}.jpg").rename(out / f"{key}.jpg")
         (out / f"{key}.f16").write_bytes(np.where(depth > REACH_M, 0, depth).astype("<f2").tobytes())
         (out / f"{key}.u8").write_bytes(moving.tobytes())
-        frames.append(
-            track.entry(key, n, 10, True, np.diag([2, 2, 1]) @ K, c2w, (width * 2, height * 2), (width, height))
-            | {"t": float(t), **({"refined": True} if refined else {})}
-        )
+        size = (width * 2, height * 2), (width, height)
+        frame = track.entry(key, n, 10, True, np.diag([2, 2, 1]) @ K, c2w, *size, bool(refined)) | {"t": float(t)}
+        if refined is None:
+            del frame["refined"]
+        frames.append(frame)
     (out / "frames.json").write_text(
         json.dumps({"version": 1, "stage": "track", "fps": 10, "history_s": 3.0, "frames": frames})
     )
@@ -193,14 +195,21 @@ def test_one_that_cannot_be_made_is_said_once_and_the_scan_is_as_it_was(vault: V
     assert replay.make(vault, moment, lines.append) is None and len(lines) == 1
 
 
-def test_a_track_of_before_cameras_were_put_right_has_none(
+def test_a_track_of_before_replays_has_none(
     vault: Vault, client: TestClient, auth: dict[str, str], tmp_path: Path
 ) -> None:
-    moment = scan(vault, tmp_path, refined=False)
+    moment = scan(vault, tmp_path, refined=None)
     before = read_json(moment / "scene.json")
     assert not replay.wanted(moment) and replay.make(vault, moment) is None
     ask = {"url": f"/moment/{moment.name}/replay", "params": {"date": moment.parent.parent.name}, "headers": auth}
     assert client.post(**ask).status_code == 409 and read_json(moment / "scene.json") == before
+
+
+def test_a_track_whose_cameras_could_not_be_put_right_has_one(vault: Vault, tmp_path: Path) -> None:
+    moment = scan(vault, tmp_path, refined=False)
+    assert not any(frame["refined"] for frame in frames_of(moment))
+    entry = replay.make(vault, moment)
+    assert entry is not None and entry["pages"] and read_json(moment / "scene.json")["replay"] == entry
 
 
 def test_it_gives_way_between_two_frames_and_leaves_nothing(vault: Vault, tmp_path: Path) -> None:

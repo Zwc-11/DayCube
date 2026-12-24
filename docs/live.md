@@ -906,7 +906,7 @@ splats drawn, each followed object's offset from where its frame saw it (metres,
 For a scan with a replay, Live is not one frame's sheet but the video's photographs around the playing time, each on its own depth, the nearest in time first and the others in its holes: what is past
 the scan's reach is there too, and what the nearest photograph hid is taken from the ones 0.1 to 0.3 s beside it where they agree about it. What moves comes from the nearest photograph
 alone, so the present stays the present: nobody is drawn at two times, and each person is one piece. It opens at a stand of its own, **Phone**, on the phone's path; Behind is one click away, and the
-stand picked last is remembered. With **Photos** switched off, for a scan without a replay (one whose track was made before its cameras were put right between the keyframes has none), and from Behind and Above over a trained splat, Live is what this page says above. How it is made, drawn and measured, and what it does over a trained
+stand picked last is remembered. With **Photos** switched off, for a scan without a replay (one whose track was made before there were replays has none), and from Behind and Above over a trained splat, Live is what this page says above. How it is made, drawn and measured, and what it does over a trained
 splat: [scan-replay.md](scan-replay.md).
 
 ## The backdrop

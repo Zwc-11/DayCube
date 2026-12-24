@@ -72,7 +72,7 @@ test('a history is drawn without the present, which the photographs have; the sw
   await expect.poll(() => state(page), { timeout: 30000 }).toMatchObject({ sheets: 1, sheet: key(30) });
 });
 
-test('a scan of before cameras were put right is asked nothing and stays as it was; one that could have a replay has it the next time it is opened', async ({ page }) => {
+test('a scan of before replays is asked nothing and stays as it was; one that could have a replay, whatever its cameras, has it the next time it is opened', async ({ page }) => {
   // The vault's token, as the desktop app gives it to the page: asking for a replay needs it.
   await page.addInitScript(() => Object.assign(window, { __DAYCUBE_DESKTOP__: { token: 'a-token' } }));
   const answers = await serveTrack(page, folder, { replay: undefined });
@@ -83,7 +83,7 @@ test('a scan of before cameras were put right is asked nothing and stays as it w
   };
   await asWithout(await open(page));
   expect(answers.asked.get('replay')).toBeUndefined();
-  answers.refined = true;
+  answers.refined = false; // a track of this version, whose cameras could not be put right
   await asWithout(await open(page));
   await expect.poll(() => answers.asked.get('replay') ?? 0).toBeGreaterThan(0);
   await page.waitForTimeout(1000);
