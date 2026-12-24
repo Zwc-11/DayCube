@@ -9,7 +9,7 @@ import { EDGE } from '../../lib/liveSheet';
 import { MAX_PHOTOS, RANKS, type ReplayPlan, isShownAt, piecesAlone, planAt, stillAt, wantedPhotos } from '../../lib/replay';
 import { trackPoseAt } from '../../lib/trackPlayer';
 import { FillChoice } from './fillChoice';
-import { WHOLE_ALPHA, drawPhotos, photoSlot, photoTarget, placePhoto } from './photoMeshes';
+import { drawPhotos, photoSlot, photoTarget, placePhoto } from './photoMeshes';
 import { ReplayPhotos } from './replayPhotos';
 import type { TrackHost } from './TrackLayer';
 
@@ -60,10 +60,10 @@ vec4 shade( vec2 at, out float depth ) {
 	still.rgb = mix( still.rgb, mix( a.rgb, b.rgb, uPhase ), agree );
 	depth = fract( ( first == swap ? texture2D( uAfterDepth, at ).r : texture2D( uBeforeDepth, at ).r ) * ${RANKS + 1}.0 );
 	vec4 fill = texture2D( uFill, at );
-	if ( ( still.a < 0.4 && fill.a > 0.75 ) || ( still.a < 0.25 && fill.a > 0.25 ) ) {
+	if ( still.a < 0.25 && fill.a > 0.25 ) { // only in holes: mixed in at the photographs' borders and depth steps too, it scored worse
 		still = fill;
 		depth = fract( texture2D( uFillDepth, at ).r * ${FILLS + 1}.0 );
-	} else if ( min( still.a, fill.a ) > 0.75 ) still.rgb = mix( fill.rgb, still.rgb, ( still.a - ${WHOLE_ALPHA} ) / ${1 - WHOLE_ALPHA} );
+	}
 	float ahead = texture2D( uPiecesDepth, at ).r;
 	bool there = still.a >= 0.25;
 	float moves = there && away( ahead ) * ${(1 - BEFORE).toFixed(2)} >= away( depth ) ? 0.0 : piece.a * uMoving;

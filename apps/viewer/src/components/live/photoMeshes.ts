@@ -19,10 +19,6 @@ const STRETCH = 10;
 /** Of a photograph from another time, a sample that no other confirmed is drawn from this far on, metres, where the track has no depth of its own: a step aside moves it little there. Chosen, not measured. */
 const FAR_M = 8;
 
-/** The alpha of a confirmed surface goes from ``WHOLE_ALPHA`` at the photograph's border to 1 at this share of its size inside: there it is mixed with one from another time, or the border is a line. */
-const BORDER = 0.05;
-export const WHOLE_ALPHA = 0.8;
-
 const VERTEX = /* glsl */ `
 uniform sampler2D uPage;
 uniform vec2 uTile, uSize;
@@ -84,9 +80,7 @@ void main() {
 #endif
 	// Each photograph's surfaces hide its own; a farther one in time shows in the holes of the nearer alone, and a depth step behind them all.
 	gl_FragDepth = ( ( least ? uRanks : uRank ) + gl_FragCoord.z ) / ( uRanks + 1.0 );
-	vec2 inside = min( vSample / uSize, 1.0 - vSample / uSize );
-	float whole = mix( ${WHOLE_ALPHA}, 1.0, smoothstep( 0.0, ${BORDER}, min( inside.x, inside.y ) ) );
-	gl_FragColor = vec4( texture2D( uPhoto, vSample / uSize ).rgb, seam ? 0.3 : confirmed ? whole : has( flags, ${FLAGS.measured}.0 ) ? 0.6 : 0.5 );
+	gl_FragColor = vec4( texture2D( uPhoto, vSample / uSize ).rgb, seam ? 0.3 : confirmed ? 1.0 : has( flags, ${FLAGS.measured}.0 ) ? 0.6 : 0.5 );
 #endif
 }`;
 
