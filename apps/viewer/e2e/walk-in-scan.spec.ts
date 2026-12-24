@@ -160,7 +160,7 @@ test('where the page may hold the mouse it turns the look, and letting it go is 
   await expect.poll(async () => (await walk(page))!.locked).toBe(true);
   await page.keyboard.press('Control+k'); // a field to type in gives the mouse back, and the walk goes on
   await expect.poll(async () => (await walk(page))?.locked).toBe(false);
-  await page.keyboard.press('Escape');
+  await page.keyboard.press('Control+k');
   await page.waitForTimeout(300);
   await page.locator(VIEW).click();
   await expect.poll(async () => (await walk(page))?.locked).toBe(true);
@@ -174,7 +174,7 @@ test('keys that a person types, and the page\'s own shortcuts, are not the walk\
   const { dialog } = await open(page);
   await begin(page, dialog);
   await page.keyboard.press('Control+k');
-  const ask = page.getByRole('dialog').last().getByRole('textbox').or(page.getByRole('dialog').last().getByRole('combobox')).first();
+  const ask = page.getByRole('textbox', { name: 'Question' });
   await expect(ask).toBeFocused();
   const from = (await walk(page))!;
   await page.keyboard.type('was  dad there');
@@ -182,10 +182,9 @@ test('keys that a person types, and the page\'s own shortcuts, are not the walk\
   await page.waitForTimeout(300);
   expect(await walk(page)).toMatchObject({ x: from.x, z: from.z });
   expect((await video(page)).paused).toBe(false);
-  await page.keyboard.press('Escape');
-  await expect(page.getByRole('dialog')).toHaveCount(1);
-  expect(await walk(page)).not.toBeNull(); // Escape was the upper dialog's
-  await page.locator(VIEW).focus().catch(() => undefined);
+  await page.keyboard.press('Control+k');
+  await expect(ask).toHaveCount(0);
+  expect(await walk(page)).not.toBeNull();
   const { to } = await hold(page, ['w'], 600);
   expect(to.z).toBeLessThan(from.z - 0.3);
 });
@@ -217,9 +216,12 @@ test('what a model painted is drawn in a walk alone, once it is switched on, wit
   expect(await painted(page)).toBeNull();
   expect(answers.asked.get('painted view.png')).toBeUndefined(); // off: not even asked for
   await imagined.click();
-  await expect.poll(async () => (await painted(page))?.drawn ?? 0, { timeout: 15000 }).toBeGreaterThan(0);
-  await expect(dialog.getByText('Imagined', { exact: true })).toBeVisible();
+  await expect.poll(async () => (await painted(page))?.views, { timeout: 15000 }).toBe(2);
+  expect((await painted(page))!.drawn).toBe(0); // it looks ahead, and what was painted is to the left
+  await expect(dialog.getByText('Imagined', { exact: true })).toHaveCount(0);
   for (let k = 0; k < 8 && (await walk(page))!.yaw < 1.3; k++) await drag(page, 200);
+  await expect.poll(async () => (await painted(page))!.drawn, { timeout: 15000 }).toBeGreaterThan(0);
+  await expect(dialog.getByText('Imagined', { exact: true })).toBeVisible();
   const at = (await walk(page))!;
   const left = [-PLANE_M, EYE_M + 0.3, at.z];
   await expect.poll(async () => away((await drawnAt(page, VIEW, { left })).left, PAINTED_COLOUR), { timeout: 15000 }).toBeLessThan(TOLERANCE);

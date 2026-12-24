@@ -453,7 +453,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                   label={`The scan in 3D: ${splat ? splatSummary(splat) : ''}`}
                 />
               )}
-              <div className="splat__controls">
+              <div className={`splat__controls${walkable ? ' splat__controls--walk' : ''}`}>
                 {!track && trackable && <TrackJobLine track={trackJob} />}
                 {splatable && <SplatJobLine splat={splatJob} possible={moment.splatPossible} />}
                 {track && (

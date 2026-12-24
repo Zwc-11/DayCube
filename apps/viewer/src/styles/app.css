@@ -3797,6 +3797,18 @@ button.np-link:hover {
   align-items: center;
 }
 
+/* With the walk's button there are more controls than fit in a row: they go on in a second, and what lies between them is the picture's. */
+.splat__controls--walk {
+  flex-wrap: wrap;
+  max-width: calc(100% - 24px);
+  pointer-events: none;
+}
+
+.splat__controls--walk > * {
+  flex-shrink: 0;
+  pointer-events: auto;
+}
+
 /* Walking in a scan (components/live/WalkLayer.tsx): what is said, the buttons, and the stick for a thumb. */
 .walk {
   position: absolute;

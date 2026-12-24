@@ -68,7 +68,7 @@ splats over the place, as without a replay ([live.md](live.md), "Present splats"
 
 ## Walk
 
-**Walk**, beside the stands of a scan with a replay, puts a person in it: W, A, S and D or the arrows go over the ground at 1.4 m/s, a comfortable walk, and with Shift at 2.5, as fast as people walk (the means of
+**Walk**, beside the stands in the dialog of a scan with a replay (not on the day's stage, whose time is the day's), puts a person in it: W, A, S and D or the arrows go over the ground at 1.4 m/s, a comfortable walk, and with Shift at 2.5, as fast as people walk (the means of
 230 adults: Bohannon, *Age and Ageing* 26:15, 1997, [doi:10.1093/ageing/26.1.15](https://doi.org/10.1093/ageing/26.1.15)). The mouse turns the look: the page holds it (pointer lock), and where a browser does not let it, a drag does. On a screen that is
 touched one finger looks and a stick walks. The space bar stops the time and starts it. Escape, or the button, leaves, and the camera is back at the stand it came from. `components/live/WalkLayer.tsx` reads all of that,
 `lib/walk.ts` has the steps.
