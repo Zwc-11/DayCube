@@ -1,4 +1,4 @@
-import type { SceneReplay, TrackFrame } from '@daycube/api-client';
+import type { PaintedPages, SceneReplay, TrackFrame } from '@daycube/api-client';
 import { TIME_EPS_S } from './trackPlayer';
 
 /**
@@ -17,10 +17,10 @@ export const RANKS = 3;
  *  frames within it and no more; a gap in a track shows today's view. The present stays the present: docs/live.md, "The replay". */
 export const NEAR_S = 0.35;
 
-/** Photographs kept in memory: ``2 * RANKS`` that a time draws and the next 0.4 s (ten as in that experiment). */
+/** Photographs kept in memory for the time: ``2 * RANKS`` that it draws and the next 0.4 s (ten as in that experiment). */
 export const MAX_PHOTOS = 10;
 
-/** One photograph of a draw: the track's frame, its side of the time (0 at or before it, 1 after it) and its rank there (0 the nearest). ``still``: only what does not move is taken from it. */
+/** One photograph of a draw: the track's frame, its side of the time (0 at or before it, 1 after it) and its rank there (0 the nearest; -1: only what moves is taken from it). ``still``: only what does not move is taken from it. */
 export interface Source {
   frame: number;
   side: 0 | 1;
@@ -54,6 +54,28 @@ export function parseReplay(entry: unknown, count: number): SceneReplay | null {
   return null;
 }
 
+/** Where the files of painted views are: folders of their own beside the replay's pages. */
+const PAINTED = 'replay/painted/(?:[\\w-]+/)*';
+
+/** The replay's ``painted`` as the viewer takes it; null for none, and (said in the console) for one it cannot draw. */
+export function parsePainted(entry: unknown): PaintedPages | null {
+  if (!entry || typeof entry !== 'object') return null;
+  const p = entry as Partial<PaintedPages>;
+  const whole =
+    p.version === 1 && [p.width, p.height, p.columns, p.rows, p.frames].every(isCount) && typeof p.model === 'string' && Array.isArray(p.pages) &&
+    p.pages.length === Math.ceil((p.frames as number) / ((p.columns as number) * (p.rows as number))) && p.pages.every((page) => new RegExp(`^${PAINTED}[\\w-]+\\.png$`).test(page)) &&
+    new RegExp(`^${PAINTED}views\\.json$`).test(p.views ?? '') && (p.mattes === undefined || new RegExp(`^${PAINTED}[\\w-]+$`).test(p.mattes));
+  if (whole) return p as PaintedPages;
+  console.warn("The scan's painted views are not ones this viewer draws:", p.version, p.frames);
+  return null;
+}
+
+/** Whether ``view``, of a painted entry's own list, says where it was painted from and has a picture beside the list. */
+export function isPaintedView(view: TrackFrame | undefined): boolean {
+  const matrix = (m: unknown, rows: number, columns: number): boolean => Array.isArray(m) && m.length === rows && m.every((row) => Array.isArray(row) && row.length === columns && row.every(Number.isFinite));
+  return !!view && typeof view.key === 'string' && matrix(view.K, 3, 3) && matrix(view.c2w, 4, 4) && isCount(view.image?.w) && isCount(view.image?.h) && /^[\w-]+\.\w+$/.test(view.image.file ?? '');
+}
+
 /** The page of frame ``k`` and the first texel there of its two tiles, ``width`` wide each: the still world, and to the right of it the pieces. */
 export function tileOf(index: Pick<SceneReplay, 'columns' | 'rows' | 'width' | 'height'>, k: number): { page: number; x: number; y: number } {
   const perPage = index.columns * index.rows;
@@ -85,6 +107,12 @@ export function planAt(frames: readonly Pick<TrackFrame, 't'>[], t: number, leav
     }
   }
   return { sources, phase, nearest };
+}
+
+/** ``plan`` for a camera that is not beside the phone: of the photographs near the time only what moves is taken, from the nearest (in no slot of the still world's: rank -1). */
+export function piecesAlone(plan: ReplayPlan): ReplayPlan {
+  const moves = plan.sources.filter((s) => !s.still);
+  return { ...plan, phase: 0, sources: moves.map((s) => ({ ...s, rank: -1 })) };
 }
 
 /** The photographs to have loaded at ``t``: the nearest first, the rest of the draw, then the next ones up to ``MAX_PHOTOS``. */

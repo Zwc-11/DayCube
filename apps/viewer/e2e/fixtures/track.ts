@@ -5,7 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { Page } from '@playwright/test';
 import { DAY, MOMENT } from './scanScene';
-import { flatQuadsGlb } from './meshView';
+import { flatQuadsGlb, glb } from './meshView';
 import { GROUND_TEXTURE, groundPictures, png } from './groundPicture';
 
 // A scan's track (docs/live.md, "The track") for the specs of the 3D that plays with the video: a few seconds of a plane at a
@@ -132,6 +132,35 @@ export function replayPage(movers: boolean): Buffer {
 export const replayMatte = (movers: boolean): Buffer =>
   png(DEPTH.w, DEPTH.h, 3, (c, r) => (movers && isMover(c, r) ? [255, 255, 255] : [0, 0, 0]));
 
+/** Where the wall of ``TrackAnswers.wall`` stands, metres to the right of the walk: along all of it, 2.4 m high. */
+export const WALL_X = 1.5;
+
+/** The ground and that wall, whose vertices are as close as a scan's: a walker is stopped by them. */
+function walledGlb(): Buffer {
+  const [across, up, side] = [161, 25, 0.1];
+  const positions = [[-6, 0, -12], [6, 0, -12], [6, 0, 4], [-6, 0, 4]].flat();
+  const indices = [0, 1, 2, 0, 2, 3];
+  for (let j = 0; j < up; j++) for (let i = 0; i < across; i++) positions.push(WALL_X, j * side, -12 + i * side);
+  for (let j = 0; j < up - 1; j++) for (let i = 0; i < across - 1; i++) {
+    const a = 4 + j * across + i;
+    indices.push(a, a + 1, a + across, a + 1, a + across + 1, a + across);
+  }
+  return glb(positions, positions.map((_, k) => [0.3, 0.34, 0.3][k % 3]), indices);
+}
+
+// Painted views (docs/scan-replay.md, "Painted pages") of the specs' own: from the walk, each looking straight to the left, where nothing was filmed, at a plane ``PLANE_M`` away.
+/** The colour of the painted views, none of the photographs' and not the mesh's. */
+export const PAINTED_COLOUR = [250, 130, 20] as const;
+const PAINTED_IN = 'replay/painted';
+export const paintedEntry = (count: number) => ({
+  version: 1, model: 'a test', width: DEPTH.w, height: DEPTH.h, columns: COLUMNS, rows: 40, frames: count, pages: [`${PAINTED_IN}/${count}/grid000.png`], views: `${PAINTED_IN}/views.json`,
+});
+const paintedViews = (count: number) => ({
+  frames: Array.from({ length: count }, (_, k) => ({
+    key: `p${k}`, t: 0, K: [[FX, 0, IMAGE.w / 2], [0, FX, IMAGE.h / 2], [0, 0, 1]], c2w: [[0, 0, -1, 0], [0, -1, 0, EYE_M], [-1, 0, 0, -k], [0, 0, 0, 1]], image: { file: 'view.png', w: IMAGE.w, h: IMAGE.h },
+  })),
+});
+
 const hex = ([r, g, b]: readonly number[]) => [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('');
 
 /** What the track folder is made of: the pictures and the whole video, in a folder of their own that ``dispose`` removes. */
@@ -194,6 +223,10 @@ export interface TrackAnswers {
   trackPossible: boolean | undefined;
   /** The mesh has a ground texture (``mesh.ground.texture``, ``fixtures/groundPicture.ts``) and the files of it are served. */
   ground: boolean;
+  /** A wall stands to the right of the walk (``WALL_X``). */
+  wall: boolean;
+  /** How many views a model has painted of the place (``replay.painted``): 0, none listed. */
+  painted: number;
   /** ``scene.replay`` (``REPLAY``), its page served: a replay to draw; null, none and none to ask for; undefined, one that the viewer asks for (``POST /moment/<id>/replay``, which gives it). */
   replay: typeof REPLAY | { track: string; failed: true } | null | undefined;
   /** What the track's frames say of their cameras: put right between the keyframes or not; undefined, nothing, as a track of before replays, which has none. */
@@ -297,13 +330,13 @@ function ranged(body: Buffer, range: string | undefined, type: string) {
  */
 export async function serveTrack(page: Page, folder: TrackFolder, over: Partial<TrackAnswers> = {}): Promise<TrackAnswers> {
   const answers: TrackAnswers = {
-    track: true, movers: true, wobble: 0, historyS: 3, video: true, markers: false, ground: false, replay: null, refined: undefined, trackPossible: true, job: null, jobsDown: false,
+    track: true, movers: true, wobble: 0, historyS: 3, video: true, markers: false, ground: false, wall: false, painted: 0, replay: null, refined: undefined, trackPossible: true, job: null, jobsDown: false,
     retry: { status: 202, body: { job_id: 'job-2' }, then: RETRIED_JOB }, retried: [], asked: new Map(),
     splat: { possible: undefined, model: false, trained: false, job: null, retry: { status: 202, body: { job_id: 'splat-1' }, then: null }, retried: [] }, ...over,
   };
   const count = (name: string) => answers.asked.set(name, (answers.asked.get(name) ?? 0) + 1);
   const depth = depthFile();
-  const ground = flatQuadsGlb([{ y: 0, x: [-6, 6], z: [-12, 4], colour: [0.3, 0.34, 0.3] }]);
+  const ground = answers.wall ? walledGlb() : flatQuadsGlb([{ y: 0, x: [-6, 6], z: [-12, 4], colour: [0.3, 0.34, 0.3] }]);
   const points = answers.markers ? markerFile() : splatFile();
   await page.route(new RegExp(`/api/moment/${MOMENT}\\?`), async (route) => {
     count('moment');
@@ -314,7 +347,7 @@ export async function serveTrack(page: Page, folder: TrackFolder, over: Partial<
         scene: {
           ...real.scene,
           backdrop: null, // none, and none to ask for (backdrop.spec.ts has them)
-          ...(answers.replay === undefined ? {} : { replay: answers.replay }),
+          ...(answers.replay === undefined ? {} : { replay: answers.replay && answers.painted ? { ...answers.replay, painted: paintedEntry(answers.painted) } : answers.replay }),
           mesh: answers.ground ? { ...MESH, ground: { height: 0, cells: 2, area_m2: 192, texture: GROUND_TEXTURE } } : MESH,
           splat: {
             ...SPLAT,
@@ -357,6 +390,12 @@ export async function serveTrack(page: Page, folder: TrackFolder, over: Partial<
   await page.route(`**${SCAN}/${REPLAY.pages[0]}`, (route) => (count('grid'), route.fulfill({ body: replayPage(answers.movers), contentType: 'image/png' })));
   await page.route(`**${SCAN}/${REPLAY.mattes}/*.png`, (route) => (count('matte'), route.fulfill({ body: replayMatte(answers.movers), contentType: 'image/png' })));
   await page.route(new RegExp(`/api/moment/${MOMENT}/replay\\?date=${DAY}$`), (route) => (count('replay'), route.fulfill({ json: { replay: REPLAY } })));
+  await page.route(`**${SCAN}/${PAINTED_IN}/**`, (route) => {
+    const name = route.request().url().split('/').pop()!;
+    count(`painted ${name}`);
+    if (name === 'views.json') return route.fulfill({ json: paintedViews(answers.painted) });
+    return route.fulfill({ contentType: 'image/png', body: name === 'view.png' ? png(IMAGE.w, IMAGE.h, 3, () => [...PAINTED_COLOUR]) : replayPage(false) });
+  });
   if (answers.ground) {
     const pictures = groundPictures();
     await page.route(`**${SCAN}/${GROUND_TEXTURE.colour}`, (route) => route.fulfill({ body: pictures.colour, contentType: 'image/png' }));

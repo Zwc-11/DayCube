@@ -14,8 +14,8 @@ It was measured and tested in a browser that draws on the processor. It has not 
 frames (the job then goes on with the replay alone, the track being made), and is worked on 128 frames at a time, so that a long video takes no more memory than a short one. If it fails, the log says so in one line, Live is what it is
 without, and `scene.json` keeps `{"track": ..., "failed": true}`: it is not tried again for that track. A new track makes the old replay void. The old folder goes once `scene.json` names the new one.
 
-Only a track whose cameras were put right between the keyframes has one (`refined` frames in `track/frames.json`), as it was measured with those. An older scan stays as it is. A scan whose track could have a replay and has none is given it when
-the viewer opens it (`POST /moment/{id}/replay`, [api.md](api.md)), and shows it the next time it is opened, so that nothing changes under a person who looks.
+Only a track whose frames say whether their cameras were put right (`refined` in `track/frames.json`, true or false) has one: every track since there are replays, also where the cameras could not be put right
+(measured below). A track of before says neither, and that scan stays as it is. A scan whose track could have a replay and has none is given it when the viewer opens it (`POST /moment/{id}/replay`, [api.md](api.md)), and shows it the next time it is opened, so that nothing changes under a person who looks.
 
 `scene.json` gets an entry, `replay`, and the moment a folder named by its content:
 
@@ -46,12 +46,18 @@ The still world's flags are 1 measured (the track's own depth), 2 confirmed, 4 m
 - **The present stays the present.** What moves is taken from the photograph nearest in time alone, so nobody is drawn at two times. With **Figures** on, no photograph shows a person.
 - A triangle over a depth step is left out where the camera sees it wider than the photograph did (`STREAK`): that is a streak from a thing to what is behind it. Where the depth of the finished picture
   steps, a pixel is mixed with its neighbours over half a sample of the grid, so that an edge is not a stair.
-- At most ten photographs, their mattes and three pages are in memory.
+- **From any time.** The place stands still. What those photographs leave open of it is filled by up to six others of the scan, whatever their time, that looked there (`lib/fillers.ts`): each is the one that adds
+  the most to what is seen, and to how much like this view's its own look was. Only what does not move is taken from them, and only what other photographs confirm or what is past the track's reach (a far wall, the sky).
+  They are chosen again after 15 cm, 5 degrees or half a second, and a new choice is drawn once all of it is on the card. Where they have nothing the mesh shows, and where that has nothing, the backdrop. Not over a
+  trained splat: it has the place itself.
+- Of each photograph the card is given its picture, its matte and its own tiles, cut from a page that is decoded once: a quarter of a megabyte and not a page's sixteen. At most 22 photographs and six decoded pages
+  are in memory.
 - **Photos**, beside **Figures**, turns it off and on, and is remembered. Off is Live as it was. So is a scan whose files are missing or are another track's, and a view whose graphics card refuses the
   replay's programs or targets: the track's sheet leaves the present to the replay only once a frame of it was drawn.
 - With **History** above 0 the sheets of the frames before the present are drawn too, and the present is the replay's alone, so that nobody is drawn by both.
 
-**Where Live opens.** A scan with a replay opens Live at the stand **Phone**: half a metre behind the phone, on its path without the shake of the hand (`lib/meshStand.ts`). **Camera**, **Behind** and
+**Where Live opens.** A scan with a replay opens Live at the stand **Phone**: half a metre behind the phone, on its path without the shake of the hand (`lib/meshStand.ts`). At this stand the view is no wider, up and down, than the photographs (`standLens`): the view's own field, 80
+degrees, is wider than a video held level (55 to 67), and showed over and under it what the phone never filmed while it stood still. **Camera**, **Behind** and
 **Above** are as they were, one click away, and the stand last picked in such a scan is the one the next opens at (`lib/useStand.ts`). A scan without a replay opens Behind, as before.
 
 **How far.** Over the mesh the replay is shown up to `REACH_M`, 8.1 m from the phone's place at the time, the farthest place measured. Beyond it Live is the track's sheet: a cut, not a fade, or a person would be seen twice.
@@ -59,6 +65,42 @@ The still world's flags are 1 measured (the track's own depth), 2 confirmed, 4 m
 **Over a trained splat** the replay is drawn at the stands Phone and Camera, up to `SPLAT_REACH_M`, 2 m from the phone's place, the farthest from the path that people were scored there. What moves is the photographs', since the splat is trained without it, and so is
 what the splat leaves open: their still world is drawn behind the splats too. The still place itself is the photographs' on the phone's path (`STILL_FULL_M`, 0.6 m) and the splat's from 1 m on (`STILL_GONE_M`). Behind and Above, Live is the present's
 splats over the place, as without a replay ([live.md](live.md), "Present splats"). The measurements behind that are below, and they are few: six pictures of one walk, and one simulated walk.
+
+## Walk
+
+**Walk**, beside the stands of a scan with a replay, puts a person in it: W, A, S and D or the arrows go over the ground at 1.4 m/s, a comfortable walk, and with Shift at 2.5, as fast as people walk (the means of
+230 adults: Bohannon, *Age and Ageing* 26:15, 1997, [doi:10.1093/ageing/26.1.15](https://doi.org/10.1093/ageing/26.1.15)). The mouse turns the look: the page holds it (pointer lock), and where a browser does not let it, a drag does. On a screen that is
+touched one finger looks and a stick walks. The space bar stops the time and starts it. Escape, or the button, leaves, and the camera is back at the stand it came from. `components/live/WalkLayer.tsx` reads all of that,
+`lib/walk.ts` has the steps.
+
+- **Time** is the video's. It goes on wherever the person is, and round and round; when they leave, the video is paused if it was.
+- **The eye** is as high over the scan's ground (`mesh.ground`) as the phone was held, in the median. The ground is one level plane, so where the phone's path climbs or falls by more than a hand does (0.25 m), the
+  eye does too, there and beside it.
+- **Walls.** The mesh stops the walker at half a person's width, and is walked along. A cell of 10 cm stands in the way where the mesh is at three or more levels of 15 cm between 35 cm over the ground and the eye
+  (`lib/solid.ts`): a wall, and not a kerb, a table's edge or a speck. Where the phone went is free. What the scan did not see does not stop anybody.
+- **What is drawn.** Within a metre of the phone's place at the time it is what Live shows there. Farther off the place is the photographs of any time that look the walker's way, and what moves is the one's at the
+  time, on its planes. The rest is the mesh and the backdrop.
+- **How far.** `reach(position, heading)` (`lib/reach.ts`) says from 0 to 1 how well the picture holds: whole to 1 m from the nearest photograph's place, where it still scores better than Live did on the path before
+  there were replays (below), none at 6.7 m, where a third of it is missing, and by the share of the view's width that a photograph looked at. On the way out the pace falls with it, to nothing at 6.7 m; on the way back
+  it is whole. Under 0.35 the view says that little was filmed there. Views that a model painted count as photographs.
+- **Keys.** The walk's are read before the page's own (Escape closes a dialog, the space bar plays the day), and not while a person types, holds Ctrl, Alt or Cmd (Ctrl K asks, Ctrl Alt P pauses the capture), or has another dialog over the scan's.
+  A slider or a player that has the focus keeps the arrows and the space bar.
+
+## Painted pages
+
+`scene.json`'s `replay` may have `painted`: views of the place that a model painted where nothing was filmed. Nothing makes them yet; the viewer draws them if they are there. The entry has the replay's `version`, `width`,
+`height`, `columns`, `rows`, `frames` and `pages`, `mattes` if something painted moves, and two of its own:
+
+| Field | What it is |
+| --- | --- |
+| `model` | The model that painted them |
+| `views` | `replay/painted/.../views.json`: the painted views in the pages' order, in the form of `track/frames.json` (`frames`, each with `key`, `t`, `K`, `c2w` and `image`), their pictures beside it |
+
+All its files are under `replay/painted/`. The pages' flags mean what the replay's do: of a view that is not the first choice only samples flagged confirmed, or not measured at all, are drawn. While somebody walks the
+entry is read again every three seconds: views may be added, and a file or a `key` once listed must not change (a page that was not full is written anew under another name). A new track makes them void with the replay.
+
+They are drawn in a walk alone, up to six, chosen as the photographs from any time are, and over the backdrop but under the mesh and the photographs (`components/live/PaintedLayer.tsx`): what was filmed is there wherever there is any. The **Imagined** switch, off
+until a person asks for it, shows them, with its badge while any is drawn; until then their pictures are not asked for. The card is given one a frame.
 
 ## Measured
 

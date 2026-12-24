@@ -42,14 +42,16 @@ interface ImaginedBarProps {
   on: boolean;
   /** Its points are in the mesh view and drawn. */
   drawn: boolean;
+  /** Views that a model painted for somebody who walks (``PaintedLayer``): there are some, and some are drawn. */
+  painted?: { listed: boolean; drawn: boolean };
   onToggle: () => void;
 }
 
 /**
  * Over the mesh view's corner: while a model is painting, how far it is; the toggle of the Imagined
- * layer, the badge while its points show, and the button that plays the fly-through.
+ * layer, the badge while its points show, and the button that plays the fly-through. The same badge and switch are the painted views' in a walk.
  */
-export const ImaginedBar: React.FC<ImaginedBarProps> = ({ imagined, on, drawn, onToggle }) => {
+export const ImaginedBar: React.FC<ImaginedBarProps> = ({ imagined, on, drawn, painted, onToggle }) => {
   const { layer } = imagined;
   const job = useImagineJob(imagined.moment, imagined.onMade);
   const [playing, setPlaying] = useState(false);
@@ -60,14 +62,12 @@ export const ImaginedBar: React.FC<ImaginedBarProps> = ({ imagined, on, drawn, o
           {imagineStatus(job.message)}
         </span>
       )}
-      {layer && drawn && <span className="imagined__badge">{imaginedBadge(layer.painted_share)}</span>}
+      {painted?.drawn ? <span className="imagined__badge">Imagined</span> : layer && drawn && <span className="imagined__badge">{imaginedBadge(layer.painted_share)}</span>}
+      {(layer || painted?.listed) && <ImaginedSwitch on={on} onToggle={onToggle} />}
       {layer && (
-        <>
-          <ImaginedSwitch on={on} onToggle={onToggle} />
-          <button type="button" className="icon-btn icon-btn--sm" aria-label="Fly-through" title="Play the imagined fly-through" onClick={() => setPlaying(true)}>
-            <Clapperboard size={15} aria-hidden />
-          </button>
-        </>
+        <button type="button" className="icon-btn icon-btn--sm" aria-label="Fly-through" title="Play the imagined fly-through" onClick={() => setPlaying(true)}>
+          <Clapperboard size={15} aria-hidden />
+        </button>
       )}
       {layer && playing && <ImaginedClip src={layer.chase} onClose={() => setPlaying(false)} />}
     </div>

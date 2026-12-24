@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Footprints, X } from 'lucide-react';
+import { Footprints, PersonStanding, X } from 'lucide-react';
 import type { MomentSpeech, SceneMesh, SceneSplat } from '@daycube/api-client';
 import { backendBridge } from '../../lib/backendBridge';
 import { BACKDROP_HINT, meshSummary, pointsTab, splatSummary } from '../../lib/scanWording';
@@ -10,11 +10,13 @@ import { useStand } from '../../lib/useStand';
 import { DEFAULT_HISTORY_S } from '../../lib/lifetime';
 import { MAX_FPS, historyLimitS } from '../../lib/trackPlayer';
 import { useObjectTracks } from '../../lib/useObjectTracks';
+import { usePainted } from '../../lib/usePainted';
 import { useTrackIndex } from '../../lib/useTrackIndex';
 import { useSplatJob } from '../../lib/useSplatJob';
 import { useTrackJob } from '../../lib/useTrackJob';
 import { useVideoClock } from '../../lib/useVideoClock';
 import type { TrackProp } from '../live/TrackLayer';
+import type { WalkProp } from '../live/WalkLayer';
 import { Dialog } from '../ui';
 import { CameraMap } from './CameraMap';
 import { StandButtons } from './StandButtons';
@@ -211,6 +213,34 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   // What the track found in the video (docs/live.md "Things as objects"), drawn as figures in Live: on whenever the track has any, until the person turns them off.
   const objectTracks = useObjectTracks(trackUrl, trackIndex);
   const [figures, setFigures] = useState(true);
+  // Walking in the scan (docs/scan-replay.md, "Walk"): only where its photographs are drawn, in Live. Time goes on meanwhile, round and round, and is as it was when the walk is left.
+  const [wantsWalk, setWalk] = useState(false);
+  const walking = wantsWalk && replay !== null && layer === 'live' && view !== 'video';
+  useEffect(() => {
+    if (wantsWalk && !walking) setWalk(false); // Memory, the video or the switch of the photographs ended it
+  }, [wantsWalk, walking]);
+  const [paused, setPaused] = useState(false);
+  const painted = usePainted(date, momentId, walking);
+  const leaveWalk = useCallback(() => {
+    setWalk(false);
+    setFollowing(true); // back to the stand
+  }, []);
+  useEffect(() => {
+    if (!walking || !videoEl) return;
+    const { paused: was, loop } = videoEl;
+    const say = () => setPaused(videoEl.paused);
+    videoEl.loop = true;
+    videoEl.addEventListener('play', say);
+    videoEl.addEventListener('pause', say);
+    videoEl.play().catch(say); // a browser that wants a press first: the walk goes on in a moment that stands still
+    say();
+    return () => {
+      videoEl.removeEventListener('play', say);
+      videoEl.removeEventListener('pause', say);
+      videoEl.loop = loop;
+      if (was) videoEl.pause();
+    };
+  }, [walking, videoEl]);
 
   useEffect(() => {
     let live = true;
@@ -339,6 +369,15 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
       ? { index: trackIndex, base: trackUrl, live, historyS: history, clock: videoClock, objects: figures ? objectTracks : null, followed: objectTracks }
       : undefined;
 
+  const walkable = live && replay !== null && !!track && mesh !== null && !!moment.splatCameras;
+  const walk: WalkProp | null =
+    walking && walkable
+      ? {
+          mesh: file(mesh.file) ?? '', ground: mesh.ground?.height ?? null, painted, paused, onLeave: leaveWalk,
+          onPause: () => void (videoEl?.paused ? videoEl.play().catch(() => undefined) : videoEl?.pause()),
+        }
+      : null;
+
   return (
     <Dialog onClose={onClose} title={meta.title ?? 'Moment'} className="viewer">
       <div className="dialog__head">
@@ -383,8 +422,9 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                   pictures={backendBridge.assetUrl(date, `moments/${meta.id}/mesh/frames/`)}
                   t={t}
                   clock={readVideo}
-                  following={following}
-                  stand={stand}
+                  following={following && !walk}
+                  stand={walk ? 'phone' : stand}
+                  walk={walk}
                   imagined={{ moment: meta.id, layer: moment.imagined, onMade: readImagined }}
                   track={track}
                   ground={ground}
@@ -400,8 +440,9 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                   bounds={splat!.bounds}
                   t={t}
                   clock={readVideo}
-                  following={following}
-                  stand={opensWithReplay ? stand : undefined}
+                  following={following && !walk}
+                  stand={walk ? 'phone' : opensWithReplay ? stand : undefined}
+                  walk={walk}
                   track={track}
                   ground={ground}
                   backdrop={backdrop}
@@ -459,13 +500,20 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                     )}
                   </>
                 )}
-                {!following && moment.splatCameras && (
+                {!following && !walk && moment.splatCameras && (
                   <button type="button" className="btn btn--secondary btn--sm" onClick={() => setFollowing(true)}>
                     <Footprints size={14} aria-hidden /> Follow the walk
                   </button>
                 )}
                 {(meshUrl || (track && live && opensWithReplay)) && moment.splatCameras && (
-                  <StandButtons stand={stand} replay={opensWithReplay} following={following} onPick={(picked) => { pickStand(picked); setFollowing(true); }} />
+                  <StandButtons stand={stand} replay={opensWithReplay} following={following && !walk} onPick={(picked) => { setWalk(false); pickStand(picked); setFollowing(true); }} />
+                )}
+                {walkable && (
+                  <div className="seg seg--sm">
+                    <button type="button" className="seg__item" aria-pressed={walk !== null} title="Walk around in the scan, at a person's height" onClick={() => (walk ? leaveWalk() : setWalk(true))}>
+                      <PersonStanding size={14} aria-hidden /> Walk
+                    </button>
+                  </div>
                 )}
                 {scenes.length > 1 && (
                   <div className="seg seg--sm" role="group" aria-label="Scene">

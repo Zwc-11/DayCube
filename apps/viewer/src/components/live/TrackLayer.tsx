@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { type Camera, Group, Mesh, type Scene } from 'three';
+import { type BufferGeometry, type Camera, Group, Mesh, type Scene } from 'three';
 import type { TrackIndex } from '@daycube/api-client';
 import type { ObjectTracks } from '../../lib/objectTracks';
 import { historyLimitS, shownAt, wantedAt } from '../../lib/trackPlayer';
@@ -39,6 +39,11 @@ export interface TrackHost {
   memory?: Scene;
   /** The largest texture the view's GPU takes, texels on a side. */
   maxTexture?: number;
+  /** What the pointer is over, and the controls that turn the camera with it: a walk (``WalkLayer``) reads the one and switches the other off. */
+  element?: HTMLElement;
+  controls?: { enabled: boolean };
+  /** The scan's mesh, in the world, where the view has it. */
+  surfaces?: () => BufferGeometry[];
 }
 
 /** What a view is told of its moment's track. The Splat view draws it as splats in the place's pass (``PresentLayer``); this layer is the

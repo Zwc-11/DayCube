@@ -3,7 +3,7 @@ import type { SplatCameras, TrackIndex } from '@daycube/api-client';
 import { SceneResources } from '../../lib/sceneResources';
 import { createCameraPose, poseAt, type CameraPose } from '../../lib/cameraPose';
 import { LIVE_STAND, trackHeadings, trackPoseAt } from '../../lib/trackPlayer';
-import { FIRST_HEADING, type Bounds, type Heading, type Stand, onPhone, smoothedHeading, smoothedPose, standView } from '../../lib/meshStand';
+import { FIRST_HEADING, type Bounds, type Heading, type Stand, onPhone, smoothedHeading, smoothedPose, standLens, standView } from '../../lib/meshStand';
 import { BackdropLayer } from '../live/BackdropLayer';
 import { GroundLayer, type GroundProp } from '../live/GroundLayer';
 import { ObjectLayer } from '../live/ObjectLayer';
@@ -11,6 +11,7 @@ import { type PresentHost, PresentLayer } from '../live/PresentLayer';
 import { ReplayLayer, type ReplayProp } from '../live/ReplayLayer';
 import { Receivers, ShadowRig } from '../live/shadowRig';
 import { TrackLayer, type TrackHost, type TrackProp } from '../live/TrackLayer';
+import { WalkLayer, type WalkProp } from '../live/WalkLayer';
 import type { BackdropProp } from '../../lib/backdrop';
 import { showImagined, useImaginedShown } from '../../lib/imaginedSetting';
 import { imaginedBadge } from '../../lib/scanWording';
@@ -132,6 +133,8 @@ interface SplatViewProps {
   imagined?: ImaginedSplats | null;
   /** The view has the switch of the imagined part (the scan's dialog). The day's stage has none, and goes by the same choice. */
   imaginedSwitch?: boolean;
+  /** A person walks in the scan (``WalkLayer``): the camera is theirs, and ``following`` is false. */
+  walk?: WalkProp | null;
 }
 
 type Live = {
@@ -141,7 +144,9 @@ type Live = {
   /** The three.js scene the track's layer is added to: drawn after the splats, over them (``scene`` below is the splat budget's). */
   threeScene: import('three').Scene;
   camera: import('three').PerspectiveCamera;
-  controls: { target: import('three').Vector3; update: () => void };
+  /** The camera's vertical field, degrees, but where the stand has its own (``standLens``). */
+  fov: number;
+  controls: { target: import('three').Vector3; update: () => void; enabled: boolean };
   /** Keep drawing for a while: something changed. */
   touch: (ms?: number) => void;
   /** Frames drawn, for the end-to-end tests. */
@@ -171,6 +176,8 @@ export function follow(v: Live, cameras: SplatCameras, t: number, track: TrackIn
     const pose = stand === 'phone' ? smoothedPose(path, t) : trackPoseAt(track.frames, t, v.pose);
     v.heading = smoothedHeading(path.times, path.forwards, t, v.heading);
     const view = standView(stand, pose.position, pose.forward, v.heading, bounds);
+    v.camera.fov = standLens(stand, v.fov, track.frames[0]);
+    v.camera.updateProjectionMatrix();
     v.camera.position.set(...view.position);
     v.controls.target.set(...view.target);
   } else {
@@ -190,7 +197,7 @@ function gpuHint(gpu: GpuInfo): string {
   return `${drawn} On a laptop with an NVIDIA GPU, set this browser to High performance: Windows Settings › System › Display › Graphics.`;
 }
 
-const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, following, onLookAround, label, track, stand = LIVE_STAND, replay, ground, backdrop, present = false, imagined = null, imaginedSwitch = true }) => {
+const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, following, onLookAround, label, track, stand = LIVE_STAND, replay, ground, backdrop, present = false, imagined = null, imaginedSwitch = true, walk = null }) => {
   const root = useRef<HTMLDivElement>(null);
   const live = useRef<Live | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
@@ -200,6 +207,7 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
   const [quality, setQuality] = useState<{ gpu: GpuInfo; budget: Budget } | null>(null);
   const [host, setHost] = useState<TrackHost | null>(null);
   const covers = useRef(false);
+  const [painted, setPainted] = useState(false); // painted views are drawn, for somebody who walks
   const [presentHost, setPresentHost] = useState<PresentHost | null>(null);
   // The present's splats could not be built for this scene: Live falls back to the sheets until another scene is opened.
   const [sheetsOnly, setSheetsOnly] = useState(false);
@@ -298,11 +306,11 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
       const splatMesh = (from: string, lod: boolean, onProgress?: (e: ProgressEvent) => void) =>
         new SplatMesh({ url: from, fileType: SplatFileType.SPLAT, lod, lodAbove: LOD_ABOVE, extSplats: true, onProgress });
       const v: Live = {
-        camera, controls, touch, threeScene: overlay, frames: 0, pose: createCameraPose(), heading: FIRST_HEADING, gpu, budget, timed: Boolean(timer), frameMs: [], stalls: [],
+        camera, fov: camera.fov, controls, touch, threeScene: overlay, frames: 0, pose: createCameraPose(), heading: FIRST_HEADING, gpu, budget, timed: Boolean(timer), frameMs: [], stalls: [],
         place: scene, splatMesh, imagined: null,
       };
       live.current = v;
-      setHost({ scene: overlay, touch, camera, receivers: new Receivers(), memory: scene, maxTexture: renderer.capabilities.maxTextureSize });
+      setHost({ scene: overlay, touch, camera, receivers: new Receivers(), memory: scene, maxTexture: renderer.capabilities.maxTextureSize, element: el, controls });
       // A new budget shows in the next frame drawn anyway; it does not draw one itself, so the
       // view still rests when still.
       const apply = (next: Budget) => {
@@ -521,10 +529,10 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
           </div>
         )}
       </div>
-      {state === 'ready' && (gpuLine || imagined) && (
+      {state === 'ready' && (gpuLine || imagined || walk?.painted) && (
         <div className="splat__corner">
-          {imagined && imaginedIn && on && <span className="imagined__badge">{imaginedBadge(imagined.share)}</span>}
-          {imagined && imaginedSwitch && <ImaginedSwitch on={on} onToggle={() => showImagined(!on)} />}
+          {painted ? <span className="imagined__badge">Imagined</span> : imagined && imaginedIn && on && <span className="imagined__badge">{imaginedBadge(imagined.share)}</span>}
+          {(imagined || walk?.painted) && imaginedSwitch && <ImaginedSwitch on={on} onToggle={() => showImagined(!on)} />}
           {gpuLine && quality && (
             <div className="splat__gpu num" data-testid="splat-gpu" data-kind={quality.gpu.kind} title={gpuHint(quality.gpu)}>
               {budgetLabel(quality.gpu, quality.budget)}
@@ -540,7 +548,8 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
         ) : (
           <TrackLayer host={host} {...track} covers={covers} />
         ))}
-      {track && replay && (!present || onPhone(stand)) && <ReplayLayer host={host} replay={replay} splat={present} track={track} covers={covers} />}
+      {track && replay && (!present || onPhone(stand)) && <ReplayLayer host={host} replay={replay} splat={present} track={track} walking={!!walk} covers={covers} />}
+      {track && walk && state === 'ready' && <WalkLayer host={host} {...walk} track={track} imagined={on} onPainted={setPainted} />}
       {track?.objects && <ObjectLayer host={host} objects={track.objects} live={track.live} clock={track.clock} />}
     </>
   );

@@ -3797,6 +3797,84 @@ button.np-link:hover {
   align-items: center;
 }
 
+/* Walking in a scan (components/live/WalkLayer.tsx): what is said, the buttons, and the stick for a thumb. */
+.walk {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.walk__note {
+  position: absolute;
+  top: 60px;
+  left: 12px;
+  margin: 0;
+  padding: 6px 12px;
+  border-radius: var(--radius-m);
+  background: rgba(23, 25, 29, 0.9);
+  color: var(--fg);
+  font-size: 13px;
+}
+
+.walk__bar {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  max-width: calc(100% - min(30%, 220px) - 36px); /* the video is in the other corner */
+}
+
+.walk__bar > button,
+.walk__stick {
+  pointer-events: auto;
+}
+
+.walk__keys {
+  padding: 4px 8px;
+  border-radius: var(--radius-s);
+  background: rgba(23, 25, 29, 0.85);
+  color: var(--fg-2);
+  font-size: 12px;
+}
+
+.walk__stick {
+  position: absolute;
+  left: 20px;
+  bottom: 64px;
+  display: none;
+  place-items: center;
+  width: 104px;
+  height: 104px;
+  border: 1px solid var(--line-3);
+  border-radius: 50%;
+  background: rgba(23, 25, 29, 0.45);
+  touch-action: none;
+}
+
+.walk__knob {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: rgba(236, 237, 238, 0.75);
+}
+
+/* A screen that is touched has a stick; one with a mouse has the keys. */
+@media (any-pointer: coarse) {
+  .walk__stick {
+    display: grid;
+  }
+}
+
+@media (pointer: coarse) {
+  .walk__keys {
+    display: none;
+  }
+}
+
 .splat__controls .seg,
 .scan-stage__bar .seg {
   background: rgba(23, 25, 29, 0.9);

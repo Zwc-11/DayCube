@@ -48,6 +48,15 @@ export const PHONE_BACK_M = 0.5;
 /** Seconds of the path's smoothing at the stand ``phone`` (a Gaussian's deviation): enough for a hand's shake and a step's bounce, short of a turn. Chosen on a real walk, not measured. */
 const PATH_SMOOTH_S = 0.4;
 
+/**
+ * The view's vertical field at ``stand``, degrees: ``usual``, the view's own, but at the stand ``phone`` no wider than the photograph's (``K`` at ``image``'s size). The view's own is the long side
+ * of the video used up and down: of a video held level it showed a fifth more than any photograph has, over and under it, and where the phone stands still nothing ever fills that.
+ */
+export function standLens(stand: Stand, usual: number, photo: { K: readonly (readonly number[])[]; image: { h: number } } | null): number {
+  if (stand !== 'phone' || !photo) return usual;
+  return Math.min(usual, (2 * Math.atan(photo.image.h / 2 / photo.K[1][1]) * 180) / Math.PI);
+}
+
 /** A direction along the ground: a unit vector (x, z). */
 export type Heading = readonly [number, number];
 

@@ -6,7 +6,7 @@ import ts from 'typescript';
 // apps/viewer/src/lib/meshStand.ts: where the mesh view's camera stands while it follows the phone.
 const source = await readFile(new URL('../apps/viewer/src/lib/meshStand.ts', import.meta.url), 'utf8');
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
-const { FIRST_HEADING, PHONE_BACK_M, STANDS, onPhone, smoothedHeading, smoothedPose, standUnit, standView } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
+const { FIRST_HEADING, PHONE_BACK_M, STANDS, onPhone, smoothedHeading, smoothedPose, standLens, standUnit, standView } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
 
 /** A scan's bounds, ``side`` metres on its longest side. */
 const scan = (side) => ({ min: [-1, 0, -2], max: [-1 + side, 2.5, -2 + side / 2] });
@@ -178,4 +178,13 @@ test('the phone\'s path loses its shake and keeps its way', () => {
   // Before its start and after its end it is held there; one sample is itself.
   assert.deepEqual(smoothedPose(path, -3), smoothedPose(path, 0));
   assert.deepEqual(smoothedPose({ times: [1], positions: [[1, 2, 3]], forwards: [[0, 0, -1]] }, 9), { position: [1, 2, 3], forward: [0, 0, -1] });
+});
+
+test('on the phone\'s path the view is no wider, up and down, than the photograph; at every other stand it is the view\'s own', () => {
+  const photo = (f, h) => ({ K: [[f, 0, 320], [0, f, h / 2], [0, 0, 1]], image: { h } });
+  const level = standLens('phone', 80, photo(270, 360));
+  assert.ok(Math.abs(Math.tan((level * Math.PI) / 360) - 180 / 270) < 1e-9 && level < 68);
+  assert.equal(standLens('phone', 80, photo(270, 640)), 80); // held upright it sees more than the view shows
+  assert.equal(standLens('phone', 80, null), 80);
+  for (const name of STANDS) assert.equal(standLens(name, 80, photo(270, 360)), 80);
 });

@@ -114,6 +114,11 @@ export class TrackFrames<V> {
     return this.cache.peek(key);
   }
 
+  /** Whether frame ``key`` failed ``LOAD_TRIES`` times and is not asked for again. */
+  gaveUp(key: string): boolean {
+    return (this.failed.get(key)?.tries ?? 0) >= LOAD_TRIES;
+  }
+
   get loaded(): number {
     return this.cache.size;
   }

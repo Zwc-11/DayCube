@@ -302,6 +302,19 @@ export interface SceneReplay {
   mattes: string;
   bytes: number;
   seconds: number;
+  /** What a model painted beside the photographs, for the walk; absent until one has. */
+  painted?: PaintedPages | null;
+}
+
+/** Views of a scan's place that a model painted where nothing was filmed (``SceneReplay.painted``): pages as the replay's, in the order of ``views``. More may be listed while a person walks;
+ *  a file and a key once listed never change. */
+export interface PaintedPages extends Pick<SceneReplay, 'version' | 'width' | 'height' | 'columns' | 'rows' | 'frames' | 'pages'> {
+  /** The model that painted them. */
+  model: string;
+  /** The painted views' own list, a file in the form of ``track/frames.json`` (of a frame: ``key``, ``t``, ``K``, ``c2w`` and ``image``), with their pictures beside it. */
+  views: string;
+  /** As the replay's; absent where nothing painted moves. */
+  mattes?: string;
 }
 
 /** A colour of a scan's backdrop at an elevation: ``rgb`` (sRGB, 0 to 255) at ``deg`` degrees over the horizon. */

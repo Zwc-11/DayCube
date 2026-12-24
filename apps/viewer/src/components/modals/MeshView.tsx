@@ -10,12 +10,13 @@ import { ObjectLayer } from '../live/ObjectLayer';
 import { Receivers, ShadowRig } from '../live/shadowRig';
 import { ReplayLayer, type ReplayProp } from '../live/ReplayLayer';
 import { TrackLayer, type TrackHost, type TrackProp } from '../live/TrackLayer';
+import { WalkLayer, type WalkProp } from '../live/WalkLayer';
 import type { BackdropProp } from '../../lib/backdrop';
 import type { FrameTexturing } from '../../lib/frameTexturing';
 import { type ImaginedLayer, loadImaginedLayer } from '../../lib/imaginedLayer';
 import { showImagined, useImaginedShown } from '../../lib/imaginedSetting';
 import type { Vec3 } from '../../lib/meshFrames';
-import { FIRST_HEADING, type Bounds, type Heading, type Stand, onPhone, smoothedHeading, smoothedPose, standUnit, standView } from '../../lib/meshStand';
+import { FIRST_HEADING, type Bounds, type Heading, type Stand, onPhone, smoothedHeading, smoothedPose, standLens, standUnit, standView } from '../../lib/meshStand';
 import type { PhoneTrail } from '../../lib/phoneTrail';
 import { ImaginedBar, type ImaginedProp } from './ImaginedBar';
 
@@ -62,6 +63,8 @@ interface MeshViewProps {
   /** The phone's marker and the path walked are drawn on the stands behind and above (the default); false leaves them out, as the day's
    *  replay does while it plays the scan's Live (nothing of another time is drawn then). */
   trail?: boolean;
+  /** A person walks in the scan (``WalkLayer``): the camera is theirs, and ``following`` is false. */
+  walk?: WalkProp | null;
 }
 
 type Live = {
@@ -78,6 +81,8 @@ type Live = {
   frames: number;
   /** The frames the mesh is coloured from now (indices into the frames' index), for the end-to-end tests. */
   active: readonly number[];
+  /** The camera's vertical field, degrees, but where the stand has its own (``standLens``). */
+  fov: number;
   /** Where the camera stands, as last applied (``window.__mesh.stand``, for the end-to-end tests). */
   stand: Stand;
   /** The phone's marker and the path walked, shown on the stands behind and above while ``trailShown``; none without a camera path. */
@@ -114,6 +119,8 @@ function follow(v: Live, cameras: SplatCameras, bounds: Bounds | null, t: number
   }
   if (following && !v.pinned) {
     const view = standView(stand, seen.position, seen.forward, v.heading, bounds);
+    v.camera.fov = standLens(stand, v.fov, track?.frames[0] ?? null);
+    v.camera.updateProjectionMatrix();
     v.camera.position.set(...view.position);
     v.controls.target.set(...view.target);
     v.controls.update();
@@ -148,7 +155,7 @@ function madeLinear(geometry: import('three').BufferGeometry, colour: import('th
   }
 }
 
-const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictures, t, clock, following, stand = 'camera', imagined, onLookAround, label, track, replay, ground, backdrop, trail = true }) => {
+const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictures, t, clock, following, stand = 'camera', imagined, onLookAround, label, track, replay, ground, backdrop, trail = true, walk = null }) => {
   const root = useRef<HTMLDivElement>(null);
   const live = useRef<Live | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
@@ -156,6 +163,9 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
   const [layer, setLayer] = useState<ImaginedLayer | null>(null);
   const [host, setHost] = useState<TrackHost | null>(null);
   const covers = useRef(false);
+  const [painted, setPainted] = useState(false); // painted views are drawn, for somebody who walks
+  const paintedRef = useRef(painted);
+  paintedRef.current = painted;
   const followRef = useRef(following);
   followRef.current = following;
   const standRef = useRef(stand);
@@ -210,7 +220,7 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
         drawUntil = Math.max(drawUntil, performance.now() + ms);
       };
       controls.addEventListener('change', () => touch());
-      const v: Live = { camera, controls, touch, scene, overlay, frames: 0, active: [], pinned: false, pose: createCameraPose(), stand: 'camera', trail: null, trailShown: trailRef.current, heading: FIRST_HEADING, texturing: null, layer: null };
+      const v: Live = { camera, fov: camera.fov, controls, touch, scene, overlay, frames: 0, active: [], pinned: false, pose: createCameraPose(), stand: 'camera', trail: null, trailShown: trailRef.current, heading: FIRST_HEADING, texturing: null, layer: null };
       live.current = v;
       if (import.meta.env.DEV) {
         // For the end-to-end tests: the view's own state, a way to hold its camera, the mix's sharpness
@@ -272,8 +282,8 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
         } else lastT = Number.NaN;
         if (now > drawUntil) return;
         if (v.texturing) {
-          // Where no frame covers the mesh, the Imagined layer's points behind it show, while the layer is drawn.
-          v.texturing.discardUncovered = (v.layer?.drawn ?? 0) > 0;
+          // Where no frame covers the mesh, the Imagined layer's points or the painted views behind it show, while they are drawn.
+          v.texturing.discardUncovered = (v.layer?.drawn ?? 0) > 0 || paintedRef.current;
           v.active = v.texturing.update(camera);
         }
         renderer.render(scene, camera);
@@ -298,7 +308,10 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
       resize.observe(el);
       setState('ready');
       // The camera holder's figure, when it is drawn (``ObjectLayer``), stands where the phone's marker does: the marker comes off, the path stays.
-      setHost({ scene: overlay, touch, camera, onEgo: (drawn) => v.trail?.setMarkerShown(!drawn), receivers, memory: scene, maxTexture: renderer.capabilities.maxTextureSize });
+      setHost({
+        scene: overlay, touch, camera, onEgo: (drawn) => v.trail?.setMarkerShown(!drawn), receivers, memory: scene, maxTexture: renderer.capabilities.maxTextureSize,
+        element: el, controls, surfaces: () => meshes.map((mesh) => (mesh.matrixWorld.equals(new THREE.Matrix4()) ? mesh.geometry : mesh.geometry.clone().applyMatrix4(mesh.matrixWorld))),
+      });
       // The mesh is shown at once, in its vertex colours; the frames take over when they are in. A scan
       // whose frames cannot be had keeps its vertex colours.
       if (frames) {
@@ -404,11 +417,12 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
           </div>
         )}
       </div>
-      {imagined && state === 'ready' && <ImaginedBar imagined={imagined} on={on} drawn={layer !== null && on} onToggle={() => showImagined(!on)} />}
+      {imagined && state === 'ready' && <ImaginedBar imagined={imagined} on={on} drawn={layer !== null && on} painted={{ listed: !!walk?.painted, drawn: painted }} onToggle={() => showImagined(!on)} />}
       {backdrop && state === 'ready' && <BackdropLayer host={host} backdrop={backdrop} />}
       {ground && <GroundLayer host={host} ground={ground} />}
       {track && <TrackLayer host={host} {...track} covers={covers} />}
-      {track && replay && <ReplayLayer host={host} replay={replay} track={track} covers={covers} />}
+      {track && replay && <ReplayLayer host={host} replay={replay} track={track} walking={!!walk} covers={covers} />}
+      {track && walk && state === 'ready' && <WalkLayer host={host} {...walk} track={track} imagined={on} onPainted={setPainted} />}
       {track?.objects && <ObjectLayer host={host} objects={track.objects} live={track.live} clock={track.clock} />}
     </>
   );

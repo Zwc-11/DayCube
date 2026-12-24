@@ -304,7 +304,13 @@ def test_the_asset_route_serves_a_tracks_files_and_the_video_in_ranges_and_no_ot
     part = client.get(f"{base}/original.mp4", headers={"Range": "bytes=100-199"})
     assert part.status_code == 206 and part.content == whole.content[100:200]
     assert part.headers["content-range"] == f"bytes 100-199/{256 * 40}"
-    for other in ("scene.json", "meta.json", "track/other.json", "transcript.json"):
+    painted = vault.day_path(DAY) / "moments" / "mo_001" / "replay" / "painted"
+    (painted / "one").mkdir(parents=True)
+    for listed in ("views.json", "one/views.json", "one/other.json"):
+        (painted / listed).write_text('{"frames": []}')
+    for listed in ("views.json", "one/views.json"):  # what a model painted, as a track's frames
+        assert client.get(f"{base}/replay/painted/{listed}").json() == {"frames": []}
+    for other in ("scene.json", "meta.json", "track/other.json", "transcript.json", "replay/painted/one/other.json"):
         assert client.get(f"{base}/{other}").status_code == 404
     assert client.get(f"/vault/{DAY}/moments/mo_001/../mo_001/scene.json").status_code == 404
     for kind, media in (("mov", "video/quicktime"), ("webm", "video/webm"), ("mkv", "video/x-matroska")):

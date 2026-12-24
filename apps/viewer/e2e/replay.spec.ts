@@ -45,7 +45,7 @@ test('as far as it was measured better the photographs are drawn, what moves fro
   await serveTrack(page, folder, { movers: true, replay: REPLAY });
   await open(page);
   await stand(page, 0);
-  await expect.poll(() => state(page), { timeout: 30000 }).toEqual({ replay: DRAWN, sheets: 0, sheet: null });
+  await expect.poll(() => state(page), { timeout: 30000 }).toEqual({ replay: { ...DRAWN, fills: expect.any(Number), settled: true }, sheets: 0, sheet: null });
   await expect.poll(async () => away((await drawnAt(page, VIEW, spots)).still, staticColour(30)), { timeout: 15000 }).toBeLessThan(TOLERANCE);
   expect(away((await drawnAt(page, VIEW, spots)).mover, moverColour(30))).toBeLessThan(TOLERANCE);
   await stand(page, REACH_M - 0.1);

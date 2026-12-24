@@ -41,7 +41,7 @@ MEDIA_TYPES = {
     ".f16": "application/octet-stream",  # track/<key>.f16 and .u8 (``videoscan.track``): bytes the viewer decodes itself
     ".u8": "application/octet-stream",
     ".id8": "application/octet-stream",  # track/<key>.id8: a byte a pixel, the object there (``videoscan.ids``)
-    ".json": "application/json",  # only a track's index and its objects (``TRACK_INDEX``)
+    ".json": "application/json",  # only a track's index, its objects and the painted views' list (``TRACK_INDEX``)
 }
 MESH_FRAMES = 120  # frames of a mesh's index sent with the moment at most (``splat.frames.MOST`` are written)
 SAFE_ID = re.compile(r"[A-Za-z0-9_-]+")
@@ -50,8 +50,13 @@ TRACK_FRAMES = "track/frames.json"  # ``videoscan.trackjob.FRAMES``, which loads
 TRACK_OBJECTS = (
     "track/objects.json"  # ``videoscan.objects.FILE_OBJECTS`` in the track's folder (a test holds them equal, too)
 )
-# The two .json files the route serves: the track's index and the things in it (the viewer reads them; the others are records)
-TRACK_INDEX = re.compile(rf"moments/{SAFE_ID.pattern}/(?:{re.escape(TRACK_FRAMES)}|{re.escape(TRACK_OBJECTS)})")
+PAINTED_VIEWS = (
+    rf"replay/painted/(?:{SAFE_ID.pattern}/)*views\.json"  # the views a model painted, listed as a track's frames are
+)
+# The .json files the route serves: the track's index, the things in it, and the painted views' (the viewer reads them; the others are records)
+TRACK_INDEX = re.compile(
+    rf"moments/{SAFE_ID.pattern}/(?:{re.escape(TRACK_FRAMES)}|{re.escape(TRACK_OBJECTS)}|{PAINTED_VIEWS})"
+)
 
 
 class EventsRequest(RequestModel):
@@ -259,7 +264,7 @@ def moment(moment_id: str, vault: TheVault, depth: TheDepth, date: str = Query(.
 
 def servable(day_path: Path, candidate: Path) -> bool:
     """Whether the route serves the file ``candidate`` of the day: media by its suffix, and of the ``.json`` files only a
-    moment's track index (the viewer reads it; the others are records, which have their own routes)."""
+    moment's lists of frames (the viewer reads them; the others are records, which have their own routes)."""
     suffix = candidate.suffix.lower()
     if suffix == ".json":
         return TRACK_INDEX.fullmatch(candidate.relative_to(day_path).as_posix()) is not None

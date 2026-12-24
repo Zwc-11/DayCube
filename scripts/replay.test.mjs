@@ -6,7 +6,7 @@ import ts from 'typescript';
 // apps/viewer/src/lib/replay.ts: which photographs a time takes, where their tiles are, and how much of the replay a place beside the path shows.
 const source = (await readFile(new URL('../apps/viewer/src/lib/replay.ts', import.meta.url), 'utf8')).replace(/^import \{ TIME_EPS_S \}.*$/m, 'const TIME_EPS_S = 1e-6;');
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
-const { MAX_PHOTOS, NEAR_S, RANKS, REACH_M, SPLAT_REACH_M, STILL_FULL_M, STILL_GONE_M, isListed, isShownAt, matteOf, parseReplay, planAt, stillAt, tileOf, wantedPhotos } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
+const { MAX_PHOTOS, NEAR_S, RANKS, REACH_M, SPLAT_REACH_M, STILL_FULL_M, STILL_GONE_M, isListed, isPaintedView, isShownAt, matteOf, parsePainted, parseReplay, piecesAlone, planAt, stillAt, tileOf, wantedPhotos } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
 
 const frames = Array.from({ length: 40 }, (_, k) => ({ key: `f${k}`, t: k / 10 }));
 
@@ -32,6 +32,14 @@ test('no photograph is farther in time than NEAR_S, whatever the track', () => {
 
 test('with figures for what moves, no photograph shows it', () => {
   assert.ok(planAt(frames, 1.03, true).sources.every((s) => s.still));
+});
+
+test('away from the phone, the time gives what moves and nothing of the place', () => {
+  const plan = piecesAlone(planAt(frames, 1.07));
+  assert.deepEqual(plan.sources, [{ frame: 11, side: 1, rank: -1, still: false }]);
+  assert.equal(plan.phase, 0);
+  assert.equal(plan.nearest, 11);
+  assert.deepEqual(piecesAlone(planAt(frames, 1.07, true)).sources, []); // figures stand for the people
 });
 
 test('the nearest photograph is loaded first, and never more than are kept', () => {
@@ -83,4 +91,18 @@ test('one that could not be made is none, and is said nothing of', (t) => {
   }
   assert.equal(isListed(index), true);
   assert.equal(warn.mock.callCount(), 0);
+});
+
+const painted = { version: 1, model: 'a painter', width: 144, height: 192, columns: 8, rows: 2, frames: 20, pages: ['replay/painted/a1/grid000.png', 'replay/painted/a2/grid001.png'], views: 'replay/painted/views.json' };
+
+test('painted views are taken with their model and files of their own folder, and a view with its camera and picture', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  assert.equal(parsePainted(undefined), null);
+  assert.equal(parsePainted(painted), painted);
+  assert.ok(parsePainted({ ...painted, mattes: 'replay/painted/a1/matte' }));
+  for (const wrong of [{}, { model: undefined }, { frames: 40 }, { pages: ['replay/painted/../x.png', painted.pages[1]] }, { views: 'scene.json' }, { mattes: '../matte' }])
+    assert.equal(parsePainted('model' in wrong || Object.keys(wrong).length ? { ...painted, ...wrong } : wrong), null);
+  const view = { key: 'p0', K: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], c2w: [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]], image: { file: 'p0.jpg', w: 64, h: 36 } };
+  assert.ok(isPaintedView(view));
+  for (const wrong of [undefined, { ...view, key: 1 }, { ...view, c2w: view.c2w.slice(1) }, { ...view, image: { ...view.image, file: '../p0.jpg' } }]) assert.equal(isPaintedView(wrong), false);
 });
