@@ -76,11 +76,24 @@ export function worth({ position, right, down, forward, lens }: Shot, eye: Vec3,
   return SEEN + (1 - SEEN) * Math.exp(-((angle / ALIKE) ** 2)) * Math.min(1, own / its); // from farther off it has fewer pixels of it
 }
 
+/** Somebody who moves has mostly gone on after this long, seconds, and what they hid is seen; and a photograph is asked for it only where it is worth this share of the most it could be. Chosen, not
+ *  measured. */
+const GONE_S = 1;
+const ENOUGH = 0.4;
+
+/** When the photographs were taken, seconds, and the time that the view shows with ``covered`` (null where it has none of them). */
+export interface Times {
+  taken: readonly number[];
+  shown: number | null;
+}
+
 /**
- * The photographs (indices into ``shots``, at most ``FILLS``) that fill ``view`` best where the ones of ``covered`` do not look, the most useful first: each adds the most to what is seen, and to how
- * well. ``kept`` are the ones drawn now.
+ * The photographs (indices into ``shots``, at most ``FILLS``) that fill ``view`` best where the ones of ``covered`` do not look, the most useful first. ``kept`` are the ones drawn now.
+ *
+ * With ``times``, first the one from before the time and the one from after it whose look is most the view's: what somebody hides who stands in the picture is seen there. Without any of the time's own
+ * the most alike of all is the first, and those two go by its time. Then each adds the most to what is seen, and to how well.
  */
-export function fillersOf(shots: readonly Shot[], view: View, covered: readonly number[], kept: readonly number[]): number[] {
+export function fillersOf(shots: readonly Shot[], view: View, covered: readonly number[], kept: readonly number[], times?: Times): number[] {
   const places = placesIn(view);
   const best = new Float32Array(POINTS);
   for (const k of covered) places.forEach((place, p) => { if (worth(shots[k], view.eye, place) > 0) best[p] = 1; });
@@ -90,19 +103,27 @@ export function fillersOf(shots: readonly Shot[], view: View, covered: readonly 
   for (const k of covered) open.delete(k);
   const worths = new Map([...open].map((k) => [k, Float32Array.from(places, (place) => worth(shots[k], view.eye, place))]));
   const picks: number[] = [];
-  while (picks.length < FILLS) {
-    let [pick, most] = [-1, LEAST * POINTS];
-    for (const [k, worths_] of worths) {
-      let gain = 0;
-      for (let p = 0; p < POINTS; p++) if (worths_[p] > best[p]) gain += worths_[p] - best[p];
-      if (kept.includes(k)) gain *= KEPT;
-      if (gain > most) [pick, most] = [k, gain];
+  const pick = (gain: (k: number, its: Float32Array) => number, least: number): number => {
+    let [found, most] = [-1, least];
+    for (const [k, its] of worths) {
+      const g = gain(k, its) * (kept.includes(k) ? KEPT : 1);
+      if (g > most) [found, most] = [k, g];
     }
-    if (pick < 0) break;
-    picks.push(pick);
-    const its = worths.get(pick)!;
-    worths.delete(pick);
-    for (let p = 0; p < POINTS; p++) best[p] = Math.max(best[p], its[p]);
+    if (found < 0) return found;
+    picks.push(found);
+    worths.get(found)!.forEach((w, p) => { best[p] = Math.max(best[p], w); });
+    worths.delete(found);
+    return found;
+  };
+  if (times) {
+    const like = (_: number, its: Float32Array): number => its.reduce((sum, w) => sum + w, 0);
+    let at = times.shown;
+    if (at === null) {
+      const first = pick(like, 0);
+      at = first < 0 ? null : times.taken[first];
+    }
+    if (at !== null) for (const side of [-1, 1]) pick((k, its) => ((times.taken[k] - at) * side >= GONE_S ? like(k, its) : 0), ENOUGH * POINTS);
   }
+  while (picks.length < FILLS && pick((_, its) => its.reduce((sum, w, p) => sum + Math.max(0, w - best[p]), 0), LEAST * POINTS) >= 0);
   return picks;
 }

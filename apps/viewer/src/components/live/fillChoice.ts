@@ -24,6 +24,7 @@ export function viewOf(camera: PerspectiveCamera): View {
 export class FillChoice {
   private shots: Shot[] = [];
   private frames: readonly TrackFrame[] = [];
+  private taken: readonly number[] = [];
   private order = new Map<string, number>();
   private view: View | null = null;
   private time = Number.NaN;
@@ -40,11 +41,12 @@ export class FillChoice {
   list(frames: readonly TrackFrame[]): void {
     this.shots = [...this.shots, ...frames.slice(this.shots.length).map(shotOf)];
     this.frames = frames;
+    this.taken = frames.map((frame) => frame.t);
     this.order = new Map(frames.map((frame, k) => [frame.key, k]));
     this.view = null; // look again
   }
 
-  /** The photographs to draw for ``camera``, the most useful first, beside those that ``plan`` draws of the still world. */
+  /** The photographs to draw for ``camera``, the most useful first, beside those that ``plan`` draws of the still world; null: views that a model painted, which have no time. */
   at(camera: PerspectiveCamera, plan: ReplayPlan | null): number[] {
     if (this.sent && this.next.every((frame) => this.photos.settled(frame.key))) this.drawn = this.next;
     const view = viewOf(camera);
@@ -53,7 +55,7 @@ export class FillChoice {
     const now = performance.now();
     if ((this.settled || now - this.chosen > LATE_MS) && (!this.same(view) || time !== this.time)) {
       [this.view, this.time, this.chosen] = [view, time, now];
-      this.next = fillersOf(this.shots, view, covered, this.places(this.next)).map((k) => this.frames[k]);
+      this.next = fillersOf(this.shots, view, covered, this.places(this.next), plan ? { taken: this.taken, shown: covered.length ? this.taken[plan.nearest] : null } : undefined).map((k) => this.frames[k]);
       this.sent = false;
     }
     return this.places(this.drawn);

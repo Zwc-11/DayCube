@@ -145,6 +145,20 @@ test('a view is filled by the photographs that look its way from near it, the mo
   assert.deepEqual(fillersOf([], view(0), [], []), []);
 });
 
+test('what somebody hides is asked of a photograph from before the time and one from after it, and of none that looks elsewhere', () => {
+  const still = Array.from({ length: 60 }, (_, k) => shot(0, k < 50 ? 0 : -20, 0)); // a phone that stands for five seconds, and then is far on
+  const taken = still.map((_, k) => k / 10);
+  const view = { eye: [0, 1.3, 0], right: [1, 0, 0], up: [0, 1, 0], forward: [0, 0, -1], wide: 0.5, high: 0.35 };
+  const near = [22, 23, 24, 25, 26, 27];
+  assert.deepEqual(fillersOf(still, view, near, []), []);
+  const [before, after, ...more] = fillersOf(still, view, near, [], { taken, shown: 2.4 });
+  assert.ok(taken[before] <= 1.4 && taken[after] >= 3.4 && taken[after] < 5 && more.length === 0);
+  const late = fillersOf(still, view, [47, 48, 49], [], { taken, shown: 4.8 });
+  assert.ok(late.length === 1 && taken[late[0]] <= 3.8); // after it the phone has gone
+  const alone = fillersOf(still, view, [], [], { taken, shown: null }); // nobody of the time: the most alike, and one a second from it
+  assert.ok(alone.length >= 2 && Math.abs(taken[alone[0]] - taken[alone[1]]) >= 1);
+});
+
 test('a photograph is worth the more the more its look is the view\'s, and nothing out of its picture', () => {
   const at = [0, 1.3, -5];
   assert.equal(worth(shot(0, 0), at, [0, 1.3, 5]), 0);
