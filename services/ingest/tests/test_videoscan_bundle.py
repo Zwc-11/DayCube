@@ -740,7 +740,8 @@ def test_the_track_job_asks_the_same_models_and_an_older_pack_makes_the_track_as
         assert made["count"] == hall.SECONDS * track.LIVE_FPS_CPU
         turns[name] = worst_turn(room, moment / trackjob.FRAMES, track.LIVE_FPS_CPU)
         shutil.rmtree(moment / trackjob.FOLDER)  # else the next one goes on from it
-    assert turns["asked"] < 0.3 < 0.5 < turns["old"] == pytest.approx(turns["none"])
+    # The worst of the track's frames: 0.15 to 0.33 degrees by how the video was encoded (six settings of x264, and CI's build), against 1.6 to 2.4 as they were.
+    assert turns["asked"] < 0.5 < 1 < turns["old"] == pytest.approx(turns["none"])
 
 
 def test_a_turn_and_its_vector_are_the_same_turn() -> None:
