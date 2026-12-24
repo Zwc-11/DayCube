@@ -12,6 +12,10 @@ export const STREAK = 2;
 /** More of a pixel than this is a piece's: the still world is not taken from it, or a dark thread stays where somebody's edge was. */
 const PIECE = 0.02;
 
+/** Of a photograph from another time, what is drawn more than this many times wider than in it, in area, is left out: taken from much farther off, or along a surface that is seen here face on, it
+ *  is a blur or a row of splinters, and what is behind it looks better. By eye among 4, 6, 10 and no limit, on two walks. */
+const STRETCH = 10;
+
 /** Of a photograph from another time, a sample that no other confirmed is drawn from this far on, metres, where the track has no depth of its own: a step aside moves it little there. Chosen, not measured. */
 const FAR_M = 8;
 
@@ -56,6 +60,9 @@ void main() {
 	vec2 focal = 0.5 * uView * vec2( projectionMatrix[ 0 ][ 0 ], projectionMatrix[ 1 ][ 1 ] );
 	vec2 own = uLens.xy * uSize / focal;
 	if ( seam && ( uRank > 0.0 || own.x * own.y > uStreak * abs( turn ) ) ) discard;
+#ifdef FILL
+	if ( own.x * own.y > ${STRETCH}.0 * abs( turn ) ) discard;
+#endif
 	float piece = texture2D( uMatte, vSample / uSize ).r;
 #ifdef PIECES
 	if ( vHere < 0.999 || piece <= 0.0 ) discard;

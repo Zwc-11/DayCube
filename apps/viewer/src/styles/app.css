@@ -3874,6 +3874,17 @@ button.np-link:hover {
   background: rgba(236, 237, 238, 0.75);
 }
 
+/* On a phone the picture is small: while walking it is the walk's alone, whose own button ends it. */
+@media (max-width: 899px) {
+  .splat__controls--walking {
+    display: none;
+  }
+
+  .walk__note {
+    top: 12px;
+  }
+}
+
 /* A screen that is touched has a stick; one with a mouse has the keys. */
 @media (any-pointer: coarse) {
   .walk__stick {
