@@ -201,10 +201,13 @@ function ranged(body: Buffer, range: string | undefined) {
 }
 
 /** The e2e vault's scan moment answered as one with this trained splat (and its points), a mesh with the ground's picture, its cameras, and this
- *  track; the pictures of the frames ``broken`` are not pictures; the trained splat has ``imagined`` as its imagined entry (none by default).
- *  Resolves to how often the imagined part's file was asked for, as it is asked. */
+ *  track; the pictures of the frames ``broken`` are not pictures; the trained splat has ``imagined`` as its imagined entry (none by default);
+ *  ``scene`` is laid over its ``scene.json`` and ``moment`` over the whole answer (the scan has no
+ *  backdrop, and is not given one, unless ``scene`` says so). Resolves to how often the imagined part's file was asked for, as it is asked. */
 export async function servePresent(
-  page: Page, folder: PresentFolder, { broken = [], imagined = null }: { broken?: number[]; imagined?: Record<string, unknown> | null } = {},
+  page: Page, folder: PresentFolder,
+  { broken = [], imagined = null, scene = {}, moment = {} }:
+  { broken?: number[]; imagined?: Record<string, unknown> | null; scene?: Record<string, unknown>; moment?: Record<string, unknown> } = {},
 ): Promise<{ imagined: number }> {
   const scan = `/api/vault/${DAY}/moments/${MOMENT}`;
   const place = placeSplats();
@@ -226,9 +229,12 @@ export async function servePresent(
             bounds: BOUNDS, depth_by: 'model', training: { psnr_db: 24.1, minutes: 4, masked: true, masked_share: 0.05, imagined_views: imagined ? IMAGINED_ENTRY.views : 0 },
             ...(imagined ? { imagined } : {}),
           },
+          backdrop: null,
+          ...scene,
         },
         splat_cameras: CAMERAS, track_possible: true, splat_possible: false,
         track: { frames: 'track/frames.json', fps: FPS, count: FRAMES, movers_share: 0.04, seconds: 3.1, device: 'cpu', video: 'full.mp4', objects: 1, people: 0 },
+        ...moment,
       },
     });
   });

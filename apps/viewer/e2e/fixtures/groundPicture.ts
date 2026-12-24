@@ -41,7 +41,7 @@ function chunk(type: string, data: Buffer): Buffer {
 }
 
 /** A PNG of ``width`` x ``height`` pixels, 8 bits, ``channels`` 1 (grey) or 3 (rgb), from ``pixel(column, row)``. */
-function png(width: number, height: number, channels: 1 | 3, pixel: (c: number, r: number) => number[]): Buffer {
+export function png(width: number, height: number, channels: 1 | 3, pixel: (c: number, r: number) => number[]): Buffer {
   const rows: Buffer[] = [];
   for (let r = 0; r < height; r++) {
     const row = Buffer.alloc(1 + width * channels); // filter type 0: none

@@ -2,6 +2,7 @@
 
 - **Metres** (``metres``): the pose model's unit is its own; a metric model, looking at a few keyframes
   alone, gives depth in metres.
+- **One size** (``sizes``, ``sized``): the same model says how the pose model's unit drifts along the walk.
 - **Up** (``up_axis``, ``surface_up``, ``level``): people hold a camera level, so up is the direction
   the cameras' sideways axes are square to; where the pictures show enough floor and ground, the
   direction most of their surfaces face refines it. Then the first camera sits over the origin
@@ -21,32 +22,71 @@ from .join import EDGE, Look, edges, lift
 METRIC_FOCAL = 300.0  # the DA3 metric model's depth is for this focal length (its README): metres = out * f / 300
 NEIGHBOURS = 6  # other views each view's depth is checked against
 CONF_QUANTILE = 0.15  # share of each view's least sure pixels left out
+CLEAR_MIN = 0.05  # the share of a picture away from people that is enough to read its size there alone
 SEEN_MIN = 100  # pixels two views must have in common for the spread of their disagreement to be read
 
 
-def metres(metric: Look, pictures: np.ndarray, scene: dict, count: int) -> tuple[float, dict[int, np.ndarray], float]:
+def looks(metric: Look, pictures: np.ndarray, count: int) -> dict[int, dict]:
+    """What the metric model says of ``count`` keyframes spread through the capture, each alone: by the keyframe's number its ``depth`` in metres,
+    for a focal length of ``METRIC_FOCAL``, and its ``sky`` (a bool map) where the model has one."""
+    n, out = len(pictures), {}
+    for k in np.unique(np.linspace(0, n - 1, min(count, n)).round().astype(int)):
+        answer = metric(pictures[k : k + 1])
+        out[int(k)] = {"depth": answer["depth"][0]} | ({"sky": answer["sky"][0] > 0.3} if "sky" in answer else {})
+    return out
+
+
+def compared(look: dict, scene: dict, k: int, focal: float) -> tuple[np.ndarray, np.ndarray]:
+    """The log of metres over the model's depth in keyframe ``k`` with a lens of ``focal``, and where it can be read: the surer half of the
+    picture, but the sky."""
+    m, d, c = look["depth"] * focal / METRIC_FOCAL, scene["depth"][k], scene["conf"][k]
+    ok = (c >= np.median(c)) & (d > 1e-3) & (m > 1e-2)
+    if "sky" in look:
+        ok &= ~look["sky"]
+    return np.log(np.maximum(m, 1e-2) / np.maximum(d, 1e-3)), ok
+
+
+def metres(looked: dict[int, dict], scene: dict) -> tuple[float, dict[int, np.ndarray], float]:
     """The factor from the model's unit to metres, which pixels are sky on the frames looked at, and
-    the share of the picture that is sky (0 to 1). ``metric(pictures)`` answers a picture with
-    ``depth`` (and a ``sky`` mask where it has one): of ``count`` keyframes spread through the capture,
+    the share of the picture that is sky (0 to 1), from what the metric model said of some keyframes (``looks``):
     each gives the median over its pixels of the log of metres over the model's depth (a pixel counts
     near and far alike, sky left out), and the answer is the middle frame's, so that one odd frame
     cannot move it. The share of sky is the middle frame's too, of each frame's mean of its mask (a
     frame without a mask has none): it says whether the capture was made out of doors."""
-    n = len(pictures)
-    pick = np.unique(np.linspace(0, n - 1, min(count, n)).round().astype(int))
-    ratios, sky, shares = [], {}, []
-    for k in pick:
-        out = metric(pictures[k : k + 1])
-        K = scene["K"][k]
-        m = out["depth"][0] * (K[0, 0] + K[1, 1]) / 2 / METRIC_FOCAL
-        d, c = scene["depth"][k], scene["conf"][k]
-        ok = (c >= np.median(c)) & (d > 1e-3) & (m > 1e-2)
-        if "sky" in out:
-            sky[int(k)] = out["sky"][0] > 0.3
-            ok &= ~sky[int(k)]
-        shares.append(float(sky[int(k)].mean()) if "sky" in out else 0.0)
-        ratios.append(float(np.median(np.log(m[ok] / d[ok]))))
+    ratios = []
+    for k, look in looked.items():
+        ratio, ok = compared(look, scene, k, (scene["K"][k, 0, 0] + scene["K"][k, 1, 1]) / 2)
+        ratios.append(float(np.median(ratio[ok])))
+    sky = {k: look["sky"] for k, look in looked.items() if "sky" in look}
+    shares = [float(sky[k].mean()) if k in sky else 0.0 for k in looked]
     return float(np.exp(np.median(ratios))), sky, float(np.median(shares))
+
+
+def sizes(looked: dict[int, dict], scene: dict, people: np.ndarray | None) -> np.ndarray:
+    """How large each keyframe's part of the scene is to be made for all of them to be of one size: the log of a factor (n,), 0 for the middle one.
+    The pose model's windows are joined end to end by the depth of the keyframes they share, and a small error at each join adds up. The metric
+    model sees each picture alone and has no such drift: what it says of a keyframe over what the scene has there (away from ``people``, where
+    they leave ``CLEAR_MIN`` of the picture), straight between the keyframes it looked at, and through one lens."""
+    n, focal, at, logs = len(scene["depth"]), float(np.median(scene["K"][:, [0, 1], [0, 1]])), [], []
+    for k, look in looked.items():
+        ratio, ok = compared(look, scene, k, focal)
+        if people is not None and (ok & (people[k] == 0)).mean() >= CLEAR_MIN:
+            ok &= people[k] == 0
+        if ok.any():
+            at.append(k)
+            logs.append(float(np.median(ratio[ok])))
+    if not at:
+        return np.zeros(n)
+    out = np.interp(np.arange(n), at, logs)
+    return out - np.median(out)
+
+
+def sized(scene: dict, size: np.ndarray) -> dict:
+    """``scene`` with each keyframe's depth, and the way from each to the next, made larger by what ``size`` (n,; logs) says."""
+    c2w = scene["c2w"].copy()
+    way = np.diff(c2w[:, :3, 3], axis=0) * np.exp((size[1:] + size[:-1]) / 2)[:, None]
+    c2w[1:, :3, 3] = c2w[0, :3, 3] + np.cumsum(way, 0)
+    return {**scene, "c2w": c2w, "depth": (scene["depth"] * np.exp(size)[:, None, None]).astype(np.float32)}
 
 
 def up_axis(c2w: np.ndarray) -> np.ndarray:

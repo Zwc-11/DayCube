@@ -25,6 +25,9 @@ against it.
   whose index is a multiple of n, so the first image is held out, and ``ceil(images / n)`` of them are.
 - ``--eval-every``, "Eval every this many steps." (1000); the source also evaluates at the last step, so the last
   "Eval iter" line is the finished splat's PSNR on the held-out images, averaged over them.
+- ``--eval-save-to-disk``, "Save the rendered eval images to disk. Uses export-path for the file location." (false): the source
+  writes each held-out picture's render as ``<export path>/eval_<step>/<the picture's stem>.png`` at every evaluation
+  (``crates/brush-process/src/train_stream.rs:241-252``), which is what a score of our own is made from (``renders``).
 - ``--export-every`` "Export every this many steps." (5000), ``--export-path`` "Location to put exported files." (the
   working folder) and ``--export-name`` "Filename of exported ply file".
 
@@ -185,6 +188,29 @@ class Failed(RuntimeError):
         self.progress = progress
 
 
+def arguments(dataset: str, export: str, *, steps: int, max_resolution: int, eval_every_n_frames: int, sh_degree: int,
+              max_splats: int, growth_stop_iter: int | None = None, save_renders: bool = False) -> list[str]:  # fmt: skip
+    """What Brush is given after its own name (the module's docstring), for a training of the folder ``dataset`` into the folder
+    ``export``: ``train``'s, and those of a benchmark that runs Brush by itself."""
+    args = [
+        dataset,
+        "--total-steps", str(steps),
+        "--max-resolution", str(max_resolution),
+        "--sh-degree", str(sh_degree),
+        "--max-splats", str(max_splats),
+        "--eval-split-every", str(eval_every_n_frames),
+        "--eval-every", str(max(1000, steps // 10)),
+        "--export-every", str(steps),
+        "--export-path", export,
+        "--export-name", "splat.ply",
+    ]  # fmt: skip
+    if growth_stop_iter is not None:
+        args += ["--growth-stop-iter", str(growth_stop_iter)]
+    if save_renders:
+        args += ["--eval-save-to-disk"]
+    return args
+
+
 def train(
     dataset: Path,
     export: Path,
@@ -195,13 +221,15 @@ def train(
     sh_degree: int = 3,
     max_splats: int = 4_000_000,
     growth_stop_iter: int | None = None,
+    save_renders: bool = False,
     log: Path | None = None,
     on_progress: Callable[[Progress], None] | None = None,
     timeout_s: float = 6 * 3600,
     stopped: Callable[[], bool] | None = None,
 ) -> Progress:
     """Train on ``dataset`` (its transforms.json) and write ``export/splat.ply``. ``growth_stop_iter`` is the step after
-    which splats stop growing (Brush's own, 15000 of its 30000, where None). ``stopped()`` is asked every ``STOP_POLL_S``
+    which splats stop growing (Brush's own, 15000 of its 30000, where None). With ``save_renders`` the held-out pictures' renders of
+    the last evaluation are kept in the export (``renders``). ``stopped()`` is asked every ``STOP_POLL_S``
     seconds from a thread of its own; once it says so Brush's process is ended and ``Stopped`` is raised (nothing is kept).
     ``Failed`` where Brush exits with an error or without its splat. A ``masks/`` folder beside the dataset's pictures is Brush's
     own to read (``dataset``'s docstring): nothing is passed for it."""
@@ -209,20 +237,9 @@ def train(
         raise ValueError("Brush timeout must be finite and positive")
     exe = install()
     export.mkdir(parents=True, exist_ok=True)
-    args = [
-        str(exe), str(dataset),
-        "--total-steps", str(steps),
-        "--max-resolution", str(max_resolution),
-        "--sh-degree", str(sh_degree),
-        "--max-splats", str(max_splats),
-        "--eval-split-every", str(eval_every_n_frames),
-        "--eval-every", str(max(1000, steps // 10)),
-        "--export-every", str(steps),
-        "--export-path", str(export.resolve()),
-        "--export-name", "splat.ply",
-    ]  # fmt: skip
-    if growth_stop_iter is not None:
-        args += ["--growth-stop-iter", str(growth_stop_iter)]
+    args = [str(exe), *arguments(str(dataset), str(export.resolve()), steps=steps, max_resolution=max_resolution,
+                                 eval_every_n_frames=eval_every_n_frames, sh_degree=sh_degree, max_splats=max_splats,
+                                 growth_stop_iter=growth_stop_iter, save_renders=save_renders)]  # fmt: skip
     env = {**os.environ, "RUST_LOG": os.environ.get("RUST_LOG", "info")}
     progress = Progress(total=steps)
     started = time.monotonic()
@@ -305,4 +322,12 @@ def train(
     if code != 0 or not (export / "splat.ply").is_file():
         tail = "\n".join(progress.lines[-12:])
         raise Failed(f"Brush exited with {code} and no splat.ply:\n{tail}", progress)
+    for folder in export.glob("eval_*"):
+        if folder != renders(export, steps):  # an earlier evaluation's
+            shutil.rmtree(folder, ignore_errors=True)
     return progress
+
+
+def renders(export: Path, steps: int) -> Path:
+    """The folder of ``export`` where a training of ``steps`` steps with ``save_renders`` leaves its last evaluation's pictures."""
+    return export / f"eval_{steps}"

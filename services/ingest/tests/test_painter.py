@@ -5,7 +5,7 @@ It runs in the painter's own environment (torch, diffusers: gigabytes) as a chil
 it is skipped where that environment is not installed (``uv sync --project services/painter``, or
 ``DAYCUBE_PAINTER_PYTHON``). The pictures the random model paints mean nothing; what is tested is the protocol: the
 files it leaves, real pixels exactly as recorded, the badge, the steps it tells, the prompt it keeps, an error it
-leaves for a person, a painting at a smaller size, and the benchmark's folders. ``test_painter_rcm.py`` holds the rCM
+leaves for a person, a painting at a smaller size, what a repair shows the model, and the benchmark's folders. ``test_painter_rcm.py`` holds the rCM
 path to the reference's numbers."""
 
 from __future__ import annotations
@@ -20,7 +20,8 @@ from typing import Any
 import numpy as np
 import pytest
 from ingest.config import PROJECT_ROOT, environment_python
-from ingest.imagined import job
+from ingest.imagined import job, trust
+from PIL import Image
 
 PYTHON = environment_python("painter", windowless=False)
 PAINT = PROJECT_ROOT / "services" / "painter" / "paint.py"
@@ -75,8 +76,7 @@ def make_request(
     np.save(folder / "mask.npy", mask)
     (folder / "request.json").write_text(
         json.dumps({
-            "size": list(SIZE), "frames": frames, "fps": 16, **sampler, "seed": 0, "prompt": prompt, "reference": False,
-            "real_share": 0.7,
+            "size": list(SIZE), "frames": frames, "fps": 16, **sampler, "seed": 0, "prompt": prompt, "real_share": 0.7,
         })
     )  # fmt: skip
     return mask
@@ -441,3 +441,86 @@ def test_the_lift_takes_what_a_painting_leaves(painted: tuple[Path, np.ndarray])
     np.save(folder / "hits.npy", hits)
     points, colours = lift.painted_points(folder)
     assert len(points) == len(colours) == FRAMES * 30 * 40 and colours.dtype == np.uint8
+
+
+# Run in the painter's environment: what ``compose`` makes of a request, written beside it.
+COMPOSE = """
+import json, sys
+from pathlib import Path
+import numpy as np
+
+sys.path.insert(0, sys.argv[1])
+import paint
+
+request = Path(sys.argv[2])
+for name, settings in json.loads(sys.argv[3]).items():
+    real, holes, shown = paint.compose(request, settings)
+    np.savez(request / f"{name}.npz", real=real, holes=holes, shown=shown)
+print(json.dumps([paint.GONE, paint.DOUBTFUL, paint.KEPT]))
+"""
+
+
+def repaired(folder: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``make_request``'s folder with the layers of a repair: every fourth real column doubtful, the last eight gone, a fill of one
+    colour and two references of other shapes than the clip. Returns the mask, the levels and the fill."""
+    mask = make_request(folder, sampler=RCM)
+    level = np.where(mask, trust.GONE, trust.KEPT).astype(np.uint8)
+    level[..., ::4] = np.where(mask[..., ::4], trust.GONE, trust.DOUBTFUL)
+    level[..., -8:] = trust.GONE
+    fill = np.full((*mask.shape, 3), (10, 200, 30), np.uint8)
+    np.save(folder / "trust.npy", level)
+    np.save(folder / "fill.npy", fill)
+    for k, size in enumerate(((60, 120), (160, 90))):  # a portrait phone's and a landscape one's
+        Image.new("RGB", size, (200, 40 * k, 0)).save(folder / f"reference_{k}.jpg")
+    return mask, level, fill
+
+
+def test_the_model_is_shown_what_the_repair_asks_for_under_the_mask(tmp_path: Path) -> None:
+    folder = tmp_path / "request"
+    mask, level, fill = repaired(folder)
+    src = np.load(folder / "src.npy")
+    plans = {
+        "today": {},
+        "backdrop": {"holes": "fill"},
+        "hole": {"keep": "trusted"},
+        "hint": {"keep": "trusted", "doubtful": "hint", "holes": "fill"},
+    }
+    done = subprocess.run(
+        [str(PYTHON), "-c", COMPOSE, str(PAINT.parent), str(folder), json.dumps(plans)], capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [trust.GONE, trust.DOUBTFUL, trust.KEPT]  # the two files' levels are the same
+    made = {name: np.load(folder / f"{name}.npz") for name in plans}
+    kept = level == trust.KEPT
+    for name in plans:
+        assert np.array_equal(made[name]["real"], src) and made[name]["shown"].dtype == np.uint8, name
+    for name, holes, under in (("today", mask, 128), ("backdrop", mask, fill), ("hole", ~kept, 128)):
+        assert np.array_equal(made[name]["holes"], holes), name
+        assert np.array_equal(made[name]["shown"], np.where(holes[..., None], under, src)), name
+    hint = made["hint"]
+    assert np.array_equal(hint["holes"], ~kept)  # the doubtful pixels are painted again, but the model sees them
+    assert np.array_equal(hint["shown"], np.where((level == trust.GONE)[..., None], fill, src))
+
+
+def test_a_repaired_painting_keeps_the_trusted_pixels_and_says_what_it_was_shown(
+    tiny: Path, hub: Path, tmp_path: Path
+) -> None:
+    folder, out = tmp_path / "request", tmp_path / "results"
+    mask, level, _ = repaired(folder)
+    settings = {"all": {"references": 2, "keep": "trusted", "doubtful": "hint", "holes": "fill"}, "rcm2": {"steps": 1}}
+    (folder / "bench.json").write_text(json.dumps(settings))
+    run("--bench", folder, out, "--settings", "all,rcm2", "--model", tiny, hub=hub)
+    painted, src = np.load(out / "all" / "painted.npy"), np.load(folder / "src.npy")
+    kept = level == trust.KEPT
+    assert np.array_equal(painted[kept], src[kept])
+    assert (painted[~mask & ~kept] != src[~mask & ~kept]).any()  # a doubtful real pixel is the model's now
+    told = json.loads((out / "all" / "run.json").read_text())
+    assert (told["references"], told["keep"], told["doubtful"], told["holes"]) == (2, "trusted", "hint", "fill")
+    assert told["painted_share"] == pytest.approx((~kept).mean(), abs=5e-4)  # the badge counts what was painted again
+    plain = json.loads((out / "rcm2" / "run.json").read_text())
+    assert (plain["steps"], plain["references"]) == (
+        1,
+        0,
+    )  # the request's own setting goes before the painter's of that name
+    # Two references are two latent frames more for the network: 2 to 4 for a clip of 5 frames.
+    assert told["need_gb"]["pass"] >= plain["need_gb"]["pass"]

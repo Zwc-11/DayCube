@@ -4,9 +4,9 @@ removed. The scan is a job (``api.jobs``), followed at ``GET /jobs/{id}``; what 
 copied into its moment first (``videoscan.original``: the moment keeps it as it was recorded), and a second job, the
 track (``videoscan.trackjob``), makes it play in the world's 3D; its line in the log is its own. Where the painter pack is
 installed and the depth models run on a GPU, a painting (``ingest.imagined``) imagines what the video never saw; where the trainer
-is installed too, a training makes the world a photographic splat (``splat.run.train_video``) after the painting, from the real
-frames and the painted ones; its line is its own too (``kind: "splat"``). At the API's start, a splat trained before its movers
-were masked, or without the painted views its moment has, is trained again, once, behind every other job (``retrain_later``)."""
+is installed too, a training makes the world a photographic splat (``splat.run.train_video``) after the painting, from the
+keyframes and the track's frames; its line is its own too (``kind: "splat"``). At the API's start, a splat trained before its
+movers were masked, or without the track its moment has now, is trained again, once, behind every other job (``retrain_later``)."""
 
 from __future__ import annotations
 
@@ -21,20 +21,21 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from .. import holds
 from ..imagined import Preempted
 from ..imagined import job as imagined
 from ..store import LifeStore
-from ..vault import Record, Vault
+from ..vault import Record, Vault, read_json
 from ..videoscan.live import Live
 from ..videoscan.warm import Depth
 from .days import SAFE_ID
 from .deps import AUTHORIZED, TheDepths, TheStore, TheVault
-from .jobs import Jobs, Step, TheJobs
+from .jobs import Imagine, Jobs, Step, TheJobs
 
 log = logging.getLogger("daycube.api")
 router = APIRouter()
@@ -53,6 +54,7 @@ SCANS = Path("logs") / "scans.jsonl"  # a line a scan: its timeline (docs/splat.
 # about 30 s (``videoscan.trackjob.READY_S`` waits as long for the same models).
 READY_S = 300.0
 READY_POLL_S = 1.0
+REPLAYING = "Making its photographs ready"  # the track job's last step, "<REPLAYING> k of N": the frames done of all (``splat.replay``)
 
 
 def safe_name(name: str) -> str:
@@ -94,12 +96,46 @@ def scan(
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     day = done["day"]
+    with contextlib.suppress(holds.Deleted):  # the moment it was there: the jobs that follow find it gone too
+        add_backdrop(vault, day, done["moment"])
     step("Updating search", 0, 0)
     try:
         store.update(day)
     except Exception:
         log.exception("Indexing %s after a video scan failed", day)  # the world is made; search catches up later
     return {"day": day, "moment": done["moment"], "capture": done["capture"]}
+
+
+def add_backdrop(vault: Vault, day: str, moment: str) -> Record | None:
+    """The soft sky and ground behind the scan ``moment`` of ``day`` (``splat.backdrop``), made now, in seconds, or the one it has;
+    None where it has none. A scan never fails because of it."""
+    from ..splat import backdrop  # numpy loads with the first video, not with the API
+
+    return backdrop.make(vault, vault.day_path(day) / "moments" / moment, log_line)
+
+
+def add_replay(vault: Vault, day: str, moment: str, **more: Any) -> Record | None:
+    """What draws the photographs of ``moment``'s track from beside the phone's path (``splat.replay.make``, given ``more``), made now, or the one
+    it has; None where it has no track for one or it could not be made. A track never fails because of it."""
+    from ..splat import replay
+
+    return replay.make(vault, vault.day_path(day) / "moments" / moment, log_line, **more)
+
+
+def in_moment(vault: Vault, day: str, moment: str, work: Imagine) -> Imagine:
+    """``work`` (a track, a training, a painting) as one that writes in the folder of ``moment`` (``holds.working``): a deletion of the recording ends it, the
+    job then failing with ``holds.DELETED``, and it does not begin in one that is gone."""
+
+    def run(step: Step, stopped: Callable[[], bool], preempted: int) -> Record:
+        with holds.working(vault.day_path(day, must_exist=False) / "moments" / moment) as unwanted:
+            try:
+                return work(step, lambda: unwanted() or stopped(), preempted)
+            except Exception:
+                if unwanted():
+                    raise holds.Deleted from None
+                raise
+
+    return run
 
 
 def stamped(jobs: Jobs, job_id: str, depth: Depth | None) -> Callable[[str], None]:
@@ -125,7 +161,7 @@ def track_later(vault: Vault, jobs: Jobs, depth: Depth | None, day: str, moment:
     if not trackjob.wanted(vault.day_path(day) / "moments" / moment):
         return None
     try:
-        return jobs.admit_track(day, moment, partial(tracked, vault, depth, day, moment))
+        return jobs.admit_track(day, moment, in_moment(vault, day, moment, partial(tracked, vault, depth, day, moment)))
     except HTTPException:
         log.warning("%s has no track: the registry holds too many active jobs", moment)
         return None
@@ -133,14 +169,22 @@ def track_later(vault: Vault, jobs: Jobs, depth: Depth | None, day: str, moment:
 
 def tracked(vault: Vault, depth: Depth | None, day: str, moment: str, step: Step, stopped: Callable[[], bool],
             preempted: int) -> Record:  # fmt: skip
-    """The track job's work (``trackjob.make``) with its line written to ``SCANS`` whichever way it ends, except by
+    """The track job's work (``trackjob.make``, then its replay, ``add_replay``: a track whose replay gave way to a video is made, and goes on with the replay) with its line written to ``SCANS`` whichever way it ends, except by
     giving way to a dropped video (``Preempted``: it is queued again, and its line is the run that ends)."""
-    from ..videoscan import trackjob
+    from ..videoscan import track, trackjob
 
+    folder = vault.day_path(day) / "moments" / moment
     line: Record = {"at": datetime.now(UTC).isoformat(), "moment": moment, "kind": "track", "status": "failed",
                     "preempted": preempted}  # fmt: skip
     try:
-        result = trackjob.make(vault, depth, day, moment, step, stopped, preempted)
+        if preempted and trackjob.has_track(folder):
+            result = {"day": day, "moment": moment} | read_json(folder / "scene.json")["track"]
+        else:
+            result = trackjob.make(vault, depth, day, moment, step, stopped, preempted)
+        try:
+            add_replay(vault, day, moment, step=partial(step, REPLAYING), stopped=stopped)
+        except track.Stopped:
+            raise Preempted from None
         line |= {"status": "complete", "frames": result["count"], "fps": result["fps"], "seconds": result["seconds"],
                  "device": result["device"], "movers_share": result["movers_share"]}  # fmt: skip
         line |= {k: result[k] for k in ("objects", "people") if k in result}  # the things in it, where they were made
@@ -184,7 +228,8 @@ def splat_later(
 ) -> str | None:
     """Queue the training of the world ``moment`` of ``day`` as a photographic splat (``splat.run.train_video``): behind every
     scan, track and painting waiting (with ``again``, a splat trained again, ``retrain_later``: behind every job), so that it
-    trains on the moment's painted views where its painting completes and without them where it fails or was not queued;
+    trains on the moment's track where that was made and on the keyframes alone where it failed (and on its painted views where
+    ``splat.run.TRAIN_ON_IMAGINED`` says so);
     the job already queued or running for it, if there is one. Returns the job's id, or None, with one line in the log saying why
     (``splat_blocked``, or a registry with too many active jobs). A scan is done whatever this does; ``POST /moment/{id}/splat``
     asks for it again, as a training that failed is never queued again until it is asked."""
@@ -193,7 +238,8 @@ def splat_later(
         log.info("%s is not trained: %s", moment, why)
         return None
     try:
-        return jobs.admit_splat(day, moment, partial(trained, vault, gpu_of(depth), day, moment), again=again)
+        work = partial(trained, vault, gpu_of(depth), day, moment)
+        return jobs.admit_splat(day, moment, in_moment(vault, day, moment, work), again=again)
     except HTTPException:
         log.warning("%s is not trained: the registry holds too many active jobs", moment)
         return None
@@ -201,9 +247,9 @@ def splat_later(
 
 def retrain_later(vault: Vault, jobs: Jobs, depth: Depth | None, *, ready_s: float = READY_S) -> list[str]:
     """At the API's start (``create_app``'s lifespan, in a thread of its own): queue the training again of every depth model's scan
-    whose trained splat holds the people its capture has movers for, or was trained without the painted views its moment now has
-    (``splat.run.train_again``: trained before the masks, or before the painted views were kept), so that the place is trained
-    without its people and with what was imagined; the old splat stays until the new one is written (``splat.run``). Each is the
+    whose trained splat holds the people its capture has movers for, or was trained without the track its moment now has
+    (``splat.run.train_again``: trained before the masks, or before the track's frames were trained on), so that the place is
+    trained without its people and from more of the video; the old splat stays until the new one is written (``splat.run``). Each is the
     same job as a first training (``splat_later``, ``again``: it waits behind every job and gives way to a dropped video), queued
     once: one that fails is ``failed``, not trained, and is not queued again at the next start. ``depth`` is the API's models: they are waited for
     while they load, up to ``ready_s`` or until the API stops (``jobs.halt``); none (an API that keeps no models), or models that do
@@ -223,7 +269,7 @@ def retrain_later(vault: Vault, jobs: Jobs, depth: Depth | None, *, ready_s: flo
         if jobs.halt.wait(READY_POLL_S) or time.monotonic() > deadline:
             log.info("%d scans are not trained again: the depth models did not load in time", len(due))
             return []
-    log.info("%d scans were trained with their people or without their painted views: they are trained again", len(due))
+    log.info("%d scans were trained with their people or without their track: they are trained again", len(due))
     queued = [splat_later(vault, jobs, depth, i["date"], i["moment"], again=True) for i in due]
     return [job for job in queued if job is not None]
 
@@ -259,7 +305,9 @@ def paint_later(vault: Vault, jobs: Jobs, depth: Depth | None, day: str, moment:
     if not imagined.wanted(depth, vault.day_path(day) / "moments" / moment):
         return
     try:
-        jobs.admit_imagine(day, moment, partial(imagined.imagine, vault, depth, day, moment))
+        jobs.admit_imagine(
+            day, moment, in_moment(vault, day, moment, partial(imagined.imagine, vault, depth, day, moment))
+        )
     except HTTPException:
         log.warning("%s is not painted: the registry holds too many active jobs", moment)
 
@@ -365,6 +413,40 @@ def make_track(
     if job_id is None:
         raise HTTPException(429, "Too many active jobs")
     return {"job_id": job_id}
+
+
+@router.post("/moment/{moment_id}/backdrop", dependencies=AUTHORIZED)
+def make_backdrop(moment_id: str, vault: TheVault, date: Annotated[str, Query()]) -> Record:
+    """The backdrop of a video's scan from before scans were given one, made while the viewer waits (seconds, no model): answers
+    ``{"backdrop": ...}``, the entry that ``scene.json`` has from then on, null where the video saw neither sky nor ground (or it
+    could not be made). 404 for no such moment, 409 for a scan that is not a video's world."""
+    from ..splat import run
+
+    if not run.wanted(find_moment(vault, date, moment_id)):
+        raise HTTPException(409, "This scan is not a video's world")
+    try:
+        return {"backdrop": add_backdrop(vault, date, moment_id)}
+    except holds.Deleted:
+        raise HTTPException(404, NO_MOMENT) from None
+
+
+@router.post("/moment/{moment_id}/replay", dependencies=AUTHORIZED)
+def make_replay(moment_id: str, vault: TheVault, jobs: TheJobs, date: Annotated[str, Query()]) -> Record:
+    """The replay of a track that has none yet, made while the viewer waits (no model; about an eighth of a second a frame): answers ``{"replay": ...}``, the entry that ``scene.json`` has
+    from then on, null where it could not be made. 404 for no such moment, 409 for one without a track that is replayed (``splat.replay.wanted``) and where a dropped
+    video goes first: the viewer asks again when the scan is next opened."""
+    from ..splat import replay
+    from ..videoscan import track
+
+    if not replay.wanted(find_moment(vault, date, moment_id)):
+        raise HTTPException(409, "This moment has no track that is replayed")
+    try:
+        made = add_replay(vault, date, moment_id, stopped=jobs.dropped)
+    except holds.Deleted:
+        raise HTTPException(404, NO_MOMENT) from None
+    except track.Stopped:
+        raise HTTPException(409, "A dropped video goes first") from None
+    return {"replay": made if made and not made.get("failed") else None}
 
 
 @router.post("/moment/{moment_id}/splat", dependencies=AUTHORIZED, status_code=202)

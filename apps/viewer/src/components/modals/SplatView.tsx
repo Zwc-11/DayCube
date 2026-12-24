@@ -3,12 +3,16 @@ import type { SplatCameras, TrackIndex } from '@daycube/api-client';
 import { SceneResources } from '../../lib/sceneResources';
 import { createCameraPose, poseAt, type CameraPose } from '../../lib/cameraPose';
 import { LIVE_STAND, trackHeadings, trackPoseAt } from '../../lib/trackPlayer';
-import { FIRST_HEADING, type Bounds, type Heading, smoothedHeading, standView } from '../../lib/meshStand';
+import { FIRST_HEADING, type Bounds, type Heading, type Stand, onPhone, smoothedHeading, smoothedPose, standView } from '../../lib/meshStand';
+import { BackdropLayer } from '../live/BackdropLayer';
 import { GroundLayer, type GroundProp } from '../live/GroundLayer';
 import { ObjectLayer } from '../live/ObjectLayer';
 import { type PresentHost, PresentLayer } from '../live/PresentLayer';
+import { ReplayLayer, type ReplayProp } from '../live/ReplayLayer';
 import { Receivers, ShadowRig } from '../live/shadowRig';
 import { TrackLayer, type TrackHost, type TrackProp } from '../live/TrackLayer';
+import type { BackdropProp } from '../../lib/backdrop';
+import { showImagined, useImaginedShown } from '../../lib/imaginedSetting';
 import { imaginedBadge } from '../../lib/scanWording';
 import type { ImaginedSplats } from '../../lib/splatImagined';
 import { ImaginedSwitch } from './ImaginedBar';
@@ -46,7 +50,8 @@ import {
  *   the size or the scene's sort and detail last did), so a still view costs nothing.
  *
  * A trained splat whose training used painted views has an imagined part (``imagined``, docs/imagined.md): what no real frame saw, a second
- * mesh in the place's own Spark pass, with its badge, and a switch in the scan's dialog.
+ * mesh in the place's own Spark pass, with its badge, while the person has it switched on (``lib/imaginedSetting.ts``: off until they do); the
+ * scan's dialog has the switch.
  */
 
 /** How long frames keep being drawn after the last change: Spark sorts and fetches detail in its
@@ -110,16 +115,22 @@ interface SplatViewProps {
   /** The moment's track, when the view is to draw it (``TrackLayer``): in Live, drawn at the video's time, and followed by the
    * camera in place of the keyframes' path. */
   track?: TrackProp;
+  /** Where the camera stands in Live (``meshStand.ts``): the Live stand unless the scan has a replay and a person picked another. */
+  stand?: Stand;
+  /** The track's replay (``ReplayLayer``); none, and Live is the track alone. Over a trained splat it is drawn at the stands on the phone alone: there it gives what moves and what the splat leaves
+   *  open, and the splat the still place but on the phone's path. */
+  replay?: ReplayProp | null;
   /** The ground as the cameras' pixels (``GroundLayer``), when the scan has one; drawn in Memory and in Live. */
   ground?: GroundProp | null;
+  /** Soft sky and ground behind everything (``BackdropLayer``), when the scan has them. */
+  backdrop?: BackdropProp | null;
   /** The scene is the place's trained splat: Live draws the track's frame as splats (``PresentLayer``). Otherwise (the points of a depth model
    *  or a LiDAR), and where those splats cannot be built, as sheets (``TrackLayer``). Either is drawn over the place. */
   present?: boolean;
   /** The trained splat's imagined part (``imaginedSplats``), drawn with the place, sorted among its splats, under its badge; none for a scene
    *  without one, which draws as it did before there was one. */
   imagined?: ImaginedSplats | null;
-  /** The person may switch the imagined part off (the scan's dialog: on whenever the view opens, as the Mesh view's Imagined switch); the
-   *  day's stage draws it always, with its badge. */
+  /** The view has the switch of the imagined part (the scan's dialog). The day's stage has none, and goes by the same choice. */
   imaginedSwitch?: boolean;
 }
 
@@ -153,14 +164,13 @@ type Live = {
 };
 
 /** The camera where the phone was at ``t``, looking where it looked, kept level: by the keyframes' path, or, given the
- * ``track``, at the Live stand (``LIVE_STAND``: behind the track's pose at ``t`` and above it, looking ahead of it, as the mesh
- * view's "Behind"). The orbit controls aim the camera at their target every frame, so the target moves with it. */
-export function follow(v: Live, cameras: SplatCameras, t: number, track: TrackIndex | null = null, bounds: Bounds | null = null): void {
+ * ``track``, at ``stand`` of the track's pose at ``t`` (the mesh view's stands; the Live stand, "Behind", unless another is given). The orbit controls aim the camera at their target every frame, so the target moves with it. */
+export function follow(v: Live, cameras: SplatCameras, t: number, track: TrackIndex | null = null, bounds: Bounds | null = null, stand: Stand = LIVE_STAND): void {
   if (track) {
-    const pose = trackPoseAt(track.frames, t, v.pose);
-    const { times, forwards } = trackHeadings(track.frames);
-    v.heading = smoothedHeading(times, forwards, t, v.heading);
-    const view = standView(LIVE_STAND, pose.position, pose.forward, v.heading, bounds);
+    const path = trackHeadings(track.frames);
+    const pose = stand === 'phone' ? smoothedPose(path, t) : trackPoseAt(track.frames, t, v.pose);
+    v.heading = smoothedHeading(path.times, path.forwards, t, v.heading);
+    const view = standView(stand, pose.position, pose.forward, v.heading, bounds);
     v.camera.position.set(...view.position);
     v.controls.target.set(...view.target);
   } else {
@@ -180,15 +190,16 @@ function gpuHint(gpu: GpuInfo): string {
   return `${drawn} On a laptop with an NVIDIA GPU, set this browser to High performance: Windows Settings › System › Display › Graphics.`;
 }
 
-const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, following, onLookAround, label, track, ground, present = false, imagined = null, imaginedSwitch = true }) => {
+const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, following, onLookAround, label, track, stand = LIVE_STAND, replay, ground, backdrop, present = false, imagined = null, imaginedSwitch = true }) => {
   const root = useRef<HTMLDivElement>(null);
   const live = useRef<Live | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
-  const [on, setOn] = useState(true); // the imagined part, on whenever there is one
+  const { on, wanted } = useImaginedShown();
   const [imaginedIn, setImaginedIn] = useState(false); // its mesh is in the place's scene
   const [progress, setProgress] = useState(0);
   const [quality, setQuality] = useState<{ gpu: GpuInfo; budget: Budget } | null>(null);
   const [host, setHost] = useState<TrackHost | null>(null);
+  const covers = useRef(false);
   const [presentHost, setPresentHost] = useState<PresentHost | null>(null);
   // The present's splats could not be built for this scene: Live falls back to the sheets until another scene is opened.
   const [sheetsOnly, setSheetsOnly] = useState(false);
@@ -201,6 +212,8 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
   // The camera follows the track's frames in Live, and the keyframes' path otherwise.
   const trackRef = useRef<TrackIndex | null>(null);
   trackRef.current = track?.live ? track.index : null;
+  const standRef = useRef(stand);
+  standRef.current = stand;
 
   useEffect(() => {
     let alive = true;
@@ -225,6 +238,7 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
         whenIdle(sparks as unknown as SparkWork[], () => {
           for (const spark of sparks) spark.dispose();
           renderer.dispose();
+          renderer.forceContextLoss(); // what the layers free after this, and what they do not, goes with it
         });
       });
       const gl = renderer.getContext();
@@ -312,6 +326,7 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
       scene.add(splats);
       let lastT = Number.NaN;
       let lastTrack: TrackIndex | null = null;
+      let lastStand: Stand | null = null;
       // Each drawn frame's GPU time (timer query), else the interval since the frame before when
       // that one was drawn too. Every half second their median proposes a budget; it is taken when
       // the next half second proposes the same direction (each change has Spark choose and upload
@@ -346,9 +361,10 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
         if (cameras && followRef.current && read) {
           const at = read();
           const source = trackRef.current;
-          if (at !== lastT || source !== lastTrack) {
-            [lastT, lastTrack] = [at, source];
-            follow(v, cameras, at, source, bounds);
+          const wants = standRef.current;
+          if (at !== lastT || source !== lastTrack || wants !== lastStand) {
+            [lastT, lastTrack, lastStand] = [at, source, wants];
+            follow(v, cameras, at, source, bounds, wants);
           }
         } else lastT = Number.NaN;
         if (!loading && now > drawUntil) {
@@ -439,7 +455,8 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
 
   // The imagined part: loaded once the place is drawn, into the place's own pass (the same Spark renderer, sorted among the place's splats, under
   // the same budget), and freed with the view or when the scene's entry changes. A part that cannot be loaded is left out; the place stays.
-  const imaginedUrl = imagined?.url ?? null;
+  // Its file is not asked for until the person has switched it on.
+  const imaginedUrl = (wanted && imagined?.url) || null;
   useEffect(() => {
     const v = live.current;
     if (!v || !imaginedUrl || state !== 'ready') return;
@@ -470,23 +487,20 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
     };
   }, [imaginedUrl, state]);
 
-  // On whenever a view opens or the scene's entry changes; the switch hides it and shows it again.
-  useEffect(() => setOn(true), [imaginedUrl]);
-  const shown = imaginedSwitch ? on : true;
   useEffect(() => {
     const v = live.current;
     if (!v?.imagined) return;
-    v.imagined.visible = shown;
+    v.imagined.visible = on;
     v.touch(2000);
-  }, [imaginedIn, shown]);
+  }, [imaginedIn, on]);
 
   // Following without a clock: the camera moves when ``t`` does.
   const source = track?.live ? track.index : null;
   useEffect(() => {
     const v = live.current;
     if (!v || !cameras || !following || state !== 'ready' || clock) return;
-    follow(v, cameras, t, source, bounds);
-  }, [t, following, cameras, bounds, state, clock, source]);
+    follow(v, cameras, t, source, bounds, stand);
+  }, [t, following, cameras, bounds, state, clock, source, stand]);
 
   const gpuLine = state === 'ready' && quality && (quality.gpu.kind !== 'discrete' || quality.budget.splats < LOD_SPLATS);
   // The corner is beside the picture, not in it: what is inside a ``role="img"`` is not reached by assistive technology.
@@ -509,8 +523,8 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
       </div>
       {state === 'ready' && (gpuLine || imagined) && (
         <div className="splat__corner">
-          {imagined && imaginedIn && shown && <span className="imagined__badge">{imaginedBadge(imagined.share)}</span>}
-          {imagined && imaginedSwitch && <ImaginedSwitch on={on} onToggle={() => setOn((was) => !was)} />}
+          {imagined && imaginedIn && on && <span className="imagined__badge">{imaginedBadge(imagined.share)}</span>}
+          {imagined && imaginedSwitch && <ImaginedSwitch on={on} onToggle={() => showImagined(!on)} />}
           {gpuLine && quality && (
             <div className="splat__gpu num" data-testid="splat-gpu" data-kind={quality.gpu.kind} title={gpuHint(quality.gpu)}>
               {budgetLabel(quality.gpu, quality.budget)}
@@ -518,13 +532,15 @@ const SplatView: React.FC<SplatViewProps> = ({ url, cameras, bounds, t, clock, f
           )}
         </div>
       )}
+      {backdrop && state === 'ready' && <BackdropLayer host={host} backdrop={backdrop} />}
       {ground && <GroundLayer host={host} ground={ground} />}
       {track &&
         (present && !sheetsOnly ? (
-          <PresentLayer host={presentHost} {...track} onFail={() => setSheetsOnly(true)} />
+          <PresentLayer host={presentHost} {...track} covers={covers} onFail={() => setSheetsOnly(true)} />
         ) : (
-          <TrackLayer host={host} {...track} />
+          <TrackLayer host={host} {...track} covers={covers} />
         ))}
+      {track && replay && (!present || onPhone(stand)) && <ReplayLayer host={host} replay={replay} splat={present} track={track} covers={covers} />}
       {track?.objects && <ObjectLayer host={host} objects={track.objects} live={track.live} clock={track.clock} />}
     </>
   );

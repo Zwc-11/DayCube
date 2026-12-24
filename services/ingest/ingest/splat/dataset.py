@@ -49,8 +49,12 @@ splat holds the place and no person at any of the places they stood. Brush 0.3.0
   (``gt_rgb``, the picture's own, the mask only in its alpha, which is dropped) for the PSNR and the SSIM, so a held-out
   picture's people count as error against a splat that is trained without them (docs/splat.md).
 
-**Painted views.** A video scan whose moment has an imagined layer with its views (``ingest.imagined.lift``: the frames a
-model painted where the video saw nothing, each with its mask and camera) is trained on them too (``add_imagined``): each is a
+**The video's own frames.** A video scan whose moment has its track is trained on the track's frames beside the keyframes that
+``build`` takes (``dense.add``); a capture without one on ``build``'s set alone.
+
+**Painted views.** Where the training is told to (``run.TRAIN_ON_IMAGINED``, off), a video scan whose moment has an imagined layer
+with its views (``ingest.imagined.lift``: the frames a model painted where the video saw nothing, each with its mask and
+camera) is trained on them too (``add_imagined``): each is a
 training picture with its own intrinsics, its pose in the set's OpenGL convention, and a mask that learns its painted pixels
 only. Brush 0.3.0 holds out frames by their index in ``transforms.json`` unless the set has a ``transforms_val.json``, and then
 holds out exactly that file's frames (``crates/brush-dataset/src/formats/nerfstudio.rs:233-272``); so the real frames that
@@ -77,7 +81,6 @@ import json
 import shutil
 import struct
 import subprocess
-import tempfile
 import threading
 import zlib
 from collections.abc import Callable
@@ -101,6 +104,10 @@ MODEL_DEPTH_BOUND = 0.10
 FAR_DEPTH_M = 15.0  # how far ``build`` takes ARKit's estimates past the LiDAR as starting points (its far tier)
 SELECT_CHARS = 8000  # the longest frame selection handed to the decoder (a Windows command line holds 32,767)
 SCORE_W = 480
+VOXEL_M, MAX_POINTS = (
+    0.02,
+    1_200_000,
+)  # the starting points are merged on this grid, which grows until at most this many remain
 MASKS = (
     "masks"  # the training set's folder of masks, beside ``images``, as Brush looks for them (the module's docstring)
 )
@@ -118,7 +125,8 @@ MASK_GROW = 6
 IMAGINED = "imagined_"
 VIEWS = "views"  # the imagined layer's folder of painted views (``ingest.imagined.lift``)
 HELD_OUT = "transforms_val.json"  # Brush's own name for the held-out frames (``nerfstudio.rs:234-241``)
-REAL = ".real"  # ``build``'s own ``transforms.json`` and ``init.ply``, kept under this suffix while painted views are in the set
+REAL = ".real"  # the set's own files (``KEPT``), kept under this suffix while painted views are in it
+KEPT = ("transforms.json", "init.ply", HELD_OUT)
 # At most this many painted views for each real frame trained on. Brush takes the training views in shuffled passes, one a step
 # (``crates/brush-dataset/src/scene_loader.rs:81-100``), so the share of the views that are painted is the share of the steps
 # spent on them: at one for one, the real frames keep at least half of the steps (and the 81 painted frames of a clip are more
@@ -430,34 +438,32 @@ def write_mask(path: Path, left_out: np.ndarray) -> None:
     )
 
 
-def write_masks(folder: Path, moving: np.ndarray, size: tuple[int, int]) -> dict:
+def write_masks(folder: Path, moving: np.ndarray, size: tuple[int, int], *, stem: str = "") -> dict:
     """The masks of the training pictures whose movers are ``moving`` (n, h, w; bool at the depth map's size, in the
     pictures' order) at the pictures' ``size`` (width, height): ``folder/NNNNN.png`` for each picture with a mover, named as
-    ``extract`` names the picture, and none for a picture without one (Brush trains on it whole). Returns ``pictures`` (how
-    many have a mask) and ``share``, the mean share of the training pictures' pixels left out."""
+    ``extract`` names the picture (after ``stem``, where the pictures' names begin with one), and none for a picture without one
+    (Brush trains on it whole). Returns ``pictures`` (how many have a mask) and ``share``, the mean share of the training
+    pictures' pixels left out."""
     written, left = 0, 0.0
     for k, frame in enumerate(moving):
         if not frame.any():
             continue
         mask = training_mask(frame, size)
         folder.mkdir(parents=True, exist_ok=True)
-        write_mask(folder / f"{k:05d}.png", mask)
+        write_mask(folder / f"{stem}{k:05d}.png", mask)
         written += 1
         left += float(mask.mean())
     return {"pictures": written, "share": round(left / len(moving), 4) if len(moving) else 0.0}
 
 
 def read_maps(paths: list[Path], pix_fmt: str, dtype: str) -> np.ndarray:
-    """PNGs (depth: 16-bit, confidence: 8-bit) decoded by ffmpeg's concat demuxer, in order, at the
-    size of the first one: a capture's maps are all the one size (``depth_size``)."""
-    with tempfile.TemporaryDirectory() as tmp:
-        listing = Path(tmp) / "list.txt"
-        listing.write_text("".join(f"file '{p.resolve().as_posix()}'\n" for p in paths), encoding="utf-8")
-        raw = subprocess.run(
-            [executable("ffmpeg"), "-nostdin", "-v", "fatal", "-f", "concat", "-safe", "0", "-i", str(listing),
-             "-fps_mode", "passthrough", "-pix_fmt", pix_fmt, "-f", "rawvideo", "pipe:1"],
-            check=True, capture_output=True, timeout=1800,
-        ).stdout  # fmt: skip
+    """PNGs (depth: 16-bit, confidence: 8-bit) decoded by one ffmpeg, in order, at the size of the first one: a capture's maps are all the one
+    size (``depth_size``). It is given their bytes, not their names: it reads a % in a path as a pattern, and a quote as a name's end."""
+    raw = subprocess.run(
+        [executable("ffmpeg"), "-v", "fatal", "-f", "image2pipe", "-c:v", "png", "-i", "pipe:0", "-fps_mode", "passthrough",
+         "-pix_fmt", pix_fmt, "-f", "rawvideo", "pipe:1"],
+        input=b"".join(p.read_bytes() for p in paths), check=True, capture_output=True, timeout=1800,
+    ).stdout  # fmt: skip
     width, height = png_size(paths[0])
     maps = np.frombuffer(raw, dtype).reshape(-1, height, width)
     if len(maps) != len(paths):
@@ -686,8 +692,8 @@ def build(
     long_side: int = 1440,
     max_depth_m: float = 5.5,
     min_confidence: int = 1,
-    voxel_m: float = 0.02,
-    max_points: int = 1_200_000,
+    voxel_m: float = VOXEL_M,
+    max_points: int = MAX_POINTS,
     far_depth_m: float = FAR_DEPTH_M,
     far_voxel_m: float = 0.10,
     far_points: int = 300_000,
@@ -864,13 +870,14 @@ def add_imagined(out: Path, layer: Path, every: int, say: Callable[[str], None] 
     training set ``out`` that ``build`` wrote, with Brush's held-out frames written by hand (the module's docstring):
 
     - held out: the real frames whose index is a multiple of ``every`` (those ``--eval-split-every`` holds out of the set without
-      painted views) go to ``HELD_OUT``; Brush then splits nothing off ``transforms.json``, so no painted view is held out;
+      painted views) go to ``HELD_OUT``, or stay there where the set has one already (``dense.add``); Brush then splits nothing off
+      ``transforms.json``, so no painted view is held out;
     - painted views: at most ``IMAGINED_PER_REAL`` for each real frame left to train on, evenly through the clip, as
       ``images/imagined_NNNNN.jpg`` with the request's intrinsics and their poses in OpenGL's convention (``imagined_cameras``),
       each with ``"imagined": true`` and its mask, 255 where painted and 0 where real, as ``masks/imagined_NNNNN.png``;
     - starting points: the layer's points (painted pixels on the mesh and lifted by the depth models) added to ``init.ply``.
 
-    ``build``'s ``transforms.json`` and ``init.ply`` are kept beside them (``REAL``) for ``drop_imagined``. Returns ``views`` (how
+    The set's own ``transforms.json``, ``init.ply`` and ``HELD_OUT`` are kept beside them (``REAL``) for ``drop_imagined``. Returns ``views`` (how
     many went in), ``of`` (how many the layer has), ``held_out`` and ``points``; None, said, where the layer has no views (painted
     before they were kept) or its cameras cannot be read."""
     from ..imagined.lift import RECORD  # the points' layout: ``imagined.lift`` imports this module
@@ -888,7 +895,10 @@ def add_imagined(out: Path, layer: Path, every: int, say: Callable[[str], None] 
         return None
     transforms = json.loads((out / "transforms.json").read_text(encoding="utf-8"))
     real = transforms["frames"]
-    held, kept = [f for k, f in enumerate(real) if k % every == 0], [f for k, f in enumerate(real) if k % every]
+    if (out / HELD_OUT).is_file():
+        held, kept = json.loads((out / HELD_OUT).read_text(encoding="utf-8"))["frames"], real
+    else:
+        held, kept = [f for k, f in enumerate(real) if k % every == 0], [f for k, f in enumerate(real) if k % every]
     count = min(len(c2w), int(IMAGINED_PER_REAL * len(kept)))
     picks = np.unique(np.linspace(0, len(c2w) - 1, count).round().astype(int)) if count else np.zeros(0, int)
     painted = []
@@ -902,7 +912,7 @@ def add_imagined(out: Path, layer: Path, every: int, say: Callable[[str], None] 
             "fl_x": float(K[0, 0]), "fl_y": float(K[1, 1]), "cx": float(K[0, 2]), "cy": float(K[1, 2]), "w": int(w), "h": int(h),
             "t": times[k], "imagined": True,
         })  # fmt: skip
-    for name in ("transforms.json", "init.ply"):
+    for name in KEPT:
         if (out / name).is_file():
             shutil.copyfile(out / name, out / f"{name}{REAL}")
     points = np.frombuffer((layer / "points.bin").read_bytes(), RECORD) if (layer / "points.bin").is_file() else None
@@ -920,20 +930,63 @@ def add_imagined(out: Path, layer: Path, every: int, say: Callable[[str], None] 
 
 
 def drop_imagined(out: Path) -> None:
-    """The training set ``out`` as ``build`` wrote it again, after ``add_imagined``: its own ``transforms.json`` and ``init.ply``,
-    no ``HELD_OUT`` and no painted view. Nothing where none were added."""
-    for name in ("transforms.json", "init.ply"):
+    """The training set ``out`` as it was before ``add_imagined``: its own ``transforms.json``, ``init.ply`` and ``HELD_OUT`` (none
+    for a set of ``build``'s alone), and no painted view. Nothing where none were added."""
+    if not (out / f"transforms.json{REAL}").is_file():
+        return
+    (out / HELD_OUT).unlink(missing_ok=True)
+    for name in KEPT:
         if (out / f"{name}{REAL}").is_file():
             (out / f"{name}{REAL}").replace(out / name)
-    (out / HELD_OUT).unlink(missing_ok=True)
     for path in [*(out / "images").glob(f"{IMAGINED}*"), *(out / MASKS).glob(f"{IMAGINED}*")]:
         path.unlink()
 
 
 def real_frames(out: Path, *, held_out: bool = True) -> list[dict]:
-    """The real frames of the training set ``out``, in ``build``'s order (by their pictures' names): those of ``transforms.json``
-    that are not painted views and, with ``held_out``, those of ``HELD_OUT``."""
+    """The real frames of the training set ``out``, in order of their pictures' names (``build``'s keyframes, each with its
+    ``frame``, then the track's, each with its ``track``: ``dense.add``): those of ``transforms.json`` that are not painted views
+    and, with ``held_out``, those of ``HELD_OUT``."""
     files = ["transforms.json", HELD_OUT] if held_out else ["transforms.json"]
     frames = [f for name in files if (out / name).is_file()
               for f in json.loads((out / name).read_text(encoding="utf-8"))["frames"] if not f.get("imagined")]  # fmt: skip
     return sorted(frames, key=lambda f: f["file_path"])
+
+
+def trained_frames(out: Path) -> list[dict]:
+    """The frames of the training set ``out`` that Brush reads from ``transforms.json``, in its order."""
+    return json.loads((out / "transforms.json").read_text(encoding="utf-8"))["frames"]
+
+
+# The held-out score without the people (``people_free_psnr``).
+
+SCORED_MIN = 0.05  # a held-out picture with less of itself outside its mask than this is not scored
+
+
+def people_free_psnr(out: Path, renders: Path) -> float | None:
+    """The PSNR (dB, the mean over the held-out pictures, as Brush's own is) of the training set ``out``'s held-out pictures
+    against ``renders`` (Brush's: ``--eval-save-to-disk``'s ``<stem>.png``) over the pixels no mask leaves out. Brush's own score
+    counts the people in those pictures as error against a splat trained without them. A picture is read at its render's size.
+    None where no held-out picture has its render."""
+    scores = []
+    for picture in sorted((out / "images").glob("*.jpg")):
+        render = renders / f"{picture.stem}.png"
+        if not render.is_file():
+            continue
+        w, h = png_size(render)
+        drawn, true = read_picture(render, (w, h)), read_picture(picture, (w, h))
+        mask = out / MASKS / f"{picture.stem}.png"
+        seen = read_picture(mask, (w, h))[..., 0] > 127 if mask.is_file() else np.ones((h, w), bool)
+        if seen.mean() >= SCORED_MIN:
+            error = float(((drawn[seen].astype(np.float64) - true[seen]) ** 2).mean())
+            scores.append(10 * np.log10(255.0**2 / max(error, 1e-9)))
+    return round(float(np.mean(scores)), 2) if scores else None
+
+
+def read_picture(path: Path, size: tuple[int, int]) -> np.ndarray:
+    """A picture as RGB (h, w, 3) at ``size`` (width, height); bilinear where it is resized, as Brush reads its own."""
+    raw = subprocess.run(
+        [executable("ffmpeg"), "-nostdin", "-v", "error", "-i", str(path), "-vf", f"scale={size[0]}:{size[1]}:flags=bilinear",
+         "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"],
+        check=True, capture_output=True,
+    ).stdout  # fmt: skip
+    return np.frombuffer(raw, np.uint8).reshape(size[1], size[0], 3)

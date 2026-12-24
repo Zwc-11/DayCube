@@ -11,12 +11,14 @@ The painted pixels of a request (``ingest.imagined.request``) become points, mer
   and the pixel set at that depth along its ray. The model's sky, its silhouettes (``join.EDGE``) and what lies farther than the
   capture's own reach are left out (``splat.dataset.reach``).
 - Real wins. Only pixels of the mask become points, and by construction no frame saw those. A frame that sees such a place later
-  does not take its points away: a moment is made once, and the viewer draws the mesh over them (v1).
+  does not take its points away: a moment is made once, and the viewer draws the mesh over them (v1). Real pixels the painter was
+  told to paint again (``request.Repair.keep``) are not in the mask either: they are in the clip, and nothing learns from them.
 
 Files, in ``imagined/``: ``points.bin`` (``RECORD``, packed), ``chase.mp4`` (the painted view with its badge, the painter's
 ``filled.mp4``), ``imagined.json``, and ``views/``: each painted frame unbadged as ``NNNNN.jpg``, its mask as ``NNNNN.png``
 (255 painted, 0 real) and the request's cameras as ``cameras.json``, what a training learns the painted pixels from
-(``splat.dataset.add_imagined``). The moment's ``scene.json`` gets an ``imagined`` entry.
+(``splat.dataset.add_imagined``). The views near a photograph (``request.Repair.anchors``) have a lens of their own and are
+left out, so that ``cameras.json``'s one ``K`` is every view's (``stand_views``). The moment's ``scene.json`` gets an ``imagined`` entry.
 """
 
 from __future__ import annotations
@@ -89,6 +91,24 @@ def painted_points(request: Path) -> tuple[np.ndarray, np.ndarray]:
     return np.concatenate(points), np.concatenate(colours)
 
 
+def lenses(cameras: dict) -> np.ndarray:
+    """Each view's intrinsics (n, 3, 3) of a request's ``cameras``: its ``K``, with the view's own ``focal`` where it has them."""
+    K = np.repeat(np.asarray(cameras["K"], np.float64)[None], len(cameras["c2w"]), 0)
+    if "focal" in cameras:
+        K[:, 0, 0] = K[:, 1, 1] = cameras["focal"]
+    return K
+
+
+def stand_views(cameras: dict) -> tuple[list[int], dict]:
+    """The numbers of the views of a request's ``cameras`` that look through its ``K``, all of them where no view has a lens of its
+    own (``focal``), and those views' cameras in the same words without ``focal``."""
+    if "focal" not in cameras:
+        return list(range(len(cameras["c2w"]))), cameras
+    kept = [k for k, focal in enumerate(cameras["focal"]) if focal == cameras["K"][0][0]]
+    chosen = {key: value for key, value in cameras.items() if key != "focal"}
+    return kept, {**chosen, "c2w": [cameras["c2w"][k] for k in kept], "t": [cameras["t"][k] for k in kept]}
+
+
 def at_size(picture: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
     """``picture`` (h0, w0) at ``shape`` (h, w), the same picture: each pixel takes the one whose area holds its centre."""
     rows = ((np.arange(shape[0]) + 0.5) * picture.shape[0] / shape[0]).astype(int)
@@ -103,7 +123,7 @@ def depth_lift(request: Path, depth: Depth, far_m: float, stopped: Callable[[], 
     painting is not lost) or ``error`` (the models failed). The request's ``cameras`` are its views' (``request.json``)."""
     cameras = read_json(request / "request.json")["cameras"]
     c2w = dataset.imagined_cameras(cameras) @ dataset.MIRROR  # OpenCV's: x right, y down, looking along +z
-    K = np.asarray(cameras["K"], np.float64)
+    K = lenses(cameras)
     painted, mask, hits = (np.load(request / f"{name}.npy", mmap_mode="r") for name in ("painted", "mask", "hits"))
     shape = mask.shape[1:]
     points, colours = [np.zeros((0, 3), np.float32)], [np.zeros((0, 3), np.uint8)]
@@ -132,7 +152,7 @@ def depth_lift(request: Path, depth: Depth, far_m: float, stopped: Callable[[], 
             continue
         z = model * math.exp(float(np.median(np.log(mesh[ok] / model[met][ok]))))
         keep = unmet & flat & ~sky & (z > 0) & (z <= far_m)
-        points.append(rays_at(z, K, c2w[k])[keep].astype(np.float32))
+        points.append(rays_at(z, K[k], c2w[k])[keep].astype(np.float32))
         colours.append(painted[k][keep])
         done["frames"] += 1
         done["pixels"] += int(keep.sum())
@@ -155,9 +175,11 @@ def unliftable(moment: Path, cameras: dict | None, depth: Depth | None) -> str |
 
 def write_views(folder: Path, request: Path, cameras: dict) -> int:
     """The request's painted frames as training views in ``folder``: ``NNNNN.jpg`` (unbadged, ffmpeg's ``JPEG_QUALITY``),
-    ``NNNNN.png`` (``dataset.write_mask``: 255 painted, 0 real) and ``cameras.json`` (``cameras``); returns how many."""
+    ``NNNNN.png`` (``dataset.write_mask``: 255 painted, 0 real) and ``cameras.json`` (``cameras``), of the views through the
+    stand's lens (``stand_views``); returns how many."""
     painted, mask = (np.load(request / f"{name}.npy", mmap_mode="r") for name in ("painted", "mask"))
-    n, h, w, _ = painted.shape
+    kept, cameras = stand_views(cameras)
+    _, h, w, _ = painted.shape
     folder.mkdir()
     with subprocess.Popen(
         [executable("ffmpeg"), "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", "1",
@@ -165,15 +187,15 @@ def write_views(folder: Path, request: Path, cameras: dict) -> int:
         stdin=subprocess.PIPE,
     ) as encode:  # fmt: skip
         assert encode.stdin is not None
-        for frame in painted:  # a frame at a time: the clip is 97 MB at 832 x 480
-            encode.stdin.write(np.ascontiguousarray(frame).tobytes())
+        for k in kept:  # a frame at a time: the clip is 97 MB at 832 x 480
+            encode.stdin.write(np.ascontiguousarray(painted[k]).tobytes())
         encode.stdin.close()
         if encode.wait() != 0:
             raise RuntimeError("ffmpeg could not write the painted views")
-    for k in range(n):
-        dataset.write_mask(folder / f"{k:05d}.png", ~mask[k])
+    for number, k in enumerate(kept):
+        dataset.write_mask(folder / f"{number:05d}.png", ~mask[k])
     (folder / "cameras.json").write_text(json.dumps(cameras), encoding="utf-8")
-    return n
+    return len(kept)
 
 
 def write(vault: Vault, moment: Path, request: Path, *, voxel_m: float, preempted: int = 0, depth: Depth | None = None,

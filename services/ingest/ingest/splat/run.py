@@ -15,6 +15,11 @@ A dropped video's scan is trained as a job in the API (``train_video``, queued b
 ``video_tuning`` says, sized for the keyframes of a phone video and for a card that the depth models share; it gives way to
 a video that is dropped (``Preempted``) and starts again after it, since Brush has nothing to resume from.
 
+**The video's own frames.** Where the moment has its track (``videoscan.trackjob``: made before the training), the training set has
+the sharpest of the track's frames beside the keyframes, 100 to 200 pictures in all (``dense.add``); ``training`` says
+``track_frames``. A set Brush fails on early is trained again on the keyframes alone. A splat trained on the keyframes alone
+whose track is there now is ``sparse`` and trained again, once.
+
 **A place without people.** The training set masks the capture's movers (``dataset.write_masks``), so the trained splat is the
 place with no person in it; ``training`` says ``masked`` and ``masked_share``. A masked set that Brush fails on early is trained
 once more without its masks (``people_free``). Brush exports into ``export.next`` (``FRESH``), which takes the place of the last
@@ -23,8 +28,8 @@ file a viewer is reading (``export.swap``): a splat trained again stays as it wa
 the masks whose capture has movers is ``stale``; the API trains it again on its own, once (``train_again``,
 ``api.videos.retrain_later``; a try that fails is recorded, ``tried``).
 
-**What was imagined.** Where the moment has painted views (``ingest.imagined``: its imagine job runs before its training), they are
-trained on beside the real frames (``dataset.add_imagined``), with the real frames alone held out, where some real frame has a
+**What was imagined.** Painted views are not trained on unless ``TRAIN_ON_IMAGINED``. With it, where the moment has painted views
+(``ingest.imagined``: its imagine job runs before its training), they are trained on beside the real frames (``dataset.add_imagined``), with the real frames alone held out, where some real frame has a
 depth map to tell real from imagined; the splats no real frame saw are written apart, as ``splat/imagined.splat`` (``export.real``),
 with ``scene.json``'s ``splat.imagined``, where there are any; ``training`` says ``imagined_views``. A set that Brush fails on early is trained again without its masks and without the painted views
 (``people_free``). A splat trained before the views were kept, whose moment has them now, is ``unimagined`` and trained again
@@ -47,26 +52,32 @@ from pathlib import Path
 
 import numpy as np
 
+from ..holds import held
 from ..imagined import Preempted
 from ..training import Run
 from ..vault import Vault, read_json
-from . import brush, dataset, export
+from . import brush, dataset, dense, export
 
 log = logging.getLogger("daycube.splat")
 CAMERA_EVERY = 3  # frames between camera poses kept for the viewer ...
 CAMERA_DENSE_PER_S = 10  # ... of a capture with at least this many frames a second; a sparser one keeps every frame
 
 # What Brush is told for a depth model's scan of a plain video: 6 to 120 keyframes (``videoscan.run.FEWEST``, ``MOST``) of a
-# 20 to 60 s phone video, trained on the RTX 5070's 12 GB while the depth models keep about 3 GB of it (``imagined.job``). The
-# LiDAR scans' own settings (``brush.train``'s defaults: 30,000 steps, 1440 px, SH degree 3, 4 M splats, every 25th frame
-# held out) were measured on 420 and 1,260 frames of a 165 m forest track (docs/splat.md); a video scan has a tenth of the
-# frames and no first-hand measurement yet: the first run on the PC (``apps/desktop/scripts/video-test.ps1``) gives one, in
-# the held-out PSNR at every 1,500th step (``brush.log``).
-# Steps: half of Brush's 30,000. The 3D Gaussian splatting paper trains scenes of some 100 to 300 images for 30,000 steps,
-# 100 to 300 passes over each image; 15,000 steps over 57 to 120 keyframes is 260 to 125 passes, the same range. The forest
+# 20 to 60 s phone video, 100 to 200 pictures with its track's frames (``dense``), trained on the RTX 5070's 12 GB
+# while the depth models keep about 3 GB of it (``imagined.job``; measured before the matching models, 50 MB of weights, were beside them).
+# The LiDAR scans' own settings (``brush.train``'s defaults: 30,000 steps, 1440 px, SH degree 3, 4 M splats, every 25th frame held out) were
+# measured on 420 and 1,260 frames of a 165 m forest track (docs/splat.md); a video scan has a tenth of the frames. What these settings give
+# is in docs/splat.md ("Is it better?"): on the simulated walk the held-out PSNR, people counted, was 15.28 dB at step 4,500 and 15.30 at 15,000.
+# Steps, at least: half of Brush's 30,000. The 3D Gaussian splatting paper trains scenes of 100 to 330 images for 30,000 steps,
+# 90 to 300 passes over each image; 15,000 steps over 57 to 120 keyframes is 260 to 125 passes, the same range. The forest
 # run's held-out PSNR was highest at step 9,000 of its 30,000 and fell after it (the frames were learned by heart), and a
 # scan with fewer frames overfits sooner.
 VIDEO_STEPS = 15_000
+# ... and with the track's frames, as many passes over each picture as 15,000 steps make over the most keyframes a scan has: 125, inside
+# the paper's range. 120 pictures: 15,000 steps; 200: 25,000. The paper's own scenes gain 1.6 to 1.9 dB from step 7,000 to 30,000
+# (its table 1), so a set that is not learned by heart is worth the steps; not measured on a video scan.
+VIDEO_PASSES = 125
+VIDEO_MOST_STEPS = 30_000  # Brush's own default, the paper's
 # Splats stop growing at this share of the steps: Brush's own default is step 15,000 of its 30,000 (``--growth-stop-iter``), and
 # the rest of the run refines the splats it has.
 VIDEO_GROWTH_STOP = 0.5
@@ -76,12 +87,15 @@ VIDEO_GROWTH_STOP = 0.5
 VIDEO_MAX_RESOLUTION = 960
 # SH degree 1: four coefficients a colour channel, 12 numbers a splat where degree 3 has 48 (23 numbers in all against 59). The
 # viewer's ``.splat`` keeps only the base colour (``export``), so what higher degrees fit is not shown, yet it is what Brush's
-# held-out PSNR counts; and 57 views hold too little to fit them.
+# held-out PSNR counts; and 57 views hold too little to fit them. The track's frames do not change that: they are the same walk, seen
+# from the same places in more pictures, not from more directions.
 VIDEO_SH_DEGREE = 1
 # At most 2 M splats, half of the LiDAR setting's 4 M. A splat's parameters (23 numbers at degree 1), their gradients and
 # Adam's two moments are 23 x 4 x 4 = 368 bytes: 0.75 GB at 2 M, beside the render buffers, inside the 9 GB the depth models
-# leave. 57 to 120 keyframes at up to 0.7 MP are 39 to 83 MP of training pixels: 20 to 40 pixels a splat. The viewer's
-# ``.splat`` takes 3 M at most (``export.splat_from_gaussians``).
+# leave. 57 to 120 keyframes at up to 0.7 MP are 39 to 83 MP of training pixels: 20 to 40 pixels a splat; 200 pictures, 70. The viewer's
+# ``.splat`` takes 3 M at most (``export.splat_from_gaussians``). The number of pictures does not change what the card holds: Brush
+# keeps the decoded ones in the PC's memory, 6 GB at most, and one at a time on the card
+# (``crates/brush-dataset/src/scene_loader.rs:26``); 200 at 0.5 MP and 4 bytes a pixel are 0.4 GB.
 VIDEO_MAX_SPLATS = 2_000_000
 # Held-out frames, by Brush's ``--eval-split-every n``: the frames whose index is a multiple of n, the first among them.
 EVAL_VIEWS = 5  # at least this many are held out of a scan of 21 keyframes or more (a 57-keyframe scan holds out 6) ...
@@ -90,8 +104,13 @@ EVAL_LEAST_EVERY = 5
 FRESH = (
     "export.next"  # in the scan's derived folder: what Brush exports to, until it is complete and becomes ``export``
 )
+# Whether painted views are trained on. Off: on the simulated walk what the painter draws where the video saw nothing is 9.58 dB from
+# the truth (LPIPS 0.674), where the video's own sky colour over its nearest ground colour is 14.21 dB (0.657), so training on it
+# teaches the place worse colours than no model has (request 82).
+TRAIN_ON_IMAGINED = False
 IMAGINED = "splat/imagined.splat"  # in the moment: the splats no real frame saw, of a training with painted views
 LAYER = "imagined"  # the moment's imagined layer (``ingest.imagined.lift.FOLDER``), whose ``views/`` are trained on
+TRACK = "track"  # the moment's track (``videoscan.trackjob.FOLDER``)
 
 
 def eval_every(frames: int) -> int:
@@ -115,11 +134,19 @@ class Tuning:
         return asdict(self)
 
 
-def video_tuning(frames: int, size: int) -> Tuning:
-    """The settings for a depth model's scan of ``frames`` keyframes whose training frames are ``size`` px on the long side."""
-    return Tuning(steps=VIDEO_STEPS, max_resolution=min(size, VIDEO_MAX_RESOLUTION), sh_degree=VIDEO_SH_DEGREE,
+def video_steps(pictures: int) -> int:
+    """How many steps a video scan's set of ``pictures`` is trained for: ``VIDEO_PASSES`` over each, within the two bounds."""
+    return min(max(VIDEO_STEPS, VIDEO_PASSES * pictures), VIDEO_MOST_STEPS)
+
+
+def video_tuning(frames: int, size: int, pictures: int | None = None) -> Tuning:
+    """The settings for a depth model's scan of ``frames`` keyframes whose training frames are ``size`` px on the long side.
+    ``pictures``: how many it is trained on where the track's frames are among them (``dense.add``); the keyframes held out are the
+    same with them and without."""
+    steps = video_steps(pictures or frames)
+    return Tuning(steps=steps, max_resolution=min(size, VIDEO_MAX_RESOLUTION), sh_degree=VIDEO_SH_DEGREE,
                   max_splats=VIDEO_MAX_SPLATS, eval_every_n_frames=eval_every(frames),
-                  growth_stop_iter=round(VIDEO_STEPS * VIDEO_GROWTH_STOP))  # fmt: skip
+                  growth_stop_iter=round(steps * VIDEO_GROWTH_STOP))  # fmt: skip
 
 
 class Busy(RuntimeError):
@@ -234,6 +261,7 @@ def _mesh_frames(capture: Path, video: Path, mesh_dir: Path, say: Callable[[str]
     return {"frames": written | {"index": f"{mesh_dir.name}/{written['index']}"}}
 
 
+@held
 def mesh_moment(vault: Vault, date: str, moment_id: str, *, capture: Path | None = None,
                 say: Callable[[str], None] = print) -> dict:  # fmt: skip
     """The scan's surfaces as ``moments/<id>/mesh/scene.glb`` (``ingest.splat.mesh``) and the frames
@@ -280,6 +308,7 @@ def mesh_moment(vault: Vault, date: str, moment_id: str, *, capture: Path | None
     return entry
 
 
+@held
 def splat_moment(
     vault: Vault,
     date: str,
@@ -290,12 +319,13 @@ def splat_moment(
     frames: int = 1260,
     train: bool = True,
     say: Callable[[str], None] = print,
-    tuning: Callable[[int, int], Tuning] | None = None,
+    tuning: Callable[..., Tuning] | None = None,
     stopped: Callable[[], bool] | None = None,
     told: Callable[[brush.Progress], None] | None = None,
 ) -> dict:
     """The scan's preview and, with ``train``, its trained splat. ``steps`` and the other settings are a LiDAR scan's
-    (``brush.train``'s); ``tuning(frames, size)`` gives them instead (``video_tuning``: a depth model's scan, in the job).
+    (``brush.train``'s); ``tuning(frames, size)``, and ``tuning(frames, size, pictures)`` with the track's frames, gives them instead
+    (``video_tuning``: a depth model's scan, in the job).
     ``stopped()`` ends the training when it says so (``brush.Stopped``, the scan's status as it was); ``told(progress)``
     hears Brush's progress."""
     moment = vault.day_path(date) / "moments" / moment_id
@@ -315,7 +345,7 @@ def splat_moment(
 
 
 def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, work: Path, date: str, *, steps: int,
-          frames: int, train: bool, say: Callable[[str], None], tuning: Callable[[int, int], Tuning] | None = None,
+          frames: int, train: bool, say: Callable[[str], None], tuning: Callable[..., Tuning] | None = None,
           stopped: Callable[[], bool] | None = None,
           told: Callable[[brush.Progress], None] | None = None) -> dict:  # fmt: skip
     train_dir = work / "train"
@@ -369,20 +399,26 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
         tuning = video_tuning
     plan = tuning(report["frames"], max(report["size"])) if tuning else None
     asked = plan.keywords() if plan else {"steps": steps, "max_resolution": max(report["size"])}
-    steps = int(asked["steps"] or steps)
     every = int(asked.get("eval_every_n_frames") or 25)  # ``brush.train``'s own default
+    keyframes_only = asked  # what a set that Brush fails on early is trained with again (``attempt``)
+    masks = report.get("masks") or {"pictures": 0, "share": 0.0}
+    tracked = add_track(moment, capture, train_dir, every, say) if tuning else None
+    if tuning and tracked:
+        asked = tuning(report["frames"], max(report["size"]), tracked["trained"]).keywords()
+        (work / "dataset.json").write_text(json.dumps(report | {"track": tracked}, indent=1), encoding="utf-8")
+    steps = int(asked["steps"] or steps)
     # The Training page follows it: each held-out evaluation and the splat count as it grows.
     run = Run(vault.root, "splat", f"3D of {moment.name}, {date}", steps_total=steps, source=f"{date}/{moment.name}",
               device=f"GPU (Brush {brush.VERSION})", metrics={"psnr_db": ("dB", "higher"), "splats": ("splats", None)})  # fmt: skip
-    masks = report.get("masks") or {"pictures": 0, "share": 0.0}
-    if masks["pictures"]:
-        say(f"Masks: the movers of {masks['pictures']} of {report['frames']} pictures, {masks['share']:.1%} of their pixels, "
+    both = all_masks(masks, report["frames"], tracked)
+    if both["pictures"]:
+        say(f"Masks: the movers of {both['pictures']} of {both['of']} pictures, {both['share']:.1%} of their pixels, "
             "are not learned from")  # fmt: skip
     # The moment's painted views, where its painting completed (it runs before the training): only real frames are held out. Only
     # where some real frame has a depth map: without one no splat can be told real (``export.real``), and nothing imagined may
     # sit in ``scene.splat`` without the badge.
     added = None
-    if has_views(moment):
+    if TRAIN_ON_IMAGINED and has_views(moment):
         if export.measured(train_dir, capture):
             added = dataset.add_imagined(train_dir, moment / LAYER, every, say=say)
         else:
@@ -391,8 +427,25 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
     shutil.rmtree(fresh, ignore_errors=True)
 
     def attempt() -> brush.Progress:
+        nonlocal tracked, asked, steps, both
         progress = training_progress(run, say, told)
-        result = brush.train(train_dir, fresh, log=work / "brush.log", on_progress=progress, stopped=stopped, **asked)
+        try:
+            result = brush.train(train_dir, fresh, log=work / "brush.log", on_progress=progress, stopped=stopped,
+                                 save_renders=plan is not None, **asked)  # fmt: skip
+        except brush.Failed as error:
+            if not tracked or error.progress.psnr:
+                raise
+            # The set with the track's frames may be what it failed on: the keyframes alone, as before there was a track.
+            log.warning("%s: Brush failed on the track's frames at step %d; training on the keyframes alone", work.name,
+                        error.progress.step)  # fmt: skip
+            say("Brush stopped on the track's frames before its first evaluation; trained again on the keyframes alone")
+            with suppress(OSError):
+                (work / "brush.log").replace(work / "brush-track.log")
+            dataset.drop_imagined(train_dir)
+            dense.drop(train_dir)
+            tracked, asked, both = None, keyframes_only, masks
+            steps = int(asked["steps"])
+            return attempt()
         progress(result)  # the evaluations after the last report
         return result
 
@@ -402,15 +455,24 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
     try:
         with run:
             painted = bool(added and added["views"])
-            result, masked = people_free(attempt, train_dir, work, masks["pictures"] > 0 or painted, say)
+            result, masked = people_free(attempt, train_dir, work, both["pictures"] > 0 or painted, say)
             run.result.update(psnr_db=result.psnr[-1][1] if result.psnr else None, ssim=result.ssim,
                               minutes=round(result.seconds / 60, 1))  # fmt: skip
-        views = added["views"] if added and masked else 0  # none, where ``people_free`` trained again without them
-        masked = masked and masks["pictures"] > 0  # the movers were left out of what Brush learned
+        # none, where it was trained again without them (``attempt``, ``people_free``)
+        views = sum(bool(f.get("imagined")) for f in dataset.trained_frames(train_dir)) if added else 0
+        masked = masked and both["pictures"] > 0  # the movers were left out of what Brush learned
+        nearest = heldout_nearest_s(train_dir, every)
+        # not where the masks were taken away (``people_free``): there is nothing left to say which pixels are the people's
+        scored = plan is not None and (masked or not both["pictures"])
+        people_free_db = people_free_score(train_dir, brush.renders(fresh, steps), say) if scored else None
         shutil.rmtree(work / "export", ignore_errors=True)  # the last training's, kept until this one was complete
         fresh.rename(work / "export")
         # Which splats a real frame saw (``export.real``), at the capture's own depth bound: the rest are imagined.
         seen = export.real_frames(train_dir, capture, masked=masked) if views else []
+        if views and tracked:
+            seen += dense.seen_by(
+                train_dir, moment / TRACK, dense.map_size(capture), dataset.reach(capture), masked=masked
+            )
         real = partial(export.real, frames=seen, tolerance=dataset.read_source(capture).depth_bound)
         split = {"imagined": moment / IMAGINED, "real": real} if views else {}
         # the viewer's file, swapped whole: a refusal past ``export.SWAP_WAIT_S`` is a failed training, the last splat kept
@@ -447,11 +509,21 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
             if result.eval_views is not None
             else math.ceil(report["frames"] / every),
             "eval_every": every,
+            # the PSNR of the held-out pictures over the pixels no mask leaves out (``dataset.people_free_psnr``): ``psnr_db`` counts
+            # the people in them as error; None for a LiDAR scan's and where Brush left no renders
+            "psnr_people_free_db": people_free_db,
+            # how many of the track's frames it trained on beside the keyframes (``dense.add``), 0 without; no such frame is within
+            # ``heldout_gap_s`` of a held-out picture (None without them), and ``heldout_nearest_s`` is the median time from a
+            # held-out picture to the nearest one trained on, whichever it is
+            "track_frames": tracked["frames"] if tracked else 0,
+            "track_tried": bool(tuning) and has_track(moment),
+            "heldout_gap_s": tracked["heldout_gap_s"] if tracked else None,
+            "heldout_nearest_s": nearest,
             # whether the movers were left out of what Brush learned from (``dataset.write_masks``), and the mean share of the
             # training pictures' pixels that were: false and 0 for a capture without movers and for a set trained again without
             # its masks (``people_free``)
             "masked": masked,
-            "masked_share": masks["share"] if masked else 0.0,
+            "masked_share": both["share"] if masked else 0.0,
             # how many painted views it trained on (``dataset.add_imagined``): 0 without
             "imagined_views": views,
         }
@@ -470,6 +542,68 @@ def _make(vault: Vault, moment: Path, scene: dict, capture: Path, video: Path, w
     say(f"Trained: {trained['splats']:,} splats in {result.seconds / 60:.0f} min"
         + (f", PSNR {psnr:.1f} dB on held-out frames" if psnr is not None else ""))  # fmt: skip
     return splat
+
+
+def has_track(moment: Path) -> bool:
+    """Whether the scan in the folder ``moment`` has a finished track that can be trained on: with the video it was made from, and
+    some frame whose camera was put right (``dense.put_right``)."""
+    from ..videoscan import original, trackjob  # ``trackjob`` imports this module
+
+    try:
+        found = trackjob.has_track(moment) and original.find(moment) is not None
+        return found and bool(dense.put_right(dense.read(moment / TRACK)).any())
+    except (OSError, ValueError, KeyError):  # a track that cannot be read
+        return False
+
+
+def add_track(moment: Path, capture: Path, train_dir: Path, every: int, say: Callable[[str], None]) -> dict | None:
+    """The moment's track in the training set (``dense.add``'s answer); None, with the set as ``dataset.build`` wrote it, where
+    there is no track or it cannot be used, which is said and fails nothing."""
+    from ..videoscan import original
+
+    if not has_track(moment):
+        return None
+    video = original.find(moment)
+    assert video is not None
+    try:
+        return dense.add(train_dir, capture, video, moment / TRACK, every, say)
+    except Exception as error:  # a training never fails because of the track
+        log.warning("%s: its track is not trained on: %s", moment.name, error)
+        say(f"The track is not trained on ({type(error).__name__}: {error}): the keyframes alone")
+        dense.drop(train_dir)
+        return None
+
+
+def all_masks(masks: dict, frames: int, tracked: dict | None) -> dict:
+    """``dataset.write_masks``' answers for the ``frames`` keyframes (``masks``) and for the track's frames as one: ``pictures``
+    with a mask, ``of`` how many, and the mean ``share`` of their pixels left out."""
+    if not tracked:
+        return masks | {"of": frames}
+    more, count = tracked["masks"], tracked["frames"]
+    share = (masks["share"] * frames + more["share"] * count) / (frames + count)
+    return {"pictures": masks["pictures"] + more["pictures"], "of": frames + count, "share": round(share, 4)}
+
+
+def heldout_nearest_s(train_dir: Path, every: int) -> float | None:
+    """The median, over the held-out pictures of the training set, of the time to the nearest real picture that is trained on (s)."""
+    trained = [f for f in dataset.trained_frames(train_dir) if not f.get("imagined")]
+    if (train_dir / dataset.HELD_OUT).is_file():
+        held = [f for f in json.loads((train_dir / dataset.HELD_OUT).read_text(encoding="utf-8"))["frames"]]
+    else:
+        held, trained = trained[::every], [f for k, f in enumerate(trained) if k % every]
+    if not held or not trained:
+        return None
+    gaps = np.abs(np.array([f["t"] for f in held])[:, None] - np.array([f["t"] for f in trained])[None])
+    return round(float(np.median(gaps.min(1))), 3)
+
+
+def people_free_score(train_dir: Path, renders: Path, say: Callable[[str], None]) -> float | None:
+    """``dataset.people_free_psnr``; None, said, where it cannot be made: the training is done and does not fail for its score."""
+    try:
+        return dataset.people_free_psnr(train_dir, renders)
+    except Exception as error:
+        say(f"The held-out pictures could not be scored without their people ({type(error).__name__}: {error})")
+        return None
 
 
 def people_free(attempt: Callable[[], brush.Progress], train_dir: Path, work: Path, masked: bool,
@@ -605,9 +739,28 @@ def has_views(moment: Path) -> bool:
 
 
 def unimagined(moment: Path) -> bool:
-    """Whether the trained splat of the scan in the folder ``moment`` was trained without the painted views its moment has now:
-    the file is there, its ``training`` has no ``imagined_views`` (it was trained before they were kept) and ``has_views``. A
+    """Whether the trained splat of the scan in the folder ``moment`` was trained without the painted views its moment has now, where
+    painted views are trained on (``TRAIN_ON_IMAGINED``): the file is there, its ``training`` has no ``imagined_views`` (it was trained before they were kept) and ``has_views``. A
     splat trained since says ``imagined_views``, 0 where it had none, and is not trained again for them."""
+    try:
+        entry = read_json(moment / "scene.json").get("splat")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return (
+        TRAIN_ON_IMAGINED
+        and isinstance(entry, dict)
+        and (moment / str(entry.get("trained"))).is_file()
+        and "imagined_views" not in (entry.get("training") or {})
+        and wanted(moment)
+        and has_views(moment)
+    )
+
+
+def sparse(moment: Path) -> bool:
+    """Whether the trained splat of the scan in the folder ``moment`` was trained on its keyframes alone and the moment has its track
+    now: the file is there, its ``training`` has no ``track_tried`` (it was trained before the track's frames were, or before the
+    track was made) and ``has_track``. A training that had the track says ``track_tried``, whether it could use it or not, and is
+    not trained again for it."""
     try:
         entry = read_json(moment / "scene.json").get("splat")
     except (OSError, ValueError, AttributeError):
@@ -615,9 +768,9 @@ def unimagined(moment: Path) -> bool:
     return (
         isinstance(entry, dict)
         and (moment / str(entry.get("trained"))).is_file()
-        and "imagined_views" not in (entry.get("training") or {})
+        and not (entry.get("training") or {}).get("track_tried")
         and wanted(moment)
-        and has_views(moment)
+        and has_track(moment)
     )
 
 
@@ -631,10 +784,10 @@ def imagined_entry(moment: Path, splats: int, views: int) -> dict:
 
 def train_again(moment: Path) -> bool:
     """Whether the API trains the scan in the folder ``moment`` again on its own (``api.videos.retrain_later``): it ``has_trained``
-    and is ``stale`` (its people in it) or ``unimagined`` (its painted views not in it). A training again that fails leaves it
+    and is ``stale`` (its people in it), ``unimagined`` (its painted views not in it) or ``sparse`` (its track not in it). A training again that fails leaves it
     ``failed``, not trained, so it is not queued again at the next start; a person can still ask for it
     (``POST /moment/{id}/splat``)."""
-    return has_trained(moment) and (stale(moment) or unimagined(moment))
+    return has_trained(moment) and (stale(moment) or unimagined(moment) or sparse(moment))
 
 
 def tried(vault: Vault, moment: Path, error: BaseException) -> None:

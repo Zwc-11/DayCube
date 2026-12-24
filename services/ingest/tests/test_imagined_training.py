@@ -94,6 +94,12 @@ def placing_brush(folder: Path, centres: list[tuple[float, float, float]]) -> Pa
     return launcher
 
 
+@pytest.fixture(autouse=True)
+def trained_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Painted views are not trained on by default (``splat.TRAIN_ON_IMAGINED``): these tests are of a training that is told to."""
+    monkeypatch.setattr(splat, "TRAIN_ON_IMAGINED", True)
+
+
 @pytest.fixture
 def placed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (tmp_path / "tools").mkdir()
@@ -231,6 +237,26 @@ def test_the_splats_no_real_frame_saw_are_written_apart_and_a_training_without_p
 
 
 # The training.
+
+
+def test_painted_views_are_not_trained_on_by_default(
+    vault: Vault, tmp_path: Path, placed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.undo()  # the constant as it is shipped ...
+    monkeypatch.setenv(
+        "DAYCUBE_BRUSH", str(placing_brush(tmp_path / "tools", [SEEN, BEHIND]))
+    )  # ... and the stand-in again
+    assert splat.TRAIN_ON_IMAGINED is False
+    moment = video_world(vault, tmp_path)
+    painted_layer(moment)
+    train(vault)
+    entry = read_json(moment / "scene.json")["splat"]
+    assert entry["training"]["imagined_views"] == 0 and "imagined" not in entry and entry["splats"] == 2
+    work = vault.root / "derived" / "splat" / DAY / MOMENT
+    assert list(read_json(work / "export" / "seen.json")) == ["transforms.json"]  # the keyframes, split by Brush itself
+    del entry["training"]["imagined_views"]  # as a splat trained before there were painted views
+    (moment / "scene.json").write_text(json.dumps(read_json(moment / "scene.json") | {"splat": entry}))
+    assert not splat.unimagined(moment) and not splat.train_again(moment)  # nothing to train again for
 
 
 def test_a_training_with_painted_views_holds_out_real_frames_and_writes_the_imagined_splat_and_its_entry(

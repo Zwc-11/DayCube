@@ -6,7 +6,7 @@ import ts from 'typescript';
 // apps/viewer/src/lib/meshStand.ts: where the mesh view's camera stands while it follows the phone.
 const source = await readFile(new URL('../apps/viewer/src/lib/meshStand.ts', import.meta.url), 'utf8');
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
-const { FIRST_HEADING, STANDS, smoothedHeading, standUnit, standView } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
+const { FIRST_HEADING, PHONE_BACK_M, STANDS, onPhone, smoothedHeading, smoothedPose, standUnit, standView } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
 
 /** A scan's bounds, ``side`` metres on its longest side. */
 const scan = (side) => ({ min: [-1, 0, -2], max: [-1 + side, 2.5, -2 + side / 2] });
@@ -152,4 +152,30 @@ test('the stands use the phone\'s own position, not a smoothed one, and the give
   near(room.target, [2 + 1.2, 1.4, -4], 'target');
   // The camera on the phone ignores the heading altogether.
   near(standView('camera', phone, walking, [1, 0], scan(4)).target, [2, 1.4, -7], 'camera target');
+});
+
+test('the stand on the phone\'s path is half a metre behind it and looks as the phone does', () => {
+  const down = [0, -0.6, -0.8];
+  const seen = stand('phone', scan(40), down);
+  near(seen.position, [2, 1.4, -4 + PHONE_BACK_M], 'position');
+  near(seen.target, [2, 1.4 - 1.8, -4 + PHONE_BACK_M - 2.4], 'target');
+  assert.deepEqual(['phone', 'camera', 'behind', 'above'].map(onPhone), [true, true, false, false]);
+});
+
+test('the phone\'s path loses its shake and keeps its way', () => {
+  const times = Array.from({ length: 101 }, (_, k) => k / 10);
+  // A walk along -z at 1 m/s, shaken 4 cm to the side and 3 degrees in turn, at 2 Hz.
+  const shake = times.map((t) => Math.sin(2 * Math.PI * 2 * t + 0.3));
+  const path = {
+    times, positions: times.map((t, k) => [0.04 * shake[k], 1.4, -t]),
+    forwards: shake.map((s) => [Math.sin((3 * Math.PI * s) / 180), 0, -Math.cos((3 * Math.PI * s) / 180)]),
+  };
+  for (const at of [2, 5.03, 7.77]) {
+    const { position, forward } = smoothedPose(path, at);
+    assert.ok(Math.abs(position[0]) < 0.002 && Math.abs(position[2] + at) < 1e-3, `${at}: ${position}`);
+    assert.ok(Math.abs(forward[0]) < 0.003 && Math.abs(Math.hypot(...forward) - 1) < 1e-9);
+  }
+  // Before its start and after its end it is held there; one sample is itself.
+  assert.deepEqual(smoothedPose(path, -3), smoothedPose(path, 0));
+  assert.deepEqual(smoothedPose({ times: [1], positions: [[1, 2, 3]], forwards: [[0, 0, -1]] }, 9), { position: [1, 2, 3], forward: [0, 0, -1] });
 });

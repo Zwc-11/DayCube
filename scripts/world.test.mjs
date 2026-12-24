@@ -10,7 +10,7 @@ import { ReorientationPlugin } from '3d-tiles-renderer/three/plugins';
 // footprints in it, and the frame Google's tiles are reoriented into, which must be the same.
 const source = await readFile(new URL('../apps/viewer/src/lib/world.ts', import.meta.url), 'utf8');
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
-const { DEFAULT_LAYERS, cropBoxes, focus, footprints, reach, savedLayers, toLocal } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
+const { DEFAULT_LAYERS, cropBoxes, focus, footprints, reach, savedLayers, saveLayers, toLocal } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
 
 const origin = { lat: 43.6447, lon: -79.3801, ground_m: 40 };
 const RAD = Math.PI / 180;
@@ -81,4 +81,11 @@ test('the layers come back as chosen, and storage that throws or holds junk is s
   assert.deepEqual(savedLayers(), DEFAULT_LAYERS);
   delete globalThis.localStorage;
   assert.deepEqual(savedLayers(), DEFAULT_LAYERS);
+  assert.equal(DEFAULT_LAYERS.imagined, false); // nothing a model made shows until it is asked for
+  const held = { 'daycube.world.layers': JSON.stringify({ seen: false, known: true, mapped: true, imagined: true }) };
+  globalThis.localStorage = { getItem: (key) => held[key] ?? null, setItem(key, value) { held[key] = value; } };
+  assert.deepEqual(savedLayers(), { ...DEFAULT_LAYERS, seen: false }); // an old choice is kept, but for the layer that was on by itself
+  saveLayers({ ...DEFAULT_LAYERS, imagined: true });
+  assert.equal(savedLayers().imagined, true);
+  delete globalThis.localStorage;
 });

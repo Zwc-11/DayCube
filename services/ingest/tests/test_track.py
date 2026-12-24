@@ -45,7 +45,8 @@ def test_the_track_has_a_frame_for_every_tick_in_the_contracts_form(made: tuple[
     assert [f["t"] for f in frames] == [pytest.approx(k / 5) for k in range(len(frames))]
     assert len({f["key"] for f in frames}) == len(frames)
     frame = frames[3]
-    assert set(frame) == {"key", "index", "t", "keyframe", "K", "c2w", "image", "depth", "mask"}
+    assert set(frame) == {"key", "index", "t", "keyframe", "refined", "K", "c2w", "image", "depth", "mask"}
+    assert not any(f["refined"] for f in frames)  # this capture's cameras are the pose model's own
     assert len(frame["K"]) == 3 and len(frame["c2w"]) == 4 and frame["c2w"][3] == [0, 0, 0, 1]
     for part in ("image", "depth", "mask"):
         assert (out / frame[part]["file"]).is_file()

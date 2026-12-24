@@ -24,5 +24,6 @@ export function toAudit(deletion: Deletion): DeletionAudit {
     reason: deletion.reason ?? '',
     appliedAt: deletion.at,
     purgedEventsCount: Object.values(deletion.removed).reduce((a, b) => a + b, 0),
+    heldFiles: deletion.left?.length ?? 0,
   };
 }

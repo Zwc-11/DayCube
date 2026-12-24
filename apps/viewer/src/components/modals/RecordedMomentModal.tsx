@@ -2,11 +2,13 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useStat
 import { Footprints, X } from 'lucide-react';
 import type { MomentSpeech, SceneMesh, SceneSplat } from '@daycube/api-client';
 import { backendBridge } from '../../lib/backendBridge';
-import { meshSummary, pointsTab, splatSummary } from '../../lib/scanWording';
+import { BACKDROP_HINT, meshSummary, pointsTab, splatSummary } from '../../lib/scanWording';
 import { imaginedSplats } from '../../lib/splatImagined';
-import type { Stand } from '../../lib/meshStand';
+import { useBackdrop } from '../../lib/useBackdrop';
+import { replayShown, useOpensWithReplay, useReplay } from '../../lib/useReplay';
+import { useStand } from '../../lib/useStand';
 import { DEFAULT_HISTORY_S } from '../../lib/lifetime';
-import { LIVE_STAND, MAX_FPS, historyLimitS } from '../../lib/trackPlayer';
+import { MAX_FPS, historyLimitS } from '../../lib/trackPlayer';
 import { useObjectTracks } from '../../lib/useObjectTracks';
 import { useTrackIndex } from '../../lib/useTrackIndex';
 import { useSplatJob } from '../../lib/useSplatJob';
@@ -186,7 +188,6 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   const [t, setT] = useState(0);
   const [view, setView] = useState<'video' | '3d' | null>(null); // null: 3D when there is a scene
   const [following, setFollowing] = useState(true);
-  const [picked, setPicked] = useState<Stand | null>(null); // null: the default of the layer, below
   const [source, setSource] = useState<'trained' | 'lidar' | 'mesh' | null>(null);
   const mediaRef = useRef<HTMLMediaElement | null>(null);
   const activeRowRef = useRef<HTMLButtonElement>(null);
@@ -201,6 +202,12 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   const [chosenHistory, setChosenHistory] = useState<number | null>(null); // null: DEFAULT_HISTORY_S, none
   const trackUrl = moment && moment !== 'loading' ? moment.track?.frames ?? null : null;
   const trackIndex = useTrackIndex(trackUrl);
+  const listed = moment && moment !== 'loading' ? moment.scene : null;
+  const replay = useReplay(date, momentId, listed, trackIndex);
+  const photos = replayShown.use()[0] === 'on';
+  const opensWithReplay = useOpensWithReplay(listed);
+  // Where the view's camera stands: Live, with a track, follows from behind, or with a replay from the phone's path, unless another stand was picked; the scan alone from the phone.
+  const [stand, pickStand] = useStand(momentId, layer === 'live' && !!trackIndex && !!trackUrl, opensWithReplay);
   // What the track found in the video (docs/live.md "Things as objects"), drawn as figures in Live: on whenever the track has any, until the person turns them off.
   const objectTracks = useObjectTracks(trackUrl, trackIndex);
   const [figures, setFigures] = useState(true);
@@ -220,11 +227,11 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   const readImagined = () =>
     backendBridge.moment(date, momentId).then((m) => m && setMoment((now) => (now && now !== 'loading' ? { ...now, imagined: m.imagined } : now)));
   // The track is the same: read again when its job ends well, so that the toggle, the history and Live come without reopening the
-  // moment, and Live is the layer, as for a moment opened with a track.
+  // moment, and Live is the layer, as for a moment opened with a track; and with it its replay, which its job makes too.
   const readTrack = () =>
     backendBridge.moment(date, momentId).then((m) => {
       if (!m?.track) return;
-      setMoment((now) => (now && now !== 'loading' ? { ...now, track: m.track } : now));
+      setMoment((now) => (now && now !== 'loading' ? { ...now, track: m.track, scene: { ...now.scene, replay: m.scene.replay } } : now));
       setLayer('live');
     });
   // The track job is followed, and the track offered, for a scan that can have one (``trackPossible``: a depth model's capture and its kept
@@ -244,6 +251,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   const splatable =
     moment !== 'loading' && moment !== null && (moment.splatPossible || (moment.scene.splat as SceneSplat | undefined)?.depth_by === 'model');
   const splatJob = useSplatJob(splatable ? momentId : null, date, readSplat);
+  const backdrop = useBackdrop(date, momentId, moment && moment !== 'loading' ? moment.scene : null);
   const segments = moment && moment !== 'loading' ? moment.transcript.segments : [];
   const active = segments.findIndex((s) => t >= s.start && t <= s.end);
   useEffect(() => {
@@ -330,8 +338,6 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
     trackIndex && trackUrl
       ? { index: trackIndex, base: trackUrl, live, historyS: history, clock: videoClock, objects: figures ? objectTracks : null, followed: objectTracks }
       : undefined;
-  // Where the mesh view's camera stands: Live, with a track, follows from behind unless another stand was picked; the scan alone from the phone.
-  const stand: Stand = picked ?? (track && live ? LIVE_STAND : 'camera');
 
   return (
     <Dialog onClose={onClose} title={meta.title ?? 'Moment'} className="viewer">
@@ -350,7 +356,7 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
               <button type="button" className="seg__item" aria-pressed={!showing3d} onClick={() => setView('video')}>
                 Video
               </button>
-              <button type="button" className="seg__item" aria-pressed={showing3d} onClick={() => setView('3d')}>
+              <button type="button" className="seg__item" aria-pressed={showing3d} title={backdrop ? BACKDROP_HINT : undefined} onClick={() => setView('3d')}>
                 3D
               </button>
             </div>
@@ -382,6 +388,8 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                   imagined={{ moment: meta.id, layer: moment.imagined, onMade: readImagined }}
                   track={track}
                   ground={ground}
+                  backdrop={backdrop}
+                  replay={replay}
                   onLookAround={() => setFollowing(false)}
                   label={`The scan's surfaces: ${meshSummary(mesh!)}`}
                 />
@@ -393,8 +401,11 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                   t={t}
                   clock={readVideo}
                   following={following}
+                  stand={opensWithReplay ? stand : undefined}
                   track={track}
                   ground={ground}
+                  backdrop={backdrop}
+                  replay={replay}
                   present={which === 'trained'}
                   imagined={imaginedPart}
                   onLookAround={() => setFollowing(false)}
@@ -435,6 +446,13 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                             </button>
                           </div>
                         )}
+                        {(replay || !photos) && (
+                          <div className="seg seg--sm">
+                            <button type="button" className="seg__item" aria-pressed={photos} title="The video's own photographs, where the view stands near the phone; off shows Live without them" onClick={() => replayShown.set(photos ? 'off' : 'on')}>
+                              Photos
+                            </button>
+                          </div>
+                        )}
                         <span className="splat__badge">Live · depth estimate</span>
                         {objectTracks && figures && <span className="splat__badge" data-testid="figures-badge">Figures mark people and things found in the video</span>}
                       </>
@@ -446,8 +464,8 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
                     <Footprints size={14} aria-hidden /> Follow the walk
                   </button>
                 )}
-                {meshUrl && moment.splatCameras && (
-                  <StandButtons stand={stand} following={following} onPick={(pickedStand) => { setPicked(pickedStand); setFollowing(true); }} />
+                {(meshUrl || (track && live && opensWithReplay)) && moment.splatCameras && (
+                  <StandButtons stand={stand} replay={opensWithReplay} following={following} onPick={(picked) => { pickStand(picked); setFollowing(true); }} />
                 )}
                 {scenes.length > 1 && (
                   <div className="seg seg--sm" role="group" aria-label="Scene">

@@ -3,6 +3,7 @@ and from everything made from it."""
 
 from __future__ import annotations
 
+import logging
 from datetime import date as date_type
 from datetime import datetime, timedelta
 from datetime import time as time_type
@@ -17,6 +18,7 @@ from ..vault import Record, Vault, overlaps
 from .deps import AUTHORIZED, Now, RequestModel, TheSettings, TheStore, TheVault
 from .review import TheWriters, Writers
 
+log = logging.getLogger("daycube.api")
 router = APIRouter()
 
 
@@ -84,6 +86,19 @@ def delete_span(
     store.sync_notes()
     store.purge()
     return report
+
+
+def finish_deletions(vault: Vault) -> None:
+    """As the API starts: what an earlier deletion had to leave, a file being open (``ingest.forget.finish``), goes."""
+    from ..forget import finish
+
+    try:
+        left = finish(vault)
+    except Exception:  # the next deletion, or the next start, tries again
+        log.exception("Finishing the deletions failed")
+    else:
+        if left:
+            log.warning("%d deleted files are held open and still there: %s", len(left), ", ".join(left[:5]))
 
 
 @router.delete("/day/{date}/hours", dependencies=AUTHORIZED)

@@ -357,4 +357,6 @@ export interface DeletionAudit {
   reason: string;
   appliedAt: string;
   purgedEventsCount: number;
+  /** Files that were in use and are still there. */
+  heldFiles: number;
 }

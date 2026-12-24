@@ -22,7 +22,7 @@ from ..phone.importer import import_phone
 from ..splat import mesh
 from ..splat.run import mesh_moment, splat_moment
 from ..vault import Vault
-from . import capture, join, keyframes, movers, original, people, settle
+from . import bundle, capture, join, keyframes, movers, original, people, settle
 from .join import SHARED, WINDOW
 from .keyframes import SIDE
 from .live import Live
@@ -32,11 +32,13 @@ MODEL = VIDEO_MODEL  # the models and why these are in ``ingest.items.poses``, t
 SCAN_FPS = 10  # at most this many frames a second are scanned for motion
 STEP = 0.12  # motion between keyframes, as a fraction of the picture's diagonal
 MOST = 120  # at most this many keyframes
+BETWEEN_MOST = 120  # and this many frames between those that share too little (``bundle.Between``): as many pictures again to match
 METRIC_FRAMES = 8  # keyframes the metric model looks at
 FEWEST = 6  # fewer keyframes are no world: the pose check in ``splat.dataset.build`` needs 5 pairs of neighbours
 
 # The steps a scan goes through, in plain words for whoever follows it (the viewer's chip), as ``step`` is told them.
 READING, STARTING, MEASURING = "Reading the video", "Starting the depth models", "Measuring depth"
+ALIGNING = "Lining up the cameras"
 SCALING, MOVING, FILING = "Setting the scale", "Finding what moves", "Filing it"
 PREVIEW, MESH = "Making the preview", "Building the world"
 # What a scan that cannot start says. The desktop app sets ``DAYCUBE_DESKTOP`` for every Python child
@@ -54,7 +56,7 @@ def no_step(name: str, done: int, total: int) -> None:
 def convert(video: Path, out: Path, *, see: join.Look, metric: join.Look, model: str = MODEL,
             metric_model: str = METRIC_MODEL, frames: int = MOST, say: Callable[[str], None] = print,
             step: Step | None = None, live: Live | None = None, loaded: bool = False,
-            find_people: people.Find | None = None) -> dict:  # fmt: skip
+            find_people: people.Find | None = None, refine: bundle.Refine | None = None) -> dict:  # fmt: skip
     """Write the capture of ``video`` into ``out``; returns its ``capture.json``. ``see(pictures)``
     answers a window of keyframes (n, h, w, 3) with ``w2c`` (n, 3, 4), ``K``, ``depth`` and ``conf``
     in its own frame and unit; ``metric(pictures)``, one keyframe, with ``depth`` in metres (for a
@@ -67,10 +69,13 @@ def convert(video: Path, out: Path, *, see: join.Look, metric: join.Look, model:
     it is joined (``Live``). Nothing else changes with it. ``find_people(pictures)`` is the person model
     (``people.Find``): what it finds is added to the free-space test's masks, so that ``movers/`` and ``movers_share`` are
     the union; where it is None, or fails (it is said in one line), the capture has the free-space masks alone and
-    ``people: null``. Raises ValueError, before a model runs on the keyframes, for a video whose camera does not move
+    ``people: null``. ``refine`` puts the joined cameras and depth right by what the pictures share (``bundle.put_right``, told as
+    ``ALIGNING``), before anything is made of them; where it is None, or its own checks fail, or it does, they stay as they were joined, and
+    ``capture.json``'s ``refined`` says which. ``live`` has shown the keyframes as they were joined by then. Raises ValueError, before a model runs on the keyframes, for a video whose camera does not move
     enough for ``FEWEST`` keyframes."""
     started = time.monotonic()
     step = step or no_step
+    see, metric = capture.at_aspect(see), capture.at_aspect(metric)
     step(READING, 0, 0)
     info = keyframes.describe(video)
     fps = min(SCAN_FPS, info.fps)
@@ -95,8 +100,43 @@ def convert(video: Path, out: Path, *, see: join.Look, metric: join.Look, model:
 
     grown = None if live is None else lambda done: live.grown(pictures, idx / fps, done)
     scene = join.join(see, pictures, WINDOW, SHARED, say, measured, grown)
+
+    def people_in(pictures: np.ndarray) -> people.Found | None:
+        """The people in the ``pictures``, or None: a scan never fails because of the person model."""
+        if find_people is None:
+            return None
+        try:
+            return people.find(find_people, pictures, scene["depth"].shape[1:])
+        except Exception as error:
+            say(f"people: not found, the free-space masks alone ({type(error).__name__}: {error})")
+            return None
+
+    def between(gaps: list[int]) -> bundle.Between | None:
+        """The frames read between the keyframes ``gaps`` and the next ones, ``BETWEEN_MOST`` at the most, evenly taken; None where there are none."""
+        there = np.array([(i, k) for k in gaps for i in range(idx[k] + 1, idx[k + 1])], int).reshape(-1, 2)
+        if not len(there):
+            return None
+        number, after = there[
+            np.unique(np.linspace(0, len(there) - 1, min(BETWEEN_MOST, len(there))).round().astype(int))
+        ].T
+        more = keyframes.grab(video, fps, info, number, SIDE)
+        who = people_in(more)
+        share = (number - idx[after]) / (idx[after + 1] - idx[after])
+        return bundle.Between(more, after, share, None if who is None else np.stack(who.masks))
+
+    found, refined, looked = None, None, None
+    if refine is not None:
+        step(ALIGNING, 0, 0)
+        found = people_in(pictures)  # their matches would tell where they went, not where the camera did
+        who = None if found is None else np.stack(found.masks)
+        looked = settle.looks(metric, pictures, METRIC_FRAMES)
+        size = settle.sizes(looked, scene, who)  # matches say nothing of how large what they tie together is
+        right, refined = bundle.put_right(refine, pictures, settle.sized(scene, size), who, say, between)
+        refined["size"] = np.exp(size[list(looked)]).round(3).tolist()
+        scene = right if refined["status"] == "refined" else scene
     step(SCALING, 0, 0)
-    scale, sky, sky_share = settle.metres(metric, pictures, scene, METRIC_FRAMES)
+    looked = looked or settle.looks(metric, pictures, METRIC_FRAMES)
+    scale, sky, sky_share = settle.metres(looked, scene)
     scene = settle.level(scene, settle.surface_up(scene, settle.up_axis(scene["c2w"])), scale)
     depth, trust = settle.settle(scene, sky)
     say(f"metres per model unit {scale:.3f}; trusted pixels: {100 * (trust == 2).mean():.0f}% backed, "
@@ -104,18 +144,15 @@ def convert(video: Path, out: Path, *, see: join.Look, metric: join.Look, model:
     step(MOVING, 0, 0)
     moving = movers.movers({**scene, "depth": depth}, idx / fps)
     say(f"movers: {100 * movers.share(moving):.1f}% of the keyframes' pixels (free space)")
-    found = None
-    if find_people is not None:
-        try:
-            found = people.find(find_people, pictures, depth.shape[1:])
-        except Exception as error:  # a scan never fails because of the person model: the free-space masks stand alone
-            say(f"people: not found, the free-space masks alone ({type(error).__name__}: {error})")
-        else:
-            moving = people.union(moving, found)
-            say(f"movers: {100 * movers.share(moving):.1f}% with the people ({100 * movers.share(found.masks):.1f}%, "
-                f"{found.model} {found.version})")  # fmt: skip
+    if refine is None:
+        found = people_in(pictures)
+    if found is not None:
+        moving = people.union(moving, found)
+        say(f"movers: {100 * movers.share(moving):.1f}% with the people ({100 * movers.share(found.masks):.1f}%, "
+            f"{found.model} {found.version})")  # fmt: skip
     made = capture.write(out, video, info, fps, idx, scene, depth, trust, scale=scale, sky=sky_share,
-                         model=model, metric_model=metric_model, started=started, moving=moving, people=found)  # fmt: skip
+                         model=model, metric_model=metric_model, started=started, moving=moving, people=found,
+                         refined=refined)  # fmt: skip
     say(
         f"capture: {len(idx)} frames at {made['video'][0]}x{made['video'][1]}, depth {made['depth'][0]}x{made['depth'][1]}"
     )
@@ -146,7 +183,8 @@ def scan_video(vault: Vault, video: Path, *, frames: int = MOST, model: str = MO
     with tempfile.TemporaryDirectory() as folder:
         try:
             made = convert(video, Path(folder), see=depth.video, metric=depth.metric, model=depth.model, frames=frames,
-                           say=say, step=step, live=live, loaded=loaded, find_people=depth.people)  # fmt: skip
+                           say=say, step=step, live=live, loaded=loaded, find_people=depth.people,
+                           refine=getattr(depth, "refine", None))  # fmt: skip
         finally:
             if own:
                 depth.close()

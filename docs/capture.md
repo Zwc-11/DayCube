@@ -511,7 +511,15 @@ the span held goes from the vault (`ingest/forget.py`):
 The span is written to `deletions.jsonl` first, with when, the reason given and what went. From
 then on the vault drops any record written into it, so the receiver still holding a page open,
 the extension resending, Opera's history or an import of the same recording cannot bring it back.
-A backup made before is not reached. `tests/test_forget.py` checks that a phrase from the span is
+A backup made before is not reached.
+
+The jobs that write in a recording's folder (its track, replay, backdrop, training and painting) are told to stop first and waited for, up to
+30 s (`ingest/holds.py`); one that waits its turn does not begin, and says "The recording was deleted". A folder that goes is marked (`deleted.json`) before anything in it does, and
+the day no longer has it from then on. A file that a program holds open, which Windows does not let go, is tried again for 5 s; what is there even then is listed in the deletion as
+`left`, and the Privacy settings and the tray say so. The next deletion on any day finds the mark and takes the rest, and so does the API each time it starts. A folder that an
+older version left without its `meta.json` goes with the next deletion on its day.
+
+`tests/test_forget.py` checks that a phrase from the span is
 in no byte of the vault afterwards.
 
 The timeline says nothing of a deleted span: what was in front before it ends where the span

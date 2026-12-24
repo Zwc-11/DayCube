@@ -234,6 +234,7 @@ def test_a_tracks_line_is_written_to_the_scan_log_when_it_ends_but_not_when_it_g
         return outcome
 
     monkeypatch.setattr(trackjob, "make", make)
+    (vault.day_path(DAY) / "moments" / MOMENT).mkdir(parents=True, exist_ok=True)
     log = vault.root / videos.SCANS
     assert videos.tracked(vault, None, DAY, MOMENT, lambda *a: None, lambda: False, 2)["count"] == 80
     (line,) = read_lines(log)

@@ -121,8 +121,9 @@ whether they move or not: [People are movers](#people-are-movers).
 free-space test's with the people's joined). The
 others are put through the pose model in windows of two keyframes and up to `CHUNK` (4) pictures between them (the first two
 or last two keyframes for the pictures before and after them), and laid on the world through those two keyframes: the scale
-from the median ratio of the depths they share, then the rotation and place from the two cameras (`track.lay`, as
-`join.join` lays a window on the one before). The pose is in exactly the frame of `splat/cameras.json`. `t` is seconds into the
+from the median ratio of the depths they share, laid on what stands still (`track.standing`: where the capture trusts its depth and nothing moves; what moves
+only where all of the picture does), then the rotation and place from the two cameras (`track.lay`, as
+`join.join` lays a window on the one before). Beside a man who kept pace the pixels that two views agreed on had been his, and the frames between 11 and 15 s of a real walk came out at about half their size. The pose is in exactly the frame of `splat/cameras.json`. `t` is seconds into the
 video; `cameras.json`'s `t` is from the first keyframe, so the two differ by that keyframe's time. Depth past the capture's
 `reach_m` is 0. The mask of such a frame is the free-space test's joined to the people the person model finds in its picture
 (below), where the capture was made with one.
@@ -139,9 +140,11 @@ video; `cameras.json`'s `t` is from the first keyframe, so the two differ by tha
   little-endian float16, row-major, thinned by `live.thin` to at most `LIVE_DEPTH_W` columns, 0 where unknown;
   `fNNNNNN.u8`: one byte a pixel at the depth's size, 1 = mover; `fNNNNNN.id8`, where the frame shows a followed thing: one
   byte a pixel at the mask's size, the thing's `id` in `objects.json` ([Object ids](#object-ids)), written with the objects.
-- `frames.json`: `{"version": 1, "stage": "track", "fps", "history_s", "frames": [{"key", "index", "t", "keyframe", "K", "c2w"
+- `frames.json`: `{"version": 1, "stage": "track", "fps", "history_s", "frames": [{"key", "index", "t", "keyframe", "refined", "K", "c2w"
   (4 x 4, OpenCV axes), "image": {"file", "w", "h"}, "depth": {...}, "mask": {...}, "ids": {...}}]}` (`ids` only on a frame
-  with its `.id8`), every number finite, in time order, written after every window.
+  with its `.id8`), every number finite, in time order, written after every window. `refined` is true where the frame's camera was matched
+  against the scan's refined keyframes, and on those keyframes ([splat](splat.md#a-plain-video-as-a-scan)); false on every frame of a scan whose
+  cameras were not refined, and absent from a track made before. In a refined scan `K` is the scan's one refined lens in every frame.
 - `scene.json` has `"track": {"frames": "track/frames.json", "fps", "count", "movers_share", "seconds", "device", "video"}`;
   `video` is the dropped video, kept as `original.<ext>` (`ingest/videoscan/original.py`, copied as it was, not encoded
   again, because the copy in the inbox goes when the scan ends; `video.mp4` is the keyframes alone). `GET /moment/{id}`
@@ -891,12 +894,83 @@ has work in flight, waiting at most `SPARK_IDLE_MS` (3 s); the canvas goes at on
 counts say little alone; the wait removes its cause).
 
 **The day plays the scan.** On the day's stage (`components/diorama/ScanStage.tsx`), while the playhead is inside the scan's span and the scan
-has a track, the stage is the scan's Live at the same seconds into the video, through the same views: the camera at the Live stand, no history,
+has a track, the stage is the scan's Live at the same seconds into the video, through the same views: the camera at the Live stand (the stand Phone for a scan with a replay), no history,
 no figures, and no phone marker or path walked on the mesh. Outside the span it is the place, as before. The stage's `data-live` and the badge
 "Live · depth estimate" say which. The point preview is never the stage while a mesh or a splat exists (`bestScene`).
 
 `window.__present` (development and test builds): `{mode, t, alive, splats, offsets, builder}`, the frames on show (their keys), the present
 splats drawn, each followed object's offset from where its frame saw it (metres, by id), and where the frames are built (`worker` or `page`).
+
+## The replay
+
+For a scan with a replay, Live is not one frame's sheet but the video's photographs around the playing time, each on its own depth, the nearest in time first and the others in its holes: what is past
+the scan's reach is there too, and what the nearest photograph hid is taken from the ones 0.1 to 0.3 s beside it where they agree about it. What moves comes from the nearest photograph
+alone, so the present stays the present: nobody is drawn at two times, and each person is one piece. It opens at a stand of its own, **Phone**, on the phone's path; Behind is one click away, and the
+stand picked last is remembered. With **Photos** switched off, for a scan without a replay (one whose track was made before its cameras were put right between the keyframes has none), and from Behind and Above over a trained splat, Live is what this page says above. How it is made, drawn and measured, and what it does over a trained
+splat: [scan-replay.md](scan-replay.md).
+
+## The backdrop
+
+Behind and above the phone, most of the picture was never filmed (69% of the simulated walk's, from the Live stand). There the
+viewer draws calm sky and ground in the video's own colours, made without a model, in place of a black hole or a painting
+([imagined.md](imagined.md)). It is not the Imagined layer: nothing in it is invented, it has no switch and no badge, and all that is said
+of it is a tooltip on the view's name ("Where nothing was filmed: soft sky and ground in the video's own colours"). It is soft and
+coarse on purpose, so that it does not read as filmed.
+
+**The file** (`ingest/splat/backdrop.py`, numpy and FFmpeg only), from at most `FRAMES` (40) keyframes, their cameras, depths and movers:
+
+```json
+"backdrop": {"file": "splat/backdrop.json", "room": null,
+             "sky": [{"deg": 0, "rgb": [201, 214, 230]}, {"deg": 5, "rgb": [189, 206, 229]}, "..."],
+             "ground": {"plane": -1.46, "file": "splat/backdrop.jpg", "bounds": {"min": [-31.2, -45.8], "max": [32.8, 18.2]}}}
+```
+
+- `sky`: the median colour of the keyframes' sky at each elevation of `STOPS_DEG` (0 to 90 degrees over the horizon), a stop that no
+  picture looks at having the colour of the one beside it. A pixel is sky when it looks up, no mover covers it, the scan does not trust its
+  depth to be within its reach, and it is as plain as a sky (no neighbour differs by over `PLAIN`, 8 levels: a far house is not trusted either,
+  but it has windows); and from one stop to the next the sky changes by at most `SKY_STEP` (40 levels), or dark trees on a dusk's horizon would be
+  its colour. Null in a room (`capture.json`'s `sky` is 0, the importer's own rule) and where no sky can be told: there `room` has one colour,
+  `[{"deg": 0, "rgb": [...]}]`, the median of all that the pictures show over the horizon, a tone of the walls and ceiling, or of the street. One, not
+  one an elevation: a room with coloured light high up would get a sky.
+- `ground`: a 64 x 64 JPEG of the ground's colour over the level plane `y = plane` (the mesh's own plane where it has one), a metre or more a
+  cell, `bounds` its corners' x and z, row 0 the least z: the mean of the pixels that saw each cell by the ground plane's own rules
+  (`splat/ground.py`), spread outward from the nearest seen ground and faded over `MARGIN_M` (12 m) to the seen ground's mean at the edge.
+- `null` where neither was seen, or no key at all for a scan that has not been given one.
+
+**When.** A dropped video's scan gets it when its world is made (`api/videos.py`, `add_backdrop`); it never fails the scan. A video's scan from
+before is given one when it is opened: the viewer asks `POST /moment/{id}/backdrop?date=` once (`lib/useBackdrop.ts`), which answers the entry in
+the time it takes to make (409 for a scan that is not a video's), and draws it when it comes. The ask needs the vault's token, which the
+desktop app's window has; a browser without it draws an old scan as before. A LiDAR scan has none.
+
+**The drawing** (`components/live/BackdropLayer.tsx`): one triangle over the whole view, one draw call, first in the memory layer's scene with no
+depth read or written, so everything the scan holds is over it, the ground's own picture (`GroundLayer`) too. Each pixel is where its ray goes: up, the
+sky at that elevation; down, the ground's map where the ray meets the plane, the edge's colour past its edge; over the 2 degrees under the horizon
+the one turns into the other. It is in the Splat, Points and Mesh views and on the day's stage, which has no map under a scan to cover; the world page, which
+has the real map, draws none. `window.__backdrop.drawn` (development and test builds) says whether it is in.
+
+**Measured** (2026-12-22), the viewer itself in headless Chrome at the benchmark's Live stand cameras (832 x 480, Memory, the Imagined layer off),
+against the simulator's true pictures, people left out; "unseen" is the benchmark's own mask, 69% of the picture. PSNR, dB:
+
+| Scan, view | Views | Unseen, black as before | Unseen, with the backdrop | Whole, before | Whole, with |
+| --- | --- | --- | --- | --- | --- |
+| The walk with people, Mesh | 21 | 4.10 | **15.32** | 5.47 | 15.51 |
+| The walk with people, Points | 11 | 4.50 | 15.97 | 5.82 | 16.28 |
+| The empty square, Mesh | 11 | 4.41 | 15.88 | 5.74 | 15.91 |
+
+On the same mask flat grey is 11.8, the painter 9.6 and the same colours laid in the picture instead of the world 14.2 (request 82). LPIPS (AlexNet, lower is
+nearer) on the unseen part of the first row falls from 0.843 to 0.620 (the painter 0.674, in the picture 0.657). The unseen part
+holds some of what these scans do draw, since the mask is of another scan of the walk; where the view was empty the first row is 15.22. The simulator's
+sky is one flat colour, which favours any flat sky. On two real videos, one outdoors and one indoors, the colours were looked at, not scored. The scripts that
+made this table are not in the repository. It takes 1.1 to 2.8 s for 16 keyframes and 2.2 s for the walk's 58 (40 of them read), on two busy
+processor cores. Drawing costs one call and one triangle; with software rendering
+the frame rate with and without it is the same within its noise (0.7 to 0.8 a second for the mesh).
+
+**Where a scan ends** its edge lies on the backdrop with no ramp: the ground under both is of one colour, so the seam is quiet. What stood out there was
+a row of pale triangles, the mesh's own: Open3D writes the vertex colours it is given, the video's sRGB, where glTF has linear ones, so all of the mesh that
+no frame covers was drawn too light (a pavement of 192 levels at 225). The Mesh view makes them linear as it loads a file that Open3D wrote (`MeshView.tsx`,
+`madeLinear`).
+
+`services/ingest/tests/test_backdrop.py`, `apps/viewer/tests/backdrop.test.mjs` and `apps/viewer/e2e/backdrop.spec.ts` hold it to this.
 
 ## Where it lives
 
@@ -909,5 +983,6 @@ splats drawn, each followed object's offset from where its frame saw it (metres,
 | The video's first frame | `lib/firstFrame.ts` |
 | The routes | `packages/api-client/src/index.ts` (`liveFrames`, `liveFile`, `liveSeen`) |
 | The track job followed, and made again | `lib/useMomentJob.ts` (the polling `useImagineJob` shares), `lib/useTrackJob.ts`, `components/modals/TrackJobLine.tsx`, `RecordedMomentModal.tsx`; `scanWording.ts` (`trackStatus`); route `retryTrack` in `packages/api-client/src/index.ts`; `apps/viewer/e2e/track.spec.ts` |
+| The backdrop | `ingest/splat/backdrop.py`, `api/videos.py` (`add_backdrop`, the route); `lib/backdrop.ts`, `lib/useBackdrop.ts`, `components/live/BackdropLayer.tsx`; `tests/test_backdrop.py`, `apps/viewer/e2e/backdrop.spec.ts` |
 | The people masks | `ingest/videoscan/people.py` (`find`, `fit`, `union`), `run.py` (MOVING), `track.py` (the frames between), `warm.py` (`Depth.people`); the model: `ingest/items/poses.py` (`load_people`, `Persons`, `fetch_people`); `tests/test_people.py` |
 | The things as objects | `ingest/videoscan/objects.py` (the places, the camera holder, the file), `follow.py` (the tracks), `people.py` (`instances`), `trackjob.py` (`place_things`), `api/days.py` (the route); `eval/videoscan/walkers.py`, `town.py`, `objects.py`; `tests/test_objects.py`, `test_follow.py`, `test_instances.py`, `test_objects_town.py`, `test_eval_objects.py`, `walker_town.py` |

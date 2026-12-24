@@ -78,7 +78,59 @@ No structure from motion is run. ARKit already knows where the camera was for ev
   the walking people's pixels and throw out 5.3% of the rest, with the free-space test's movers alone (the sweep and why:
   [live.md, "A people-free place"](live.md#a-people-free-place)).
 
+### The video's own frames in the training set (`ingest/splat/dense.py`)
+
+The capture of a video scan holds its keyframes alone: 16 of the 20 s simulated walk, 57 of a real 23 s one. The scenes that the
+3D Gaussian splatting papers are scored on have 100 pictures and more (Mip-NeRF 360: "between 100 and 330 images in each scene",
+arXiv 2111.12077). The track (`moments/<id>/track/`, [live.md](live.md)) has a camera, a depth map and a mask of what moves for ten
+pictures a second and is made before the training, so where a moment has one (`run.has_track`: finished, its video kept, some
+frame's camera put right), `dense.add` puts its frames into the set `dataset.build` wrote. Without one the set is `build`'s, byte for byte (a test).
+
+- **Which.** The video is cut into 5 windows a second, 100 at least and 200 at most (`dense.wanted`). A window with a keyframe has its
+  picture; each other one gives its sharpest track frame (`dense.pick`). Windows that have none to give, beside a held-out keyframe or
+  where several keyframes share one, are made up for from the frames that are left, the farthest in time from every picture of the
+  set first and the sharper of two as far, until the set has its number or no frame is left. A picture that repeats the one before
+  it (a track at 10 a second of a video of 5) is not taken. On a real walk of 23.5 s with 58 keyframes the set grew from 68 trained
+  pictures to 112 by this; the simulated walk's stays as it was, since its video has 5 pictures a second and all 69 that may be taken are in.
+- **Pictures** are the kept video's (`original.*`), at the training set's size, taken at exactly the track's times by the filter
+  the track was made with (`keyframes.at_rate`), as `images/track_NNNNN.jpg`; the track's own JPEGs are 640 px, for the viewer.
+- **Cameras.** The pose model gives every picture of the track a focal length of its own (419 to 543 px on the simulated walk, filmed
+  with one lens of 462 px), and lays them so that the true surfaces of one frame land a median 18 px (of 640) from their place in
+  another up to a second away. Trained on together, such cameras blur. So a frame is taken only where its camera was matched to
+  keyframes whose cameras were adjusted together (`refined` in `frames.json`, `videoscan/track.py`;
+  [A plain video as a scan](#a-plain-video-as-a-scan)), each frame by itself: a scan that is right in part gives the frames of that part.
+  On the simulated walk all 200 were: 0.3 px from the keyframes and from each other in the median, 0.6 px at worst from the keyframes. A
+  frame whose depth is further from the nearest keyframe's than the capture's own bound (10%) is left out too.
+  Where that keyframe has too little trusted depth to compare (a close crowd: half the keyframes of the real walk), the frame is taken
+  on its camera's matches alone. Checked there without any depth, by SIFT matches to other keyframes: of 36 such frames 33 could be
+  matched, a median 1.1 px from the epipolar line, as the keyframes are from each other (1.0 px). Of the 36 whose depth does
+  disagree 6 were over 2 px off, up to 56 px.
+  Where no frame was put right the keyframes alone are trained on, as without a track. Laying the frames on the pictures of such
+  keyframes instead (direct image alignment, tried and not kept) does not help: keyframes that are 15 px from each other leave the frames
+  12 px from them and from each other, and none of 84 frames passed that method's own test, where right keyframes gave 0.2 px.
+  Trained on as they were laid, such frames still scored better than the keyframes alone ([Is it better?](#is-it-better-evalvideoscanheldoutpy)).
+- **Half a pixel.** Brush draws a pixel at its index + 0.5 (`rasterize.wgsl:63`), so its principal point counts from the picture's
+  corner; `build` writes the keyframes' from a pixel's centre, half a pixel less. In a set with track frames the keyframes are moved by
+  that half pixel so that all agree; a set without is left as it was.
+- **Masks**: the track's movers and people, grown as the keyframes' (`dataset.training_mask`), as `masks/track_NNNNN.png`.
+- **Held out**: the same keyframes as without the track, written to `transforms_val.json` (Brush then holds out exactly those: below).
+  No track frame within `HELD_GAP_S` (0.5 s) of one is trained on, or the score would be a neighbour's: on the simulated walk the
+  next picture, as it is, predicts a frame to 17.1 dB at 0.2 s, 16.3 at 0.4, 15.4 at 0.6, 14.6 at 1 and 12.4 at 10 s. The keyframes
+  beside a held-out one stay, as before.
+- **Starting points** (`dense.fuse`): the depth of every picture trained on, each point only where one of the four nearest keyframes
+  measured the same surface and none of them looks through it, away from silhouettes and movers. The keyframes' depth was settled among
+  them, a track frame's was not: on the simulated walk what lies far off in it was up to a quarter too near. There 4% of the
+  starting points (a 5 cm cell each) hang in the air by this rule and 65% of the surfaces that the pictures show have one; 33% and 71% where any
+  two pictures half a second away may agree; 0.4% and 49% where two keyframes have to; 3% and 59% by `build`'s rule, a keyframe's
+  own word. The sky shell stays; the held-out pictures give no points.
+- **When it cannot be used** (a file missing, no picture left, a set Brush fails on before its first evaluation) the training goes on
+  with `build`'s own set (`dense.drop`) and says so.
+
 ### Painted views in the training set
+
+**Off by default** (`run.TRAIN_ON_IMAGINED`): on the simulated walk the painter's pixels are 9.58 dB from the truth where the video's own sky
+colour over its nearest ground colour is 14.21 dB (LPIPS 0.674 against 0.657), so training on them teaches the place worse
+colours than no model has. What follows is what a training that is told to does.
 
 A video scan's painting ([imagined-server.md](imagined-server.md)) runs before its training and keeps the frames it painted,
 each with its mask and camera (`moments/<id>/imagined/views/`). The training takes them where they are there
@@ -108,8 +160,9 @@ nothing imagined may sit in `scene.splat` without the badge, so the set is then 
   real frames that `--eval-split-every` would hold out of the set without painted views are written to `transforms_val.json`,
   and the rest, with the painted views, to `transforms.json`. The held-out frames are the same real frames as without painted
   views, and none is painted: the held-out PSNR and SSIM keep their meaning (on real frames, every pixel, people included, as
-  above). The flag is still passed; with the file it splits nothing.
-- **Kept.** `build`'s own `transforms.json` and `init.ply` stay beside them as `transforms.json.real` and `init.ply.real` (Brush
+  above). The flag is still passed; with the file it splits nothing. A set with the track's frames has that file already, and it
+  stays as it is.
+- **Kept.** The set's own `transforms.json`, `init.ply` and `transforms_val.json` (where it had one) stay beside them with `.real` after their names (Brush
   reads only `.json` and `.ply`) for `drop_imagined`: where Brush fails on the set before its first evaluation, it is trained once
   more without its masks and without the painted views (`run.people_free`), since a painted view without its mask would teach
   the mesh's colours as the model's.
@@ -239,24 +292,65 @@ queued again by itself.
 
   | Setting | LiDAR scan | Video scan | Why |
   | --- | --- | --- | --- |
-  | `--total-steps` | 30,000 | 15,000 | 125 to 260 passes over 57 to 120 keyframes, as the 3DGS reference scenes get; the forest run's held-out PSNR peaked at step 9,000 |
-  | `--growth-stop-iter` | 15,000 (default) | 7,500 | the same half of the run |
+  | `--total-steps` | 30,000 | 125 for each picture trained on, 15,000 at least, 30,000 at most | 15,000 is 125 to 260 passes over 57 to 120 keyframes, as the 3DGS reference scenes get (90 to 300); with the track's frames as many: 200 pictures, 25,000. The forest run's held-out PSNR peaked at step 9,000 |
+  | `--growth-stop-iter` | 15,000 (default) | half of the steps | the same half of the run |
   | `--max-resolution` | 1440 | 960 | a portrait phone video's long side; 0.44 of the pixels |
-  | `--sh-degree` | 3 | 1 | the `.splat` keeps the base colour only; 57 views fit little more |
-  | `--max-splats` | 4 M | 2 M | about 0.75 GB at degree 1, inside the 9 GB the depth models leave of 12; 20 to 40 pixels a splat |
-  | `--eval-split-every` | 25 | `max(5, keyframes // 5)` | 57 keyframes: every 11th, 6 held out (the first among them); 120: every 24th, 5 |
+  | `--sh-degree` | 3 | 1 | the `.splat` keeps the base colour only; 57 views fit little more, and the track's frames are more pictures from the same places |
+  | `--max-splats` | 4 M | 2 M | about 0.75 GB at degree 1, inside the 9 GB the depth models leave of 12; 20 to 70 pixels a splat. More pictures cost no card memory: Brush keeps them in the PC's, one at a time on the card |
+  | `--eval-save-to-disk` | no | yes | its renders of the held-out pictures, for the score without the people |
+  | `--eval-split-every` | 25 | `max(5, keyframes // 5)` | 57 keyframes: every 11th, 6 held out (the first among them); 120: every 24th, 5; of the keyframes, whatever the track adds |
 
-  These are not measured on a video scan; the first run on the PC measures them (held-out PSNR every 1,500 steps in `brush.log`).
-- **Time (estimate).** 15,000 steps take 730 s at the 20.5 steps a second of the forest run's first 1,800 steps, and 1,119 s at its
+  These are not measured against others on a video scan (held-out PSNR at every tenth of the steps is in `brush.log`).
+- **Time.** On the RTX 5070 one training of 15,000 steps took 483 s in the app, with the depth models on the card, and 5 to 6 minutes in the
+  benchmark below; at the first rate 25,000 take 805 s. The estimate before them: 15,000 steps take 730 s at the 20.5 steps a second of the forest run's first 1,800 steps, and 1,119 s at its
   13.4 average (36 to 38 min for 30,000). The test script waits `SPLAT_WAIT_S` = 1,500 s.
 - **Result.** `scene.json`'s `splat` gets `trained`, `splats`, `psnr_db` (the held-out frames' mean at the last step), `seconds`
   (of Brush's run) and `training` (trainer, steps, minutes, ssim, `held_out_frames`, `eval_every`, resolution, SH degree, splat cap,
   `masked` and `masked_share`: whether the movers were masked out and the mean share of the training pictures' pixels that were, `false`
   and 0 without movers; absent on a splat trained before request 78; `imagined_views`, the painted views trained on, 0 without, absent
-  on a splat trained before request 79) and, where painted views were trained on, `imagined` ([below](#which-splats-are-imagined-ingestsplatexportpy));
+  on a splat trained before request 79; `track_frames`, the track's frames trained on beside the keyframes, 0 without, and `track_tried`,
+  whether there was a track; `heldout_gap_s`, the time around a held-out picture without a track frame, null without them;
+  `heldout_nearest_s`, the median time from a held-out picture to the nearest trained one; `psnr_people_free_db`, the held-out PSNR over
+  the pixels no mask leaves out, where `psnr_db` counts the people as error: `dataset.people_free_psnr`, from Brush's own renders, null
+  where the masks were given up) and, where painted views were trained on, `imagined` ([below](#which-splats-are-imagined-ingestsplatexportpy));
   `logs/scans.jsonl` gets a second line, `kind: "splat"`, with `status`, `preempted`, `device`, `psnr_db`, `seconds`, `splats`,
   `steps`. The viewer reads `splat.trained` and `splat.training.minutes/psnr_db`, so a video scan opens on the trained splat as soon
   as it is there.
+
+- **Trained again.** At the API's start a trained scan is trained once more, behind every other job, where its splat holds its people
+  (`run.stale`), or was trained on the keyframes alone and its track is there now (`run.sparse`: no `track_tried`). The old splat is
+  shown until the new one is written.
+
+### Is it better? (`eval/videoscan/heldout.py`)
+
+`heldout.py SETS RESULTS --sim SIM --live REQUEST` scores trained splats of the simulated walk without a GPU: it draws them on the
+processor (`raster.c`, Brush 0.3.0's own drawing rule in C, checked against a plain loop over that rule) at the held-out pictures'
+cameras and at the 81 cameras of the Live stand, against what the simulator truly shows there, the people left out (PSNR, SSIM; the
+pictures for LPIPS with `--pictures`). `--support N` scores each splat again without the splats that fewer than N training pictures
+show.
+
+The simulated walk (20 s, 16 keyframes, 4 of them held out), 15,000 steps each on an RTX 5070 (5.5 minutes), 2026-12-23, once each. The scans
+were made that day before the pose model's own steps were held tighter between stretches (`bundle.STEP_SD`, 20% then, 7% now). The held-out
+columns leave the people out; "Live" is the 81 views of the Live stand, over the pixels that real frames had filled:
+
+| Trained on | Cameras | PSNR | SSIM, whole picture | LPIPS | Live PSNR |
+|---|---|---|---|---|---|
+| 12 keyframes + 69 track frames | put right | 21.3 dB | 0.70 | 0.130 | 16.2 dB |
+| 12 keyframes + 68 track frames | as laid | 15.9 dB | 0.36 | 0.345 | 13.2 dB |
+| 12 keyframes | put right | 13.4 dB | 0.55 | 0.258 | 8.7 dB |
+| 12 keyframes | as laid | 12.7 dB | 0.30 | 0.386 | 8.6 dB |
+
+- Neither more pictures nor right cameras is enough alone. With both, the photographs' textured patches lie where they should in
+  the held-out views (0 px in the median; about 10 px with the cameras as laid).
+- The people count for 6 dB: the same splat scores 15.3 dB over the whole picture, since a place trained without them cannot show them.
+- What is left is mostly unseen, not wrong: in the two worst views about 80% of the error is on ground that no training picture shows.
+- Frames as they were laid beat the keyframes alone by 3.2 dB, but blurrier: LPIPS is worse in two of the four views. The app does
+  not train on them today.
+- Leaving out the splats that fewer than 2 training pictures show made all four worse (1.0 dB for the best): the export keeps them.
+
+A real walk of 23.5 s through a crowd: 19.4 dB and LPIPS 0.34 with 60 track frames beside 52 keyframes, 17.5 dB and
+0.40 with the keyframes alone and cameras as laid. The second half stays a blur: its keyframes were put right in separate stretches, and matches between two
+stretches are a median 5 px and more from the epipolar line, against 1 px inside one.
 
 ### Which splats are imagined (`ingest/splat/export.py`)
 
@@ -264,7 +358,7 @@ A training with painted views learns places no real frame saw, so its splats are
 (`export.splat_from_gaussians`' `imagined`, `export.real`):
 
 - **Real.** A splat is real when its centre lies inside some real frame of the set, trained on or held out (both are real
-  views of the place; `export.measured`: those with a depth map), in front of it (nearer than `NEAR_M`, 5 cm, is not:
+  views of the place; `export.measured`: those with a depth map; and the track's frames, by the track's depth: `dense.seen_by`), in front of it (nearer than `NEAR_M`, 5 cm, is not:
   `dataset.project`'s limit), outside what that frame's mask left out (the movers grown as the training's masks were,
   `dataset.training_mask`, where the training was masked), and
   - **within the capture's reach** (`dataset.reach`: a depth model's `reach_m`, the 98th percentile of the depths it trusts, 13.5
@@ -320,7 +414,7 @@ and its depth is recorded as estimated by the model.
 A video can also be dropped on the viewer's window, on any page: the viewer sends the file to the API
 (`POST /videos`), follows the scan in a chip that names the step it is at (Reading the video, Starting the depth models
 while the first window loads them (not told when the models were loaded and ready before the drop: the first window is then
-Measuring depth 0 of N like the rest), Measuring depth with the windows done, Setting the scale, Finding what moves, Filing it, Making the preview,
+Measuring depth 0 of N like the rest), Measuring depth with the windows done, Lining up the cameras, Setting the scale, Finding what moves, Filing it, Making the preview,
 Building the world), and opens the new world
 on its place when it is done (it takes the first video of a drop, and later drops wait, one scan at a time). The copy is kept in `vault/inbox/videos` only
 while its job runs and is deleted when the job ends, whichever way it ends (the file you dropped is not touched; a
@@ -350,20 +444,56 @@ In the order `ingest/videoscan/run.py` does it:
      A ratio per pixel weighs near and far alike.
    - Rotation and place: the rotation nearest all the shared cameras' relative rotations, then the
      mean offset of their centres.
-4. **Metres, from the metric model** (`settle.metres`). `DA3METRIC-LARGE` looks at 8 keyframes spread
+4. **Cameras put right by the pictures** (`bundle.py`). A window's cameras agree with each other to a degree or two, and with
+   the next window's by the two keyframes they share: nothing made them agree with what the pictures show.
+   - ALIKED finds keypoints in every keyframe (none on a person the person model found), LightGlue matches them between each keyframe
+     and the 3 after it, and 4 more of those whose cameras look at the same surfaces, spread over the walk (that is where a
+     walk that comes back is tied to its beginning). A pair keeps the matches that one motion of the camera explains.
+   - Matches that chain through several keyframes are one point of the scene, which starts where the depth maps put it. A bundle
+     adjustment (`bundle.adjust`, numpy) then moves every camera, one focal length for the whole video and the points until the
+     points land on their keypoints, in four rounds that hear only the points landing within 32, 8, 4 and 2 px as they begin.
+   - **One size.** Matches keep every angle and say nothing of how large what they tie together is. The pose model's windows are joined end to end by depth,
+     and a small error at each join adds up: on a real walk its unit was 1.9 times as many metres after 21 s as at the start. The metric model (step
+     5) sees each picture alone and does not drift (2.5% from look to look on the simulated walks), so before anything is matched each keyframe's depth, and the way to
+     the next, are made larger by what it says of the 8 keyframes it looks at, away from people, straight between them (`settle.sizes`, `sized`; `size` in
+     `refined`). The depth holds a view's size to 5% in the adjustment. The model's step lengths do not hold it: beside a man who keeps pace they
+     were a quarter of what was walked, so a step far from what the matches say is listened to less and less (`STEP_LOSS`).
+   - What the matches do not say, the pose model still does, each word with the error it was measured to have: how deep each point
+     lies in each view (up to one scale a view), and how each camera stands to the one before it. In a crowd, a blur or before a plain
+     floor a keyframe has few matches or none; it goes with its neighbours and does not keep the others from being put right.
+     COLMAP's own adjustment takes no such words, and is why this one was written (below). COLMAP (pycolmap) still says which of a
+     pair's matches one motion of the camera explains.
+   - Each keyframe's depth map is multiplied by a smooth ratio: a grid of 8 x 5 values over the picture, bent as little as the points
+     allow. All the keyframes' grids are fitted at once: to what each point says where a keyframe shows it (its depth in the new camera over
+     the map's; points whose rays meet at 1.5 degrees or more), and to each other, so that two keyframes that see the same surface put it in the
+     same place. The model gets the scale of a view wrong, and its near against its far as well; a keyframe with few points of its own takes
+     its depth from the ones beside it.
+   - Where a walk falls apart (the camera whips round, a floor without marks), the frames of the video between the two keyframes carry the matches over
+     (`bundle.Between`): the parts that share no points are told (`bundle.parts`, `part` for each keyframe and `stretches` in `refined`), the frames read between them are
+     fetched, their people found, and all is adjusted once more with those frames as cameras of their own, which nothing is made of
+     afterwards. That answer is taken if it leaves fewer gaps. Two keyframes speak of each other only by 30 matches or more: rows of equal
+     lamps fake up to 22. What stays apart, a head that fills the lens and another view after it, stays two parts, and `part` says so.
+   - A tenth of every pair's matches is kept back from all this, to judge it. The new cameras are used only if those matches
+     lie nearer to where the cameras say they can than before, at least 40% of the keyframes hold 20 points each, and no camera moved by
+     more than 15% of the walk or turned by more than 15 degrees against the one before it. Otherwise, and where the models
+     cannot be run (an older pack, no weights), the scan goes on with the cameras it had and says so in a line. `capture.json`'s
+     `refined` has the outcome, and in `loose` the keyframes that had too few matches of their own.
+   - It runs in the child that has the depth models loaded (`poses.py --serve`, the request `refine`). The live view shows the
+     windows as they were joined; the finished world has the cameras put right.
+5. **Metres, from the metric model** (`settle.metres`). `DA3METRIC-LARGE` looks at 8 keyframes spread
    through the capture, one at a time. Its depth, times the keyframe's focal length over 300 px, is in
    metres; it also gives a sky mask. Each keyframe gives the median, over its pixels outside the sky,
    of the log of the metric depth over the joined depth; the capture's metres per unit is the median
    of those, so one odd keyframe cannot move it. The capture has one scale. The median share of sky in
    those keyframes is kept as `sky`: the importer files a scan with none indoors.
-5. **Up, from level surfaces** (`settle.up_axis`, `surface_up`, `level`). People hold a camera level,
+6. **Up, from level surfaces** (`settle.up_axis`, `surface_up`, `level`). People hold a camera level,
    so up starts as the direction the cameras' sideways axes are square to (on a straight walk, which
    leaves a choice, the one nearest the cameras' own average up). Floors, tables and ground refine
    it: of the directions the flat, confident surfaces face within 0.5 radian of it, the one most of
    them share, the cone narrowing over 6 rounds. It stays as it was when too little of the picture is
    level ground (under 2% of the surfaces within the cone). The scene is then in metres, y up, the
    first camera over the origin looking along -z.
-6. **Depth settled between neighbouring views** (`settle.settle`). Each view's depth is checked
+7. **Depth settled between neighbouring views** (`settle.settle`). Each view's depth is checked
    against its 6 nearest views that look the same way. A view that sees the same surface (within 3
    times that pair's own spread of disagreement) pulls the depth toward its own, in proportion to its
    confidence. The confidence written for each pixel is:
@@ -372,7 +502,7 @@ In the order `ingest/videoscan/run.py` does it:
    - **0** otherwise: the least confident 15% of a view's pixels, silhouettes (depth changing by more
      than 6% of itself from one pixel to the next), pixels that more neighbours look through than
      agree with, and sky.
-7. **Written as a capture** (`capture.py`), in Stray Scanner's layout, then imported as a scan
+8. **Written as a capture** (`capture.py`), in Stray Scanner's layout, then imported as a scan
    moment (by `import-phone`'s importer), given its point preview (`splat_moment`), its mesh when
    Open3D is installed (`mesh_moment`), and with `--train` its trained splat:
    - `rgb.mp4`: the keyframes alone, each shown at its own time (variable frame rate), at the
@@ -386,7 +516,8 @@ In the order `ingest/videoscan/run.py` does it:
      model worked at.
    - `capture.json`: `by` (`depth model`), the video's name, the two models, the keyframe count,
      the duration, the video's and the maps' sizes, `metres_per_unit`, `reach_m` (the 98th percentile
-     of the depths it trusts), `sky` and the seconds taken.
+     of the depths it trusts), `sky`, `refined` (step 4: `status`, `matches`, `points`, `tied`, `loose`, `stretches`,
+     `size` (how much larger the 8 keyframes were made), `reprojection_px` and `kept_back_px` before and after, `seconds`, the models' names) and the seconds taken.
 
 **What the scan pipeline does differently for it.** `capture.json` saying `"by": "depth model"` is
 what makes the difference (`dataset.read_source`):
@@ -521,8 +652,10 @@ Face (`DA3-BASE` 0.54 GB, `DA3METRIC-LARGE` 1.34 GB; `DA3-LARGE-1.1` is 1.64 GB)
   viewer says "depth-model points".
 - **Metres are good to about 10%.** The capture has one scale, read by the metric model from 8
   keyframes.
-- **No loop closure.** A window is laid on the one before and nothing ties the last to the first, so
-  the scale and the path drift on a long video, and a place the camera comes back to is not found.
+- **A walk that comes back is closed only where its cameras already say so.** Two keyframes far apart in time are matched when the pose
+  model's own cameras and depth have them looking at the same surfaces (`bundle.pairs`). After a drift so long that they do not, the
+  place is not found again. Where the cameras are not put right (`capture.json`'s `refined`), nothing ties the last window to the
+  first at all.
 - **Moving things are left out of the memory layer, not removed from the pictures.** See "What moves" below. The mesh's frames are
   whole pictures, each with its mover mask where it has one; the viewer must use it, else a walker is projected onto the wall behind them.
 - **A camera that does not move enough is refused.** Under 6 keyframes stops with a message, before
@@ -587,10 +720,78 @@ how to make its video and run it.
   named and shown (`run.tried`). The receiver's scheduler still leaves depth models' scans alone. `GET /moment/{id}` says `splat_stale` (the
   splat shown holds the people: trained, no `masked`, movers) for the viewer's words.
 
-Not measured: anything on a GPU, a trained splat from such a capture, a phone's video, and a video
-longer than 87 s. Nor, with the masks: Brush training on a masked set at all (no GPU here: the stand-in Brush only checks the files
-and the fallback), the held-out PSNR's drop from the people it no longer learns, a real walk's masked share, and whether 6 px is the
-right growth for the person model's masks (the eval has the free-space test's alone).
+**What putting the cameras right is worth** (step 4). The simulated walk with its five people and two parked cars (`eval/videoscan/town.py`:
+20 s, 24.2 m, 16 keyframes, every camera known), scored by `eval/videoscan/poses.py` and `behind.py`. "Before" is the code without
+step 4, on the same answers of the depth models.
+
+| | Before | After |
+| --- | --- | --- |
+| Cameras' places, RMS and worst | 21.4 cm, 50.1 cm | 1.4 cm, 3.5 cm |
+| Focal length | +5.8% | +0.2% |
+| Cameras' turn, median and worst (through the fit on the surfaces) | 0.91°, 2.29° | 0.21°, 0.24° |
+| Depth after one scale for the whole scan, median error | 3.8% | 2.0% |
+| **The Live stand** (81 views, 832 x 480): how far a drawn pixel lies from where its place belongs, median, 75%, 90% | 10.9, 18.2, 30.8 px | 3.0, 6.1, 11.3 px |
+| Drawn from behind and from above (38 views each) | 13.41 and 13.93 dB | 14.41 and 14.22 dB |
+| Mesh: triangles, and how far keyframes it was not made of lie from it (median, 90%) | 202,029; 2.7 cm, 35 cm | 198,750; 1.8 cm, 12 cm |
+| Matches kept back: how far from where the cameras say they can lie, median and 90% (640 px pictures) | 2.5, 6.4 px | 0.2, 1.5 px |
+
+- **The stand's error misses the 3 px it was meant to come under, by less than one walk can tell.** 3.02 px here, and 3.9 px (13.9 before) on the same walk
+  through the empty square, where fitting the depth maps together made the 90% worse (13.7 to 21.5 px) while the depth itself got
+  better (2.5% to 1.6%). Differences of half a pixel are not more than the noise of one short walk. What is left is the depth maps', not
+  the cameras': with the simulator's own depth in place of the model's the same mesh is 1.1 to 1.5 px off.
+- **One number got worse: the metre.** The depth in the capture's own metres was 4.1% out in the median and is 9.1% out. The metric model's depth is
+  for a given focal length, so a focal length that was 5.8% too long hid a part of that model's own error on this drawn scene. On
+  real recordings see the table above.
+- **A real walk through a crowd** (23 s, held upright, 58 keyframes; people on a quarter of the picture, plain floors, fast turns). Nothing there
+  is known, so matches kept back from the adjustment judge it: they lay 4.3 px from where the cameras said they could and lie 0.6 px from it
+  now (90%: 16.8 and 2.4 px). 48 of the 58 keyframes were put right by matches of their own; the other 10, where a head fills the
+  lens or the camera whips round and the picture is blurred, went with their neighbours. 183 of its 236 track frames were put right. The mesh lies 6.0 cm from the keyframes
+  it was not made of in the median, against 7.0 before, but 45 cm against 30 at 90%: the worst are in the fast turns.
+  By another kind of matches (SIFT, those of each pair of near keyframes that some motion of the camera explains: 62 pairs, 4,620 matches) the keyframes
+  lie 0.4 px from each other's lines, 1.6 px at 90%. One of them, blurred, is 3 px off; rows of equal lamps give SIFT false matches there, so matches taken without
+  that test say far more.
+  COLMAP's bundle adjustment, used here first, tied 23 of the 58 and nothing could be used.
+- **A fast, dark clip is left as it was** (9 keyframes metres apart): the adjustment brought the matches kept back from 6.1 to 1.6 px, but
+  their 90% only from 21 to 12, and moved a camera by 27% of the way, which the guard does not allow. That scan is then refused by the check of its poses
+  (`dataset.check`): the depth agrees (0.9%), but the test on the colours has nothing to go by in dark, even pictures (8.7 levels off, 9.9 mirrored).
+- **Where the matches fall into pieces, the frames between two keyframes join most of them** (`bundle.Between`). On the real walk above the 11 stretches
+  became 3 parts with 37 frames, 52 keyframes put right by matches of their own in place of 48. Judged by the matches of pairs across the old stretches (those of
+  the 2,048 strongest keypoints that some motion of the camera explains): with all of these pairs kept from the adjustment, the 40
+  pairs of 40 matches or more lie 2.8 px from their lines in place of 10.9; in the finished scans, the 34 pairs of which neither adjustment was given any lie 6.4 px
+  off in place of 12.9, and pairs that both were given are no better than they were. Within a stretch nothing changes (0.5 px).
+- **Size over time.** Against the metric model's own metres (its 8 looks, straight between them) 13 of the 53 keyframes that no head fills were within 10% as the
+  pose model joined them (0.60 to 1.16 of it), 10 with the cameras put right by matches alone, and 42 with each view's size held (51 within 20%). The
+  walker goes 0.7 to 1.2 m a second all along, where it was 0.3 to 1.5. The track's frames between keyframes had been at 0.45 to 0.65 of the keyframes beside
+  them from 11 to 15 s, for two reasons: their depth was fitted to points that hang on a step of half a metre between two keyframes, and their
+  windows were laid on what two views agreed on, which there was the man beside. They are now fitted to the two keyframes' own depth and laid on what
+  stands: 2% of them are more than 10% off it, in place of 56%. The mesh lies 3.2 cm (90%: 17) from the keyframes it was not made of, in place of 6.6 (44).
+  The joins are as they were (4.9 and 5.0 px for the pairs of 30 matches or more that no adjustment was given). On the simulated walk of the table the path is 1.0 cm out
+  in place of 1.4 and the stand 3.05 px in place of 3.02; through the empty square the stand is 3.3 px (90%: 12.8) in place of 3.9 (21.6).
+- **One gap of that walk stays.** A head fills the lens for a second and the camera looks another way afterwards: of 90 pairs from 2 to 5 s apart
+  across it 20 had 15 to 22 matches that one motion explains, but no two of those motions agreed. What lies after it stands to what lies
+  before as the pose model has it, and `part` in `capture.json`'s `refined` tells the two apart, for whoever trains on them.
+- **The simulated walk with the matches of some of its 16 keyframes, and of the frames beside them, taken away or thinned to a few percent**, 60 ways: 54 were put right,
+  3 of them to a path worse than without step 4. The places were 14.9 cm out in the median (RMS) against 21 without step 4 (16.6 without the
+  sizes held): 10 cm where all pictures had lost most of their matches, and no better for the frames between where
+  a keyframe had lost all of its own, since the frames beside it had lost most of theirs. With every match it is 1.0 cm.
+- **What the two halves of the depth fit are worth** (step 4's grids; the drawn points alone, without a mesh, at the stand of the same walk and of the one
+  without people): one ratio a view 5.1 and 2.6 px, each view's grid by itself 3.1 and 2.0 px, all grids fitted together 2.3 and 2.0 px.
+  On the real walk neighbouring views disagreed by 7.1% with each view's grid by itself and by 1.2% with all fitted together, and places kept
+  back lie as near to their depth in both (6.0%; 8.6% as the model gave it).
+- **Tried and left out**: the 2,048 strongest keypoints a picture in place of those over ALIKED's own threshold (on the real walk 56 keyframes put
+  right in place of 49, by matches of eight times the cost, and cameras no better), and matching the real walk at its full 720 x 960.
+- **Time**, 2 CPU cores with nothing else on them: 1.9 s to load the two models, 0.39 s a picture for the keypoints, 0.17 s for each pair (42 for the
+  16 keyframes, 212 for the 58), 2 to 4 s for the adjustment of 16 keyframes and about 17 s for that of 58, 2 s for the depth. The matching runs on the GPU where there
+  is one, the adjustment always on the processor. Not measured on a GPU. An estimate for the matching of 60 keyframes on an RTX 5070, from
+  the authors' figures for these models on older cards: 6 to 9 s. The longest scan has 120 keyframes: a made-up one took 52 s for the adjustment and 35 s for
+  the depth on two cores that were busy with something else. The track asks for a small refinement in every window: 3.1 s each on the real walk
+  (72 windows) and 4.9 s on the simulated one (55), on the processor.
+
+The share of track frames put right is of scans made with `bundle.STEP_SD` at 20%. The matches taken away 60 ways and the SIFT matches were
+measured with scripts that are not in the repository.
+
+Not measured: the refinement on a GPU, and a video longer than 87 s. Nor, with the masks: whether 6 px is the right growth for the person
+model's masks (the eval has the free-space test's alone). Trained splats from such captures: [Is it better?](#is-it-better-evalvideoscanheldoutpy)
 
 ### What moves (`ingest/videoscan/movers.py`)
 
@@ -697,10 +898,11 @@ is written is a line of its own: `at`, `job`, `first_3d_ms`.
 
 | Path | What |
 | --- | --- |
-| `vault/derived/splat/<date>/<moment>/train/` | `transforms.json`, `init.ply`, `lidar.ply`, `far.ply`, `masks/` (a capture with movers, painted views); with painted views also `transforms_val.json` (the held-out real frames), `images/imagined_*.jpg`, `masks/imagined_*.png` and `build`'s own `transforms.json.real`, `init.ply.real`; frames removed after training |
-| `.../dataset.json` | frames, size, path length, extent, starting points, the check, `masks` |
+| `vault/derived/splat/<date>/<moment>/train/` | `transforms.json`, `init.ply`, `lidar.ply`, `far.ply`, `masks/` (a capture with movers, painted views); with the track's frames `images/track_*.jpg`, `masks/track_*.png`, `transforms_val.json` (the held-out keyframes) and `build`'s own `transforms.json.keyframes`, `init.ply.keyframes`; with painted views `images/imagined_*.jpg`, `masks/imagined_*.png`, `transforms_val.json` and the set's own files with `.real` after their names; frames removed after training |
+| `.../dataset.json` | frames, size, path length, extent, starting points, the check, `masks`; `track`: what `dense.add` put in |
 | `.../export/splat.ply` | the trained splat, with view-dependent colour; `export.next/` while Brush writes the next one |
-| `.../brush.log`, `brush-masked.log` | Brush's log; the first try's, where a masked set was trained again without its masks |
+| `.../export/eval_<steps>/` | Brush's renders of the held-out pictures at the last evaluation (a video scan's) |
+| `.../brush.log`, `brush-masked.log`, `brush-track.log` | Brush's log; the first try's, where a set was trained again without its masks, or without the track's frames |
 | `moments/<id>/splat/lidar.splat` | the preview (32-byte `.splat` records, most visible first) |
 | `moments/<id>/splat/scene.splat` | the trained splat for the viewer (without the higher spherical harmonics, and without splats that reach the walked path: the phone passed through that space, and a renderer draws a splat around the camera across the whole view; 5,578 of 3 M on 2026-10-24) |
 | `moments/<id>/splat/imagined.splat` | of a training with painted views: the splats no real frame saw ([which](#which-splats-are-imagined-ingestsplatexportpy)); `scene.splat` then holds the rest |
@@ -929,7 +1131,15 @@ floor.
   failed, not queued at the next start and still possible to ask for; the swap tried again while a fake `os.replace` refuses it,
   given up after its wait with the old file intact, and a training whose swap is refused throughout ending `failed`; the order
   scan, track, painting, training, and a training again behind every job
-- `services/ingest/tests/test_imagined_training.py` (painted views; Brush a stand-in that places its splats where the test asks and
+- `services/ingest/tests/test_splat_dense.py` (the track's frames; a synthetic hall whose pictures carry their own number, Brush a
+  stand-in that keeps the set it is given) checks: how many and which frames; each picture is the video's at exactly the track's time,
+  at the training's size; cameras against the true ones; the same keyframes held out and no track frame within the gap; masks; starting
+  points on the hall's surfaces and none where one view alone measured something; a badly laid frame left out; the set without a
+  track, and after `drop`, byte for byte `build`'s; the scene's fields and the score without the people; a set Brush fails on, and a
+  track that cannot be read, trained on the keyframes alone; the training again, once
+- `services/ingest/tests/test_eval_heldout.py`: the scorer's drawing against a splat worked out by hand and a plain loop over Brush's
+  rule, its SSIM against the number in Brush's own test, the split and the masks
+- `services/ingest/tests/test_imagined_training.py` (painted views, with `TRAIN_ON_IMAGINED` on; Brush a stand-in that places its splats where the test asks and
   keeps the set it was given) checks: the painted views in the set with their own intrinsics and poses, their masks and pictures,
   one for each real frame trained on, spread through the clip, their points in `init.ply`; Brush's split, written in the test as its
   source has it, holding out exactly the real frames it holds out without them; `drop_imagined` giving back `build`'s set byte for

@@ -4,14 +4,18 @@ import { SceneResources, disposeMaterials, disposeObject } from '../../lib/scene
 import { DRAW_TAIL_MS } from './SplatView';
 import { createCameraPose, poseAt, type CameraPose } from '../../lib/cameraPose';
 import { trackHeadings, trackPoseAt } from '../../lib/trackPlayer';
+import { BackdropLayer } from '../live/BackdropLayer';
 import { GroundLayer, type GroundProp } from '../live/GroundLayer';
 import { ObjectLayer } from '../live/ObjectLayer';
 import { Receivers, ShadowRig } from '../live/shadowRig';
+import { ReplayLayer, type ReplayProp } from '../live/ReplayLayer';
 import { TrackLayer, type TrackHost, type TrackProp } from '../live/TrackLayer';
+import type { BackdropProp } from '../../lib/backdrop';
 import type { FrameTexturing } from '../../lib/frameTexturing';
 import { type ImaginedLayer, loadImaginedLayer } from '../../lib/imaginedLayer';
+import { showImagined, useImaginedShown } from '../../lib/imaginedSetting';
 import type { Vec3 } from '../../lib/meshFrames';
-import { FIRST_HEADING, type Bounds, type Heading, type Stand, smoothedHeading, standUnit, standView } from '../../lib/meshStand';
+import { FIRST_HEADING, type Bounds, type Heading, type Stand, onPhone, smoothedHeading, smoothedPose, standUnit, standView } from '../../lib/meshStand';
 import type { PhoneTrail } from '../../lib/phoneTrail';
 import { ImaginedBar, type ImaginedProp } from './ImaginedBar';
 
@@ -23,7 +27,7 @@ import { ImaginedBar, type ImaginedProp } from './ImaginedBar';
  * as in the splat view, standing on the phone, behind it or above it (``lib/meshStand.ts``; behind and
  * above mark the phone and the path walked); dragging looks around. When a model has painted what the
  * video never saw, that is drawn over the mesh as its Imagined layer, under the real picture
- * (``lib/imaginedLayer.ts``), with its badge, a switch and the fly-through (``ImaginedBar``). In Live, the moment's
+ * (``lib/imaginedLayer.ts``) once the person switches it on, with its badge, the switch and the fly-through (``ImaginedBar``). In Live, the moment's
  * track is drawn over all of that, in a pass of its own (``TrackLayer``; see ``overlay`` below). three.js and
  * its glTF loader load only when the mesh view opens.
  */
@@ -49,8 +53,12 @@ interface MeshViewProps {
   /** The moment's track, when the view is to draw it (``TrackLayer``): in Live, drawn at the video's time, and followed by the
    * camera in place of the keyframes' path. */
   track?: TrackProp;
+  /** The track's replay, drawn over it near the phone's path (``ReplayLayer``); none, and Live is the track's sheet. */
+  replay?: ReplayProp | null;
   /** The ground as the cameras' pixels (``GroundLayer``), when the scan has one; drawn in Memory and in Live. */
   ground?: GroundProp | null;
+  /** Soft sky and ground behind everything (``BackdropLayer``), when the scan has them. */
+  backdrop?: BackdropProp | null;
   /** The phone's marker and the path walked are drawn on the stands behind and above (the default); false leaves them out, as the day's
    *  replay does while it plays the scan's Live (nothing of another time is drawn then). */
   trail?: boolean;
@@ -85,7 +93,7 @@ type Live = {
 
 /** Whether the phone's pose has to be applied now: to the camera while following, and to the marker
  * and path while standing off the phone (and once more when the stand goes back to it, to hide them). */
-const tracks = (v: Live, stand: Stand, following: boolean): boolean => following || stand !== 'camera' || v.stand !== 'camera';
+const tracks = (v: Live, stand: Stand, following: boolean): boolean => following || !onPhone(stand) || !onPhone(v.stand);
 
 /** The phone's pose at ``t`` seconds applied: to the trail always, to the camera while ``following``. The pose is the
  * keyframes' path's, or the ``track``'s frames' when given. */
@@ -93,17 +101,19 @@ function follow(v: Live, cameras: SplatCameras, bounds: Bounds | null, t: number
   v.stand = stand;
   const pose = track ? trackPoseAt(track.frames, t, v.pose) : poseAt(cameras, t, v.pose);
   // The camera on the phone is exactly where the phone was; behind and above stand by its smoothed heading.
+  let seen: { position: Vec3; forward: Vec3 } = pose;
   if (stand !== 'camera') {
     // The heading is the one of the path the pose is of: the track's frames' in Live, the keyframes' otherwise.
-    const path = track ? trackHeadings(track.frames) : { times: cameras.t, forwards: cameras.forward };
+    const path = track ? trackHeadings(track.frames) : { times: cameras.t, positions: cameras.position, forwards: cameras.forward };
     v.heading = smoothedHeading(path.times, path.forwards, t, v.heading);
+    if (stand === 'phone') seen = smoothedPose(path, t);
   }
   if (v.trail) {
-    v.trail.object.visible = stand !== 'camera' && v.trailShown;
+    v.trail.object.visible = !onPhone(stand) && v.trailShown;
     v.trail.update(pose.position, pose.forward, t);
   }
   if (following && !v.pinned) {
-    const view = standView(stand, pose.position, pose.forward, v.heading, bounds);
+    const view = standView(stand, seen.position, seen.forward, v.heading, bounds);
     v.camera.position.set(...view.position);
     v.controls.target.set(...view.target);
     v.controls.update();
@@ -127,13 +137,25 @@ function pin(v: Live, position: Vec3, forward: Vec3, up: Vec3, fovDeg: number): 
   v.touch();
 }
 
-const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictures, t, clock, following, stand = 'camera', imagined, onLookAround, label, track, ground, trail = true }) => {
+/** Open3D, which writes a scan's mesh, puts the colours it was given in the file as they are, and it is given the video's: sRGB. glTF has them
+ *  linear, and so three.js takes them: a pavement of 192 levels was drawn at 225. Made linear here, for the meshes that are on disk already too. */
+function madeLinear(geometry: import('three').BufferGeometry, colour: import('three').Color): void {
+  const colours = geometry.getAttribute('color');
+  if (!colours) return;
+  for (let k = 0; k < colours.count; k++) {
+    colour.fromBufferAttribute(colours as import('three').BufferAttribute, k).convertSRGBToLinear();
+    colours.setXYZ(k, colour.r, colour.g, colour.b);
+  }
+}
+
+const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictures, t, clock, following, stand = 'camera', imagined, onLookAround, label, track, replay, ground, backdrop, trail = true }) => {
   const root = useRef<HTMLDivElement>(null);
   const live = useRef<Live | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
-  const [on, setOn] = useState(true); // the Imagined layer, on whenever there is one
+  const { on, wanted } = useImaginedShown(); // the Imagined layer
   const [layer, setLayer] = useState<ImaginedLayer | null>(null);
   const [host, setHost] = useState<TrackHost | null>(null);
+  const covers = useRef(false);
   const followRef = useRef(following);
   followRef.current = following;
   const standRef = useRef(stand);
@@ -157,7 +179,8 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
       const el = root.current;
       if (!alive || !el) return;
       const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
-      resources.own(() => { renderer.dispose(); renderer.domElement.remove(); });
+      // The layers free their textures after the view that holds them, when this renderer no longer knows of them: they go with its context.
+      resources.own(() => { renderer.dispose(); renderer.forceContextLoss(); renderer.domElement.remove(); });
       renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
       renderer.setSize(el.clientWidth, el.clientHeight);
       ShadowRig.enable(renderer); // the sun's shadow map (``ObjectLayer``), drawn with the overlay pass
@@ -211,6 +234,7 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
       gltf.scene.traverse((node) => {
         const mesh = node as import('three').Mesh;
         if (mesh.isMesh) {
+          if (gltf.asset.generator === 'Open3D') madeLinear(mesh.geometry, new THREE.Color());
           for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) originals.add(material);
           mesh.material = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide });
           meshes.push(mesh);
@@ -312,12 +336,13 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
   }, [url, cameras, bounds, frames, pictures]);
 
   // The Imagined layer: loaded once the mesh is drawn and again when a new one was made, and not with the
-  // mesh (a layer that finishes minutes after the view opened does not rebuild it).
+  // mesh (a layer that finishes minutes after the view opened does not rebuild it). Its points are not asked for
+  // until the person has switched it on.
   const made = imagined?.layer ?? null;
   const madeKey = made && `${made.points}|${made.made}`;
   useEffect(() => {
     const v = live.current;
-    if (!v || !made || state !== 'ready') return;
+    if (!v || !made || !wanted || state !== 'ready') return;
     const stop = new AbortController();
     loadImaginedLayer(made, stop.signal).then(
       (loaded) => {
@@ -338,7 +363,7 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
       v.touch();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [madeKey, state]);
+  }, [madeKey, wanted, state]);
 
   useEffect(() => {
     if (!layer) return;
@@ -350,7 +375,7 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
     const v = live.current;
     if (!v) return;
     v.trailShown = trail;
-    if (v.trail) v.trail.object.visible = v.stand !== 'camera' && trail;
+    if (v.trail) v.trail.object.visible = !onPhone(v.stand) && trail;
     v.touch();
   }, [trail, state]);
 
@@ -379,9 +404,11 @@ const MeshView: React.FC<MeshViewProps> = ({ url, cameras, bounds, frames, pictu
           </div>
         )}
       </div>
-      {imagined && state === 'ready' && <ImaginedBar imagined={imagined} on={on} drawn={layer !== null && on} onToggle={() => setOn((was) => !was)} />}
+      {imagined && state === 'ready' && <ImaginedBar imagined={imagined} on={on} drawn={layer !== null && on} onToggle={() => showImagined(!on)} />}
+      {backdrop && state === 'ready' && <BackdropLayer host={host} backdrop={backdrop} />}
       {ground && <GroundLayer host={host} ground={ground} />}
-      {track && <TrackLayer host={host} {...track} />}
+      {track && <TrackLayer host={host} {...track} covers={covers} />}
+      {track && replay && <ReplayLayer host={host} replay={replay} track={track} covers={covers} />}
       {track?.objects && <ObjectLayer host={host} objects={track.objects} live={track.live} clock={track.clock} />}
     </>
   );

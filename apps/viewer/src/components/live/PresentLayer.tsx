@@ -43,6 +43,7 @@ class PresentDrawing {
   private readonly frames: TrackFrames<PresentPart>;
   private readonly inScene = new Set<PresentPart>();
   private dirty = true;
+  private covered = false;
   private lastT = Number.NaN;
   private drawn = '';
   /** The frame on show as the current one at the last update, kept while the next is built. */
@@ -81,8 +82,9 @@ class PresentDrawing {
     this.dirty = true;
   }
 
-  update(t: number, live: boolean, warm: boolean, historyS: number, followed: ObjectTracks | null, figures: boolean): void {
-    if (!this.dirty && t === this.lastT) return;
+  update(t: number, live: boolean, warm: boolean, historyS: number, followed: ObjectTracks | null, figures: boolean, covered: boolean): void {
+    if (!this.dirty && t === this.lastT && covered === this.covered) return;
+    this.covered = covered;
     this.dirty = false;
     this.lastT = t;
     const { frames, fps, history_s } = this.index;
@@ -91,8 +93,9 @@ class PresentDrawing {
     this.frames.request(live || warm ? presentWanted(frames, t, fps, live ? history : 0) : []);
     // Only a frame that is built is on show; while the one alive is built, the one on show before stays, for as long as ``heldFrame`` allows.
     this.last = heldFrame(alive[alive.length - 1] ?? null, this.last, (key) => this.frames.peek(key) !== undefined, t, fps);
-    const current = this.last ? this.frames.get(this.last.key) ?? null : null;
-    const past = alive.slice(0, -1).map((frame) => this.frames.get(frame.key)).filter((part): part is PresentPart => !!part && part !== current);
+    const newest = this.last ? this.frames.get(this.last.key) ?? null : null;
+    const past = alive.slice(0, -1).map((frame) => this.frames.get(frame.key)).filter((part): part is PresentPart => !!part && part !== newest);
+    const current = covered ? null : newest; // built where the replay covers it too: its splats are there the moment the replay is not
     const shown = new Set([...past, ...(current ? [current] : [])]);
     for (const part of this.inScene) if (!shown.has(part)) part.group.removeFromParent();
     this.inScene.clear();
@@ -136,10 +139,10 @@ interface PresentLayerProps extends TrackProp {
   onFail: (error: unknown) => void;
 }
 
-export const PresentLayer: React.FC<PresentLayerProps> = ({ host, index, base, live, warm = false, historyS, clock, objects, followed, onFail }) => {
+export const PresentLayer: React.FC<PresentLayerProps> = ({ host, index, base, live, warm = false, historyS, clock, objects, followed, covers, onFail }) => {
   const figures = !!objects;
-  const now = useRef({ live, warm, historyS, clock, followed: followed ?? null, figures });
-  now.current = { live, warm, historyS, clock, followed: followed ?? null, figures };
+  const now = useRef({ live, warm, historyS, clock, followed: followed ?? null, figures, covers });
+  now.current = { live, warm, historyS, clock, followed: followed ?? null, figures, covers };
   const failed = useRef(onFail);
   failed.current = onFail;
   const drawing = useRef<PresentDrawing | null>(null);
@@ -163,7 +166,7 @@ export const PresentLayer: React.FC<PresentLayerProps> = ({ host, index, base, l
         frame = requestAnimationFrame(tick);
         if (document.visibilityState !== 'visible') return;
         const n = now.current;
-        made.update(n.clock(), n.live, n.warm, n.historyS, n.followed, n.figures);
+        made.update(n.clock(), n.live, n.warm, n.historyS, n.followed, n.figures, !!n.covers?.current);
       };
       frame = requestAnimationFrame(tick);
     }, fail);

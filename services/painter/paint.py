@@ -12,10 +12,15 @@
 Run as a file in its own environment, never imported by the core (``ingest.imagined.job`` starts it): the GPU stack
 stays out of the receiver. REQUEST is a folder made by ``ingest.imagined.request``: ``request.json`` (``size``,
 ``frames``, ``fps``, ``sampler``, ``steps``, ``guidance``, ``shift`` or ``sigma_max``, ``seed``, ``prompt``,
-``reference``), ``src.npy`` (frames, h, w, 3: uint8, the real pixels, grey where no frame of the recording saw) and
-``mask.npy`` (frames, h, w: bool, True where the model paints); ``reference.jpg`` is read when ``reference`` is true.
-The arrays are the view; ``size`` is what the model paints at, and a smaller one is painted at that size and scaled up
-to the view. MODEL is a folder of the diffusers model or its Hugging Face id, which is looked up in HF_HOME and never
+``references``, ``keep``, ``doubtful``, ``holes``), ``src.npy`` (frames, h, w, 3: uint8, the real pixels, grey where no
+frame of the recording saw) and ``mask.npy`` (frames, h, w: bool, True where none did). The arrays are the view; ``size`` is
+what the model paints at, and a smaller one is painted at that size and scaled up to the view.
+
+What the model is shown past that is the request's repair (``compose``; docs/imagined-server.md, "Repair"), nothing unless it
+says so: ``references`` keyframes shown whole (``reference_K.jpg``); with ``keep`` "trusted" only the real pixels that
+``trust.npy`` (uint8: 2 kept, 1 doubtful, 0 gone) keeps are kept, and the doubtful ones are painted again, as a "hole" or with
+their pixels as a "hint" (``doubtful``); with ``holes`` "fill" what is painted starts from ``fill.npy`` (the view filled
+without a model) in place of grey. MODEL is a folder of the diffusers model or its Hugging Face id, which is looked up in HF_HOME and never
 downloaded here: nothing starts a 19 GB download in the background.
 
 Two samplers (``sampler``):
@@ -29,7 +34,7 @@ Two samplers (``sampler``):
 
 Writes into REQUEST (or, for ``--bench``, the setting's folder): ``filled.mp4`` (the view with the "Imagined N% of this
 view" badge), ``painted.npy`` (the same frames without the badge, which the lift reads: the model's pixels where the
-mask is True, the real ones exactly as recorded elsewhere), ``latents.pt`` (kept before decoding), ``run.json``
+it paints, the real ones exactly as recorded elsewhere), ``latents.pt`` (kept before decoding), ``run.json``
 (settings, seconds, card memory, the attention kernel), ``progress.txt`` (a line as each phase starts, so that the job
 sees life in every one: ``prompt``, ``load``, ``encode ...``, ``step k/N`` as each step ends, ``decode``, ``done``) and,
 if it fails, ``error.txt``. Out of card memory before the first step, the painting is tried once more with model
@@ -138,12 +143,20 @@ CARD_MARGIN_GB = 0.5  # not measured, a round half gigabyte: what the process ta
 # taken at this rate.
 VAE_BYTES_PER_PIXEL = 19_880
 
+# What is under the mask where the request gives nothing else: VACE's own grey for a part to generate (its guide: 127; 128 here).
+GREY = 128
+# ``trust.npy``'s levels (``ingest.imagined.trust``; a test checks they agree).
+GONE, DOUBTFUL, KEPT = 0, 1, 2
+REPAIR = ("keep", "doubtful", "holes", "anchors", "back", "rise")  # the request's repair, told again in ``run.json``
+
 # The benchmark's settings, each applied over the request's (docs/imagined-server.md, "The benchmark"). ``legacy`` and
 # ``rcm4`` are ``ingest.imagined.request``'s LEGACY and default (a test checks they agree). ``rcm4-640`` paints at
 # 640 x 368: one pass is dominated by attention over the tokens, which grows with their square; this size has 59% of
 # 832 x 480's tokens (19,320 of 32,760 at 81 frames), so about 35% of its attention, keeps the aspect within 0.4% and
 # both sides multiples of 16 (the VAE's 8 times the patch's 2). The painting is scaled back up to the view, so the
-# benchmark sees what the speed costs in sharpness.
+# benchmark sees what the speed costs in sharpness. A request can bring settings of its own (``bench.json``: a name to what it
+# changes), which go before these.
+OWN_BENCH = "bench.json"
 BENCH: dict[str, dict[str, Any]] = {
     "legacy": {"sampler": "unipc", "steps": 30, "guidance": 5.0, "shift": 3.0},
     "rcm4": {"sampler": "rcm", "steps": 4, "guidance": 1.0, "sigma_max": SIGMA_MAX},
@@ -418,12 +431,12 @@ def load_painter(model: Path, settings: Mapping[str, Any]) -> tuple[Any, Any]:
     return pipe, vae
 
 
-def tokens(pipe: Any, frames: int, width: int, height: int) -> int:
-    """The tokens one network pass attends over: the latent frames (the VAE keeps the first and one in four after it)
-    times the patches of a latent frame."""
+def tokens(pipe: Any, frames: int, width: int, height: int, references: int = 0) -> int:
+    """The tokens one network pass attends over: the latent frames (the VAE keeps the first and one in four after it, and each
+    of the ``references`` is one more) times the patches of a latent frame."""
     _, ph, pw = pipe.transformer.config.patch_size
     spatial, temporal = pipe.vae_scale_factor_spatial, pipe.vae_scale_factor_temporal
-    return ((frames - 1) // temporal + 1) * (height // (spatial * ph)) * (width // (spatial * pw))
+    return ((frames - 1) // temporal + 1 + references) * (height // (spatial * ph)) * (width // (spatial * pw))
 
 
 def weight_bytes(model: Any) -> int:
@@ -431,14 +444,16 @@ def weight_bytes(model: Any) -> int:
     return sum(p.numel() * p.element_size() for p in model.parameters())
 
 
-def needs(pipe: Any, vae: Any, frames: int, width: int, height: int, guided: bool) -> dict[str, int]:
+def needs(
+    pipe: Any, vae: Any, frames: int, width: int, height: int, guided: bool, references: int = 0
+) -> dict[str, int]:
     """Bytes the painting needs on the card, by part (``network`` and ``vae`` weights; a network ``pass`` over its
     tokens: ``HELD_STATES``, ``FFN_ACTIVATIONS``, ``WORK_ROOM``, and with guidance the conditional prediction kept
     through the unconditional pass; the VAE's ``coding``, ``VAE_BYTES_PER_PIXEL``), and by phase plan: ``whole`` (the
     network and the VAE on the card through the encoding and the steps), ``offloaded`` (each on the card only while it
     works) and ``decode`` (the VAE alone: the network is let go first)."""
     config = pipe.transformer.config
-    count, size = tokens(pipe, frames, width, height), pipe.transformer.dtype.itemsize
+    count, size = tokens(pipe, frames, width, height, references), pipe.transformer.dtype.itemsize
     width_ = config.num_attention_heads * config.attention_head_dim
     held = (len(config.vace_layers) + HELD_STATES) * count * width_ * size
     widest = FFN_ACTIVATIONS * count * config.ffn_dim * size
@@ -570,13 +585,35 @@ def badge(frame: np.ndarray, label: str) -> np.ndarray:
     return np.asarray(image)
 
 
-def conditions(real: np.ndarray, holes: np.ndarray, size: Sequence[int]) -> tuple[list[Image.Image], list[Image.Image]]:
-    """What VACE is shown at the painted ``size``: the view grey where it paints, and the mask. Scaled down, a pixel
+def compose(request: Path, settings: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The real pixels of ``request`` (n, h, w, 3), where the model paints (n, h, w) and what it is shown (n, h, w, 3): the real
+    pixels where it does not paint, and under the mask grey, the fill or a doubtful pixel, as the settings ask (the module's
+    docstring). VACE encodes what is under the mask apart from what is kept ("reactive" and "inactive" frames,
+    ``WanVACEPipeline.prepare_video_latents``): it is a hint the model reads, and never part of what is kept."""
+    real, holes = np.load(request / "src.npy"), np.load(request / "mask.npy")
+    trusted, hint = settings.get("keep", "seen") == "trusted", settings.get("doubtful", "hole") == "hint"
+    level = np.load(request / "trust.npy") if trusted else np.where(holes, GONE, KEPT).astype(np.uint8)
+    paint_here = level != KEPT
+    under = np.load(request / "fill.npy") if settings.get("holes", "grey") == "fill" else np.uint8(GREY)
+    real_shown = level >= DOUBTFUL if hint else level == KEPT
+    return real, paint_here, np.where(real_shown[..., None], real, under)
+
+
+def reference_pictures(request: Path, count: int) -> list[Image.Image]:
+    """The request's first ``count`` reference pictures, as they are: the pipeline fits each into the clip's frame whole, on
+    white, as VACE's own code does (``preprocess_conditions``; ali-vilab/VACE ``wan_vace.py`` ``prepare_source``)."""
+    return [Image.open(request / f"reference_{k}.jpg").convert("RGB") for k in range(count)]
+
+
+def conditions(
+    shown: np.ndarray, holes: np.ndarray, size: Sequence[int]
+) -> tuple[list[Image.Image], list[Image.Image]]:
+    """What VACE is given at the painted ``size``: the frames ``shown`` (``compose``) and the mask. Scaled down, a pixel
     of the mask is painted where any view pixel under it is, so that no hole shrinks shut."""
     width, height = size
     video, masks = [], []
-    for frame, hole in zip(real, holes, strict=True):
-        picture = Image.fromarray(np.where(hole[..., None], 128, frame).astype(np.uint8))
+    for frame, hole in zip(shown, holes, strict=True):
+        picture = Image.fromarray(frame)
         mask = Image.fromarray(np.where(hole, 255, 0).astype(np.uint8))
         if picture.size != (width, height):
             picture = picture.resize((width, height), Image.Resampling.LANCZOS)
@@ -609,7 +646,7 @@ def paint(request: Path, model_name: str, out: Path | None = None, changes: Mapp
     (out / "progress.txt").write_text("")
     settings = {**json.loads((request / "request.json").read_text(encoding="utf-8")), **(changes or {})}
     (width, height), n, steps = settings["size"], settings["frames"], settings["steps"]
-    real, paint_here = np.load(request / "src.npy"), np.load(request / "mask.npy")
+    real, paint_here, shown = compose(request, settings)
     assert len(real) == n and paint_here.shape == real.shape[:3], "src.npy, mask.npy and request.json disagree"
     assert (n - 1) % 4 == 0, f"the model takes 4k+1 frames, not {n}"
     assert settings["sampler"] in ("rcm", "unipc"), f"no sampler {settings['sampler']!r}: rcm or unipc"
@@ -637,22 +674,19 @@ def paint(request: Path, model_name: str, out: Path | None = None, changes: Mapp
     say(out, "load")
     pipe, vae = load_painter(model, settings)
     guided = settings["guidance"] > 1.0
-    plan = needs(pipe, vae, n, width, height, guided)
+    references = reference_pictures(request, settings.get("references", 0))
+    plan = needs(pipe, vae, n, width, height, guided, len(references))
     notes["need_gb"] = {key: round(value / 1e9, 2) for key, value in plan.items()}
     offloaded = place(pipe, vae, device, plan, budget, notes)
     times["load_s"] = round(time.time() - t, 1)
     if cuda:
         torch.cuda.reset_peak_memory_stats()
 
-    video, holes = conditions(real, paint_here, (width, height))
-    reference = (
-        [Image.open(request / "reference.jpg").convert("RGB").resize((width, height))]
-        if settings["reference"]
-        else None
-    )
+    video, holes = conditions(shown, paint_here, (width, height))
+    del shown
     shape = (
         1, pipe.transformer.config.in_channels,
-        (n - 1) // pipe.vae_scale_factor_temporal + 1 + len(reference or []),
+        (n - 1) // pipe.vae_scale_factor_temporal + 1 + len(references),
         height // pipe.vae_scale_factor_spatial, width // pipe.vae_scale_factor_spatial,
     )  # fmt: skip
     ticks: list[float] = []
@@ -673,7 +707,7 @@ def paint(request: Path, model_name: str, out: Path | None = None, changes: Mapp
             pipe.scheduler.set_timesteps(steps)
             latents = pipe.scheduler.start(shape)
         return pipe(
-            video=video, mask=holes, reference_images=reference, latents=latents,
+            video=video, mask=holes, reference_images=references or None, latents=latents,
             prompt_embeds=said.to(device, dtype), negative_prompt_embeds=unsaid.to(device, dtype) if guided else None,
             height=height, width=width, num_frames=n, num_inference_steps=steps, guidance_scale=settings["guidance"],
             generator=torch.Generator().manual_seed(settings["seed"]), callback_on_step_end=tick, output_type="latent",
@@ -720,7 +754,7 @@ def paint(request: Path, model_name: str, out: Path | None = None, changes: Mapp
     frames_out = None
     while frames_out is None:
         try:
-            frames_out = decode(processor, vae, painted_latents, len(reference or []))
+            frames_out = decode(processor, vae, painted_latents, len(references))
         except torch.OutOfMemoryError:
             if vae.use_tiling:  # in tiles already: nothing smaller to try
                 raise
@@ -736,7 +770,7 @@ def paint(request: Path, model_name: str, out: Path | None = None, changes: Mapp
     generated = to_view((np.clip(frames_out, 0, 1) * 255).round().astype(np.uint8), real.shape[1:3])
     assert generated.shape == real.shape, f"the model answered {generated.shape}, asked for {real.shape}"
 
-    # Real pixels stay exactly as recorded; the model's are used only where the mask says nothing real is there.
+    # Real pixels that are kept stay exactly as recorded; the model's are used only where it was to paint.
     share = float(paint_here.mean())
     painted = np.where(paint_here[..., None], generated, real)
     np.save(out / "painted.npy", painted)
@@ -749,7 +783,8 @@ def paint(request: Path, model_name: str, out: Path | None = None, changes: Mapp
     run = {
         "model": model_name, "prompt": settings["prompt"], "frames": n, "size": [width, height],
         "view": [real.shape[2], real.shape[1]], "fps": settings["fps"], **chosen, "seed": settings["seed"],
-        "reference": reference is not None, "painted_share": round(share, 3), **times, **notes,
+        "references": len(references), **{key: settings[key] for key in REPAIR if key in settings},
+        "painted_share": round(share, 3), **times, **notes,
         "clip_s": round(n / settings["fps"], 2), "offload": offloaded, "retries": retries, "sdpa": kernel,
         "device": torch.cuda.get_device_name(0) if cuda else "cpu",
         "peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2) if cuda else None,
@@ -761,19 +796,21 @@ def paint(request: Path, model_name: str, out: Path | None = None, changes: Mapp
 
 
 def bench(request: Path, out: Path, names: Sequence[str], model_name: str) -> None:
-    """Paint ``request`` under each of the ``BENCH`` settings ``names``, one after another, each into ``out/NAME`` with
-    ``painted.mp4`` (unbadged) beside what a painting leaves. A setting that fails leaves its ``error.txt`` and the
-    next one runs."""
+    """Paint ``request`` under each of the settings ``names`` (its own ``bench.json``'s, else ``BENCH``'s), one after another,
+    each into ``out/NAME`` with ``painted.mp4`` (unbadged) beside what a painting leaves. A setting that fails leaves its
+    ``error.txt`` and the next one runs."""
     import imageio.v3 as iio
     import torch
 
-    unknown = [name for name in names if name not in BENCH]
+    own = request / OWN_BENCH
+    settings = {**BENCH, **(json.loads(own.read_text(encoding="utf-8")) if own.is_file() else {})}
+    unknown = [name for name in names if name not in settings]
     if unknown:
-        raise SystemExit(f"no benchmark setting {unknown}: one of {', '.join(BENCH)}")
+        raise SystemExit(f"no benchmark setting {unknown}: one of {', '.join(settings)}")
     for name in names:
         folder = out / name
         try:
-            paint(request, model_name, folder, BENCH[name])
+            paint(request, model_name, folder, settings[name])
             fps = json.loads((folder / "run.json").read_text(encoding="utf-8"))["fps"]
             iio.imwrite(folder / "painted.mp4", np.load(folder / "painted.npy"), fps=fps, codec="libx264",
                         quality=CLIP_QUALITY, macro_block_size=1)  # fmt: skip

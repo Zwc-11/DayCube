@@ -86,6 +86,7 @@ test('the track job says what it is at, in a few words, and a failure in its own
   // A step that has no count leaves the percentage at 0: none is made up.
   assert.equal(trackStatus({ status: 'running', message: 'Making it play with the video', pct: 0 }), 'Live replay · making it');
   assert.equal(trackStatus({ status: 'running', message: 'Making it play with the video' }), 'Live replay · making it');
+  assert.equal(trackStatus({ status: 'running', message: 'Making its photographs ready 28 of 236', pct: 12 }), 'Live replay · its photographs · 12%');
   assert.equal(trackStatus({ status: 'queued', message: 'Queued', pct: 0 }), 'Live replay · waiting');
   assert.equal(trackStatus({ status: 'queued', message: 'Waiting for the video that was dropped', pct: 0 }), 'Live replay · waiting');
   assert.equal(trackStatus({ status: 'failed', message: 'The depth models stopped', pct: 41 }), 'Live replay failed: The depth models stopped');

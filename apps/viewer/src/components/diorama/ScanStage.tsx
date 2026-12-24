@@ -3,11 +3,12 @@ import { Footprints, Maximize2 } from 'lucide-react';
 import type { MeshFramesIndex, MomentImagined, SceneMesh, SceneSplat, SplatCameras } from '@daycube/api-client';
 import { backendBridge } from '../../lib/backendBridge';
 import { DEFAULT_HISTORY_S } from '../../lib/lifetime';
-import { meshCaption, pointsCaption } from '../../lib/scanWording';
+import { BACKDROP_HINT, meshCaption, pointsCaption } from '../../lib/scanWording';
 import { type ImaginedSplats, imaginedSplats } from '../../lib/splatImagined';
-import type { Stand } from '../../lib/meshStand';
-import { LIVE_STAND } from '../../lib/trackPlayer';
+import { useBackdrop } from '../../lib/useBackdrop';
 import { useObjectTracks } from '../../lib/useObjectTracks';
+import { useOpensWithReplay, useReplay } from '../../lib/useReplay';
+import { useStand } from '../../lib/useStand';
 import { useTrackIndex } from '../../lib/useTrackIndex';
 import type { TrackProp } from '../live/TrackLayer';
 import { StandButtons } from '../modals/StandButtons';
@@ -32,7 +33,7 @@ export interface ScanScene {
   kind: 'splat' | 'mesh';
   /** The splat is the trained one, whose Live draws the present as splats (``SplatView``'s ``present``). */
   trained: boolean;
-  /** The trained splat's imagined part, drawn with it under its badge (no switch on the stage); null without one. */
+  /** The trained splat's imagined part, drawn with it under its badge while the person has it switched on (no switch on the stage); null without one. */
   imagined: ImaginedSplats | null;
   url: string;
   bounds: { min: [number, number, number]; max: [number, number, number] } | null;
@@ -88,6 +89,8 @@ function clock(hours: number): string {
 
 interface Loaded {
   scene: ScanScene;
+  /** The scan's ``scene.json``. */
+  raw: Record<string, unknown>;
   cameras: SplatCameras | null;
   /** A mesh's frames, when it is to be coloured from the ones that saw each spot, and the folder of their pictures. */
   frames: MeshFramesIndex | null;
@@ -121,7 +124,6 @@ interface ScanStageProps {
 export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playing, speed, layers, onNoScene, onOpen, onSpan }) => {
   const [loaded, setLoaded] = useState<Loaded | null | 'loading'>('loading');
   const [following, setFollowing] = useState(true);
-  const [picked, setPicked] = useState<Stand | null>(null); // null: the Live stand in Live, the phone's own otherwise
   const play = useRef<PlayClock>({ tod, at: performance.now(), playing, speed, walks: [] }).current;
   if (play.tod !== tod) {
     play.tod = tod;
@@ -151,7 +153,6 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
     let live = true;
     setLoaded('loading');
     setFollowing(true);
-    setPicked(null);
     backendBridge.moment(date, momentId).then(
       (m) => {
         if (!live) return;
@@ -164,7 +165,7 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
           return;
         }
         const start = hoursOf(m.meta.t0);
-        setLoaded({ scene, cameras: m.splatCameras, frames: m.meshFrames, pictures: file('mesh/frames/'), imagined: m.imagined, track: m.track?.frames ?? null, start, duration: m.meta.duration_s });
+        setLoaded({ scene, raw: m.scene, cameras: m.splatCameras, frames: m.meshFrames, pictures: file('mesh/frames/'), imagined: m.imagined, track: m.track?.frames ?? null, start, duration: m.meta.duration_s });
         onSpan?.([start, start + m.meta.duration_s / 3600]);
       },
       () => {
@@ -182,6 +183,15 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
   const trackUrl = loaded && loaded !== 'loading' ? loaded.track : null;
   const trackIndex = useTrackIndex(trackUrl);
   const followed = useObjectTracks(trackUrl, trackIndex);
+  const raw = loaded && loaded !== 'loading' ? loaded.raw : null;
+  const backdrop = useBackdrop(date, momentId, raw);
+  const replay = useReplay(date, momentId, raw, trackIndex);
+  const opensWithReplay = useOpensWithReplay(raw);
+  // Live inside the span: the video's time is the capture's (the moment's span is its video's).
+  const { start, duration } = span.current;
+  const during = raw !== null && tod >= start && tod <= start + duration / 3600;
+  const live = during && trackIndex !== null && trackUrl !== null;
+  const [stand, pickStand] = useStand(momentId, live, opensWithReplay);
 
   if (loaded === null) return null;
   if (loaded === 'loading') {
@@ -193,16 +203,13 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
   }
   const t = captureSeconds(tod, loaded.start, loaded.duration);
   const end = loaded.start + loaded.duration / 3600;
-  const during = tod >= loaded.start && tod <= end;
-  // Live inside the span: the video's time is the capture's (the moment's span is its video's). No figures and no history: the stage draws the
+  // No figures and no history: the stage draws the
   // recording's own pixels at that time and nothing else. Before the span the first frames are built ahead (``warm``), so that the scan's
   // Live begins with a frame and not with the place alone while it is built.
-  const live = during && trackIndex !== null && trackUrl !== null;
   const track: TrackProp | undefined =
     trackIndex && trackUrl
       ? { index: trackIndex, base: trackUrl, live, warm: tod < loaded.start, historyS: DEFAULT_HISTORY_S, clock: readTime, objects: null, followed }
       : undefined;
-  const stand: Stand = picked ?? (live ? LIVE_STAND : 'camera');
   const view = {
     url: loaded.scene.url,
     cameras: loaded.cameras,
@@ -213,6 +220,8 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
     onLookAround: () => setFollowing(false),
     label: `The scan made here in 3D: ${loaded.scene.label}`,
     track,
+    backdrop,
+    replay,
   };
   return (
     <div className="scan-stage" data-testid="scan-stage" data-state="ready" data-kind={loaded.scene.kind} data-live={live}>
@@ -220,17 +229,17 @@ export const ScanStage: React.FC<ScanStageProps> = ({ date, momentId, tod, playi
         {loaded.scene.kind === 'mesh' ? (
           <MeshView {...view} frames={loaded.frames} pictures={loaded.pictures} stand={stand} trail={!live} imagined={{ moment: momentId, layer: loaded.imagined, onMade: readImagined }} />
         ) : (
-          <SplatView {...view} present={loaded.scene.trained} imagined={loaded.scene.imagined} imaginedSwitch={false} />
+          <SplatView {...view} stand={opensWithReplay ? stand : undefined} present={loaded.scene.trained} imagined={loaded.scene.imagined} imaginedSwitch={false} />
         )}
       </Suspense>
       <div className="scan-stage__bar">
-        <span className="scan-stage__caption num" data-testid="scan-caption">
+        <span className="scan-stage__caption num" data-testid="scan-caption" title={backdrop ? BACKDROP_HINT : undefined}>
           Scan {clock(loaded.start)}–{clock(end)} · {loaded.scene.label}
           {during ? '' : ` · the timeline is at ${clock(tod)}, outside the scan`}
         </span>
         {live && <span className="splat__badge">Live · depth estimate</span>}
-        {loaded.scene.kind === 'mesh' && loaded.cameras && (
-          <StandButtons stand={stand} following={following} onPick={(next) => { setPicked(next); setFollowing(true); }} />
+        {(loaded.scene.kind === 'mesh' || (live && opensWithReplay)) && loaded.cameras && (
+          <StandButtons stand={stand} replay={opensWithReplay} following={following} onPick={(next) => { pickStand(next); setFollowing(true); }} />
         )}
         {!following && loaded.cameras && (
           <button type="button" className="btn btn--secondary btn--sm" onClick={() => setFollowing(true)}>

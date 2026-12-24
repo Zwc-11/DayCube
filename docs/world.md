@@ -123,7 +123,7 @@ frame:
 4. **Upright:** the ground's normal is up; the view's forward along the ground is −z.
 5. **The wall:** the largest vertical plane beside the camera, 3–15 m up, is laid on the footprint wall (its normal onto the wall's outward side). The camera stands `along + speed × (keyframe − T0)` metres from the corner. Where the facade was seen, from and to how far ahead (`facade_span`), goes to the wall finder.
 6. **What one view holds up:** within 35 m of the camera, no blue sky above 5 m, nothing above 15 m, and on the far side of the camera only the street (below 4 m). Towers hundreds of metres away come out of one view flattened onto a sheet 20–40 m out; the map draws them.
-7. **Imagined:** where people and vehicles were, kept as a second island of kind `imagined`; the viewer labels it and its switch hides it.
+7. **Imagined:** where people and vehicles were, kept as a second island of kind `imagined`; the viewer labels it and hides it until its switch is turned on.
    - Colour: LaMa (Apache-2.0), OpenCV's model-zoo export (`opencv/inpainting_lama`, 93 MB, pinned), run by OpenCV 5's DNN at its fixed 512 × 512 (`fill`). No new runtime.
    - Depth (`depth_behind`): the depth model reads the filled frame, and that reading is multiplied by its ratio to the first reading, carried into the hole from its edge (Navier–Stokes), so the two meet at the edge. The model reads the whole frame about 10% differently once people are gone, so neither reading alone fits.
 8. **View:** the seen island carries `view: {eye, look}` (world frame), where the frame was filmed from. The world opens there, as a memory does.
@@ -194,7 +194,7 @@ switch in the bar at the top, kept per viewer in local storage:
 | Seen | Each island's splat (Spark), placed by its `enu` | |
 | Known | `/api/maps/buildings` around the origin (600 m), extruded from `min_height_m` to `height_m` (at least 2.5 m), merged into one mesh, half see-through and hidden inside the seen islands' boxes (the same crop as Google's) | © OpenStreetMap contributors, ODbL 1.0 |
 | Mapped | Google's Photorealistic 3D Tiles, with `3d-tiles-renderer` 0.5.4 (Apache-2.0): its Google auth plugin (the key on requests to Google's host, the session from the root), its glTF plugin with three's bundled Draco decoder (glTF build; a build plugin in `vite.config.ts` keeps the other build, about 1 MB, out of the app), and its reorientation plugin | The Google Maps logo (Google's own file from its attribution assets, unmodified: the white logo with the dark outline, for imagery; 18 px tall with its clear space; labelled Google Maps), the tiles' own copyrights, "today's map" |
-| Imagined | Islands of kind `imagined`, the same way; the switch shows only when a world has one | |
+| Imagined | Islands of kind `imagined`, the same way, off until it is switched on; the switch shows only when a world has one | |
 
 **The same frame, with nothing read from the tiles.** The reorientation plugin puts the origin
 (latitude and longitude in radians, `ground_m` as the height) at (0, 0, 0) with x west and z north;

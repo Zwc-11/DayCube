@@ -86,6 +86,7 @@ def create_app(settings: Settings | None = None, *, embedder: Embedder | None = 
         threading.Thread(
             target=videos.retrain_later, args=(vault, app.state.jobs, depth), name="retrain", daemon=True
         ).start()
+        threading.Thread(target=forget.finish_deletions, args=(vault,), name="deletions", daemon=True).start()
         yield
         stop.set()
         app.state.jobs.halt.set()  # no video that waits for its pack is looked after any more

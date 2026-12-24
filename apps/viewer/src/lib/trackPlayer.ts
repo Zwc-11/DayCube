@@ -123,9 +123,10 @@ export function trackPoseAt(frames: readonly TrackFrame[], t: number, output: Ca
  * close, flat picture. */
 export const LIVE_STAND: Stand = 'behind';
 
-/** The track's times and the forward of each frame, in the form ``smoothedHeading`` takes; kept for as long as the frames are. */
+/** The track's times and the place and forward of each frame, in the form ``smoothedHeading`` and ``smoothedPose`` take; kept for as long as the frames are. */
 export interface TrackHeadings {
   times: number[];
+  positions: Vec3[];
   forwards: Vec3[];
 }
 
@@ -135,7 +136,7 @@ const headings = new WeakMap<readonly TrackFrame[], TrackHeadings>();
 export function trackHeadings(frames: readonly TrackFrame[]): TrackHeadings {
   let made = headings.get(frames);
   if (!made) {
-    made = { times: frames.map((f) => f.t), forwards: frames.map((f) => [f.c2w[0][2], f.c2w[1][2], f.c2w[2][2]] as Vec3) };
+    made = { times: frames.map((f) => f.t), positions: frames.map((f) => [f.c2w[0][3], f.c2w[1][3], f.c2w[2][3]] as Vec3), forwards: frames.map((f) => [f.c2w[0][2], f.c2w[1][2], f.c2w[2][2]] as Vec3) };
     headings.set(frames, made);
   }
   return made;

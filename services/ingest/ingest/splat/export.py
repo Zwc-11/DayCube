@@ -203,10 +203,14 @@ def real(position: np.ndarray, frames: Sequence[Frame], tolerance: float) -> np.
 
 def measured(train: Path, capture: Path) -> list[dict]:
     """The real frames of the training set ``train`` (``dataset.real_frames``: those held out as well, real frames all) that have
-    a depth map in the capture: the frames ``real`` can test a centre against. A frame without one cannot say how far it saw."""
+    a depth map in the capture: the frames ``real`` can test a centre against. A frame without one cannot say how far it saw. The
+    track's frames have theirs in the track (``dense.seen_by``)."""
     from . import dataset  # the training set's reader; ``dataset`` imports this module
 
-    return [f for f in dataset.real_frames(train) if (capture / "depth" / f"{f['frame']:06d}.png").is_file()]
+    return [
+        f for f in dataset.real_frames(train)
+        if "frame" in f and (capture / "depth" / f"{f['frame']:06d}.png").is_file()
+    ]  # fmt: skip
 
 
 def real_frames(train: Path, capture: Path, *, masked: bool) -> list[Frame]:

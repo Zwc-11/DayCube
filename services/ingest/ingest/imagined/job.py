@@ -1,6 +1,6 @@
 """Painting in the background: a finished scan's unseen part, as a job (``api.jobs``) that runs after any scan waiting.
 
-``wanted`` says whether a scan is painted at all; ``imagine`` is the work, step by step:
+``wanted`` says whether a scan is painted by itself, which it is not (``BY_ITSELF``); ``imagine`` is the work, step by step:
 
 1. ``request.make``: the view to paint, on the processor; the depth models stay loaded, so a drop is served at once.
 2. The card is handed over. The painter needs about 8.2 GB (derived; 9.35 GB measured with the old settings) and the
@@ -58,6 +58,13 @@ STEP_LINE = re.compile(r"step (\d+)/(\d+)")  # ``paint.py``'s ``progress.txt``
 Step = Callable[[str, int, int], None]  # ``step(name, done, total)``, as ``api.jobs``
 
 
+# A scan is not painted by itself. On the simulated walk no painting beat filling the holes without a model (``fill``): the video's
+# sky colour over its nearest ground colour scored PSNR 14.21 dB and LPIPS 0.657 on what no frame saw, the default painter 9.58 dB
+# and 0.674, the old 30-step one 10.69 dB and 0.682 (request 82; docs/imagined-server.md, "Repair"). True again when a
+# setting of ``request.Repair`` beats that fill on both (``eval/imagined/score.py``). ``imagine`` paints whatever this says.
+BY_ITSELF = False
+
+
 def painter_python() -> Path | None:
     """The painter pack's interpreter: ``DAYCUBE_PAINTER_PYTHON`` (the desktop app's), else the checkout's
     ``services/painter/.venv``; None where the pack is not installed."""
@@ -65,8 +72,10 @@ def painter_python() -> Path | None:
 
 
 def wanted(depth: Depth | None, moment: Path) -> bool:
-    """Whether a finished scan is painted: the painter pack is installed, the depth worker's models run on a GPU (on a
-    processor a painting would take days) and the moment has what the request is made from."""
+    """Whether a finished scan is painted by itself: ``BY_ITSELF`` says so, the painter pack is installed, the depth worker's models
+    run on a GPU (on a processor a painting would take days) and the moment has what the request is made from."""
+    if not BY_ITSELF:
+        return False
     device = depth.status()["device"] if depth is not None else None
     made = (moment / "mesh" / "scene.glb", moment / "mesh" / "frames" / "index.json", moment / "splat" / "cameras.json")
     return painter_python() is not None and device not in (None, "cpu") and all(file.is_file() for file in made)

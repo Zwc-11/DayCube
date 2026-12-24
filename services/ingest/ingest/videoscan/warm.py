@@ -2,7 +2,8 @@
 process that answers one request at a time. The same child runs the person model (``people``,
 ``ingest.videoscan.people``), loaded by its first request: one process, one torch and one card, not a second child, and a
 person model that cannot be loaded (no weights, no package) answers that one request with an error and does not touch the
-depth models.
+depth models. So do the matching models and the bundle adjustment that put a scan's cameras right (``refine``,
+``ingest.videoscan.bundle``).
 
 A scan used to start a process, load DA3-BASE, then load DA3METRIC-LARGE: 9.9 s and 19.8 s cold on an
 RTX 5070 (docs/splat.md). ``Depth`` loads both once, when the API starts, and every scan after it asks the
@@ -120,7 +121,15 @@ class Depth:
         model that cannot be run (no weights, no package) raises RuntimeError, and the depth models go on."""
         return self._ask("people", pictures)
 
-    def _ask(self, kind: str, pictures: np.ndarray) -> dict[str, np.ndarray]:
+    def refine(self, pictures: np.ndarray, scene: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        """The keyframes ``pictures`` (N, H, W, 3) and the ``scene`` made of them (``c2w``, ``K``, ``depth`` and, where known,
+        ``people`` and which are to stay ``still``) through the matching models and the bundle adjustment: ``bundle.refine``'s answer, its ``record`` as JSON. The
+        first call loads the models. RuntimeError where they cannot be run (an older pack), and the depth models go on."""
+        return self._ask("refine", pictures, scene)
+
+    def _ask(
+        self, kind: str, pictures: np.ndarray, scene: dict[str, np.ndarray] | None = None
+    ) -> dict[str, np.ndarray]:
         with self._busy:
             self.start()
             self._ready.wait()
@@ -131,13 +140,15 @@ class Depth:
             shot = Path(folder.name) / "shot.npy"
             began = time.perf_counter()
             np.save(shot, pictures)
+            if scene is not None:
+                np.savez(shot.with_suffix(".scene.npz"), **scene)
             with contextlib.suppress(OSError):  # it ended since the status was read: the reply is the end of its output
                 child.stdin.write(f"{kind} shot\n")
                 child.stdin.flush()
             reply = child.stdout.readline().strip()
             if reply != "shot":
                 why = reply.removeprefix("error shot ")
-                what = "The person model" if kind == "people" else "The depth models"
+                what = {"people": "The person model", "refine": "The matching models"}.get(kind, "The depth models")
                 raise RuntimeError(f"{what} failed: {why}" if reply else "The depth models stopped")
             with np.load(shot.with_suffix(".npz")) as answer:
                 found = dict(answer)

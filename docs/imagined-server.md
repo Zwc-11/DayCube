@@ -3,15 +3,16 @@
 A dropped video's scan is the world the camera saw. A diffusion model can paint what it did not: the walls beyond
 the last frame, the ground behind the camera. That is slow: about 20 minutes on the owner's RTX 5070 with the settings
 measured so far (30 guided steps, request 67); the default since request 79 (rCM, 4 network passes) painted a real walk
-in 129 s on that card (2026-12-10), with loading and decoding on top ("What it costs", below). So it runs
-after the world is built, in the background, before the world's training, and what it makes never replaces a real
-frame: it is kept apart, with the badge "Imagined N% of this view". What the person sees of it is in [imagined.md](imagined.md); the scan it
+in 129 s on that card (2026-12-10), with loading and decoding on top ("What it costs", below). **No scan is painted by
+itself now**: no painting has beaten filling the holes without a model ("When a scan is painted", below). Where one is
+painted, it is after the world is built, in the background, before the world's training, and what it makes never replaces a
+real frame: it is kept apart, with the badge "Imagined N% of this view". What the person sees of it is in [imagined.md](imagined.md); the scan it
 starts from is in [splat.md](splat.md#a-plain-video-as-a-scan).
 
 ```
 scan done -> imagine job (queued behind every scan and track) -> request (the view, with a mask) -> Depth.close()
           -> services/painter/paint.py (Wan 2.1 VACE 1.3B) -> Depth.start() -> lift -> moments/<id>/imagined/
-          -> the training (splat job), which learns from the painted views
+          -> the training (splat job), which learns from the painted views only where it is told to (off: `TRAIN_ON_IMAGINED`)
 ```
 
 ## What it costs
@@ -86,8 +87,23 @@ runs give the numbers (`vault/logs/imagined.jsonl`, below).
 
 ## When a scan is painted
 
-`api/videos.py` (`paint_later`), after a video scan has made its moment, queues an `imagine` job for it only when
-all of these hold (`imagined.job.wanted`):
+By itself, never, as shipped: `imagined.job.BY_ITSELF` is `False`. On the simulated walk (21 of its 81 views, the owner's PC,
+2026-12-11) the pixels no frame saw were closer to the truth filled without a model, the video's sky colour above the
+horizon and the nearest ground colour below it, than under any painting:
+
+| the 69% no frame saw | PSNR | LPIPS (AlexNet, lower is better) |
+| --- | --- | --- |
+| no model: sky colour, nearest ground | 14.21 dB | 0.657 |
+| rcm4, the default | 9.58 dB | 0.674 |
+| rcm2 | 9.74 dB | 0.690 |
+| legacy, 30 steps | 10.69 dB | 0.682 |
+| left grey | 11.77 dB | 0.736 |
+
+It is turned on again when a setting of the repair ("Repair", below) beats that fill on both. `imagined.job.imagine` paints a
+scan whatever the constant says; no route of the API asks for it.
+
+With `BY_ITSELF` on, `api/videos.py` (`paint_later`), after a video scan has made its moment, queues an `imagine` job for it only
+when all of these hold (`imagined.job.wanted`):
 
 - the painter pack is installed (`painter_python()`: `DAYCUBE_PAINTER_PYTHON`, which the desktop app always sets to
   where the pack's interpreter will be, else the checkout's `services/painter/.venv`);
@@ -95,12 +111,13 @@ all of these hold (`imagined.job.wanted`):
   would take days);
 - the moment has `mesh/scene.glb`, `mesh/frames/index.json` and `splat/cameras.json`.
 
-Otherwise nothing is queued, and the scan is as it was. Imagining is asked for nowhere else.
+Otherwise nothing is queued, and the scan is as it was.
 
 **Before the training.** The jobs of a scan run in this order (`api/jobs.py`, `RANK`): the video, its track, its painting,
-its training (`VIDEO, TRACK, IMAGINE, SPLAT, AGAIN` = 0 to 4). The training trains on what the painting made: when it
-starts, it takes the moment's painted views if the painting completed, and trains without them if it failed, was never
-queued (no pack, no GPU) or kept no views ([splat.md](splat.md#painted-views-in-the-training-set)). A painting that fails,
+its training (`VIDEO, TRACK, IMAGINE, SPLAT, AGAIN` = 0 to 4). The training does not learn from painted views as shipped
+(`TRAIN_ON_IMAGINED` in `splat/run.py` is `False`, for the numbers above). With it on, the training takes the moment's painted views
+when it starts if the painting completed, and trains without them if it failed, was never queued (no pack, no GPU) or kept no
+views ([splat.md](splat.md#painted-views-in-the-training-set)). A painting that fails,
 the painter's own failure or a stall (below), ends its job `failed` and the training runs next, without painted views
 (`tests/test_imagined_job.py`). A painting that gives
 way to a dropped video is queued again at its own rank, so it still runs before its moment's training; the painter's card
@@ -147,11 +164,9 @@ them again to fail if they drift:
 - **Mask.** `mask.npy` is true where nothing real is: that is what the model paints.
 - **Hits.** `hits.npy` (n, h, w, 3) float32 is the mesh point each pixel's ray meets, NaN where it meets none (the sky,
   what lies beyond the mesh).
-- **Reference.** `reference.jpg` is the keyframe nearest the middle of the walk. The request says `reference: false`:
-  the one painting measured did not use it, and `paint.py` shows the model a reference only when asked.
 - **Prompt.** One sentence, `request.PROMPT`: "The same place, continuing naturally in the same light and style: a
   photographic, realistic phone video." It names nothing: the real pixels around a hole already say what is there, and
-  a noun that is wrong would be painted into them. It is not measured against other wordings.
+  a noun that is wrong would be painted into them. The repair can name what the scan found ("Repair", below).
 - **Settings.** `request.SETTINGS`: sampler `rcm`, 4 steps, guidance 1.0 (none), `sigma_max` 80, seed 0. The old
   settings stay as `request.LEGACY`: sampler `unipc`, 30 steps, guidance 5.0, shift 3.0 (the model documentation's for
   480p, what request 67 measured).
@@ -159,11 +174,13 @@ them again to fail if they drift:
   pixels: square pixels, the centre of the picture on the axis, the centre of pixel (i, j) at (i + 0.5, j + 0.5); `c2w`,
   one 4 x 4 a frame, OpenCV axes (x right, y down, z forward, as a track's `frames.json`) to the world of
   `mesh/scene.glb` and the capture's poses, metres, +y up; `t`, the video's time of each frame; `convention`, the token
-  `"opencv"`, which the training checks; `axes`, the same in words). A test puts every mesh point a pixel's ray met back
-  on that pixel's centre through them.
+  `"opencv"`, which the training checks; `axes`, the same in words). Where views have a lens of their own (a repair's
+  anchors), `focal` lists every view's focal length, in `K`'s place; the views kept for the training are the others alone, so
+  their `cameras.json` never has it. A test puts every mesh point a pixel's ray met back on that pixel's centre through them,
+  with anchors and without.
 
-`request.json` holds all of these, the rate, `clips`, `stand`, `fov_deg` and `real_share`, the share of the clip's
-pixels that some frame saw (the badge says the rest). The arrays are `.npy` files written frame by frame (the core has
+`request.json` holds all of these, the rate, `clips`, `stand`, `fov_deg`, the repair asked for and `real_share`, the share of
+the clip's pixels that some frame saw. The arrays are `.npy` files written frame by frame (the core has
 no video reader, and the whole clip's hits are 388 MB).
 
 ## The painter (`services/painter`)
@@ -181,8 +198,8 @@ A pack, as `services/poses` is: its own `pyproject.toml` and `uv.lock`, installe
   recovered as "What it costs" says. The VACE context is built by diffusers' `WanVACEPipeline` as always (the sampler
   is handed to it in the shape of a scheduler). The latents are saved
   (`latents.pt`) before decoding, so a failure in decoding keeps the painting; the network is let go, and the VAE
-  decodes in bfloat16, again in tiles on running out of card memory; real pixels are put back exactly (the model's are
-  used only where the mask is true). A `size` smaller than the arrays is painted at that size (the mask scaled so that
+  decodes in bfloat16, again in tiles on running out of card memory; the real pixels that are kept are put back exactly (the
+  model's are used only where it was to paint, and the badge counts all of those). A `size` smaller than the arrays is painted at that size (the mask scaled so that
   no hole shrinks) and scaled up to the view before the real pixels go back. It writes `filled.mp4` (with the badge),
   `painted.npy` (unbadged, which the lift reads), `run.json` and `progress.txt`; on failure, `error.txt`.
   `progress.txt` gets a line as each phase starts, so that the job's stall limit sees life in the silent ones too:
@@ -198,7 +215,8 @@ A pack, as `services/poses` is: its own `pyproject.toml` and `uv.lock`, installe
   fails the install). A second fetch finds both and downloads nothing.
 - **`paint.py --tiny OUT`.** A pipeline of the real classes with random weights (a few hundred kilobytes), and rCM
   weights for it made the way `--fetch` makes them (a checkpoint in rCM's layout, `rcm_layout`, converted), for tests.
-- **`paint.py --bench REQUEST OUT --settings NAME[,NAME...]`.** The benchmark's painter (below).
+- **`paint.py --bench REQUEST OUT --settings NAME[,NAME...]`.** The benchmark's painter (below). A request's own
+  `bench.json` (a name to the settings it changes) goes before the names in the file.
 
 **Size of the environment**, computed from the wheels' own tables of contents (the Linux environment was not
 installed here: the disk holds 6 GB):
@@ -255,20 +273,23 @@ of 832 x 480's (19,320 of 32,760), so about 35% of its attention, keeps the aspe
 multiples of 16; it is painted small and scaled up, so the score shows what the speed costs in sharpness. A test
 checks that `legacy` and `rcm4` are the request's.
 
-- **`truth.py SIM MOMENT REQUEST`** (`uv run python eval/imagined/truth.py`): for a request made from the simulated
+- **`truth.py SIM MOMENT REQUEST [--frames A:B:STEP]`** (`uv run python eval/imagined/truth.py`): for a request made from the simulated
   walk's scan (`eval/videoscan/town.py`'s walk), what the simulator truly shows from each request camera. The scan is
   carried onto the simulator as `behind.py` carries it (its fit on what the cameras saw; the walk's time at the video's
   0 from the keyframes matched to its pictures), and Blender renders town.py's square from there, its people posed at
   that moment: `truth/NNNN.png`, and `NNNN.valid.png`, 0 where one of the people stands (a scan is made without them,
   so what is painted is the place alone). About 15 s a view on two processor cores at 16 samples.
 - **`score.py REQUEST [RESULTS]`** (numpy and Pillow only, so it runs in the painter's environment): over the frames with
-  a truth and where it is the place, PSNR (all pixels and channels at once) and SSIM (Wang et al.'s 11-tap Gaussian
-  window, sigma 1.5, each channel, averaged over the pixels) of each setting's painted pixels against the truth;
-  the same for the real pixels (`render`: the real-only render's own error, which no painting changes) and for the
-  painted pixels left grey (`grey`: what a painting must beat); `painted_share`; and a contact sheet a setting
-  (truth | real-only render | painting, the painting marked "Imagined"). `score.json` holds them with each run's
-  seconds, steps, size, `peak_gb` and `offload`.
-- **The launcher** for the owner's PC is delivered outside the repository (it holds a real walk): it unpacks
+  a truth and where it is the place, PSNR (all pixels and channels at once), SSIM (Wang et al.'s 11-tap Gaussian
+  window, sigma 1.5, each channel, averaged over the pixels) and, where the `lpips` package is installed (it is no dependency
+  of the product), LPIPS (AlexNet's map, averaged over the pixels) of each setting's painting against the truth, over the
+  pixels no frame saw and over the `whole` place; the same for the real pixels (`render`: the real-only render's own
+  error), for the pixels no frame saw left grey (`grey`) and for the request's fill without a model (`fill`, where it has a
+  `fill.npy`): **the fill is what a painting must beat** (`beats_fill`: more PSNR and, where there is LPIPS, less of it);
+  `painted_share`; and a contact sheet a setting (truth | real-only render | fill | painting, the painting marked
+  "Imagined"). `score.json` holds them with each run's settings, seconds, `peak_gb` and `offload`. `--frames` keeps the
+  scored frames of each painting as JPEG, from which it can be scored again elsewhere.
+- **The first launcher** for the owner's PC was delivered outside the repository (it holds a real walk): it unpacks
   `requests.zip` into `requests\` the first time (each request's `request.json`, `src.npy` and `mask.npy`, and the
   simulated walk's `truth\NNNN.png` and `NNNN.valid.png`: what `--bench` and `score.py` read; 77.5 MB packed, 302 MB
   unpacked), finds the installed app's painter pack and `paint.py`, runs `--fetch` (the rCM weights, once), `--bench` on
@@ -309,6 +330,174 @@ the network off the card at the decode, offload and tiles chosen for a small car
 that ran out of memory before or after its first step painted again offloaded (the same pixels as one never stopped), a
 decode that ran out done again in tiles, and a painting offloaded already failing. `tests/test_eval_imagined.py` scores fictional paintings whose errors are known.
 
+## Repair (`request.Repair`)
+
+A painting so far is asked to fill 60 to 70% of a view blind: every real pixel is kept, right or wrong, no photograph of the place
+is shown, and the sentence names nothing. `request.make(..., repair=Repair(...))` changes that, each part alone, so that
+the benchmark can tell what each is worth. The defaults (`request.PLAIN`) are the painter as it was: a request made with them
+has the same `src.npy`, `mask.npy` and `hits.npy`, byte for byte, as before this section (checked on a scan of the simulated walk).
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `references` | 0 | up to `MOST_REFERENCES` (4) keyframes shown whole beside the clip, `reference_K.jpg` |
+| `anchors` | off | the clip starts and ends on a real photograph |
+| `keep` | `seen` | `trusted`: only the real pixels that something speaks for are kept (`trust.npy`) |
+| `doubtful` | `hole` | what the model sees where a real pixel is not trusted: nothing, or `hint`: the pixel, painted again |
+| `holes` | `grey` | what the model sees where it paints: grey, or `fill`: the fill without a model (`fill.npy`) |
+| `facts` | off | the sentence says what the scan knows of the place |
+| `back`, `rise` | 1.5, 0.75 | the stand, in units behind the phone and over it |
+
+**How VACE takes them** (diffusers 0.43.0 `WanVACEPipeline.preprocess_conditions`, `prepare_video_latents` and `prepare_masks`; the
+paper, [arXiv 2503.07598](https://arxiv.org/abs/2503.07598); ali-vilab/VACE, Apache-2.0).
+
+- *References.* Each is scaled whole into the clip's frame, centred on white, encoded alone and put before the clip as one latent
+  frame with a mask of zeros (keep); those frames are dropped before decoding. So a keyframe is handed over as it is, a
+  portrait one too: scaling it to 832 x 480 here would stretch it. Each adds a latent frame to the clip's 21, so three make
+  a pass 14% longer in tokens (counted in the card's plan, `paint.tokens`). VACE's guide takes at most three pictures for its
+  "Reference Anything".
+- *What is under the mask.* The clip is split in two, `video * (1 - mask)` ("inactive", kept) and `video * mask` ("reactive", to
+  change), each encoded by the VAE, and the network reads both with the mask. So a pixel under the mask is not thrown away: it
+  is read as something to change. Grey is nothing (0 in the network's range); a doubtful pixel or the fill there is a
+  hint. For inpainting VACE itself puts grey there and for control (depth, pose) a picture; a rough picture in colour is
+  between the two, so the benchmark has to say whether it helps.
+- *The mask in time* is taken at one frame of four (nearest): for 81 frames the first latent frame, which holds frame 0 alone,
+  takes frame 1's mask, and the last (frames 77 to 80) frame 79's. A photograph in one frame is therefore told by its pixels in the
+  kept half and by the mask only as far as its neighbours are real too, as in VACE's own first-and-last-frame task.
+
+**References** (`trust.references`). The keyframe that saw the most of what the clip looks at comes first, then the one that saw the
+most of what is left, each count times the share of the picture that is not a mover.
+
+**Anchors** (`imagined/anchors.py`). The first and last views are two keyframes themselves, one from the walk's first tenth and one from
+its last: the outermost whose movers take no more than 5% of the picture above the fewest there (a walk can end on somebody close who
+fills half of the picture). They have the phone's place, look and roll, and the widest crop of the photograph in the clip's shape, nothing of it painted. Over `EASE` = 16 views (1 s; chosen, not
+measured) the camera eases to the stand and its lens, follows the walk, and returns. The clip's times run from the one
+keyframe's to the other's. Such a view has a lens of its own, so `cameras` lists each view's `focal`; `c2w` and `focal` are exact
+for every view, photographs too. The lift places a painted pixel through its own view's lens, and keeps for the training the
+views through the stand's lens alone: `views/cameras.json` has one `K` as before (contract C1 as the training reads it). A
+portrait recording gives a strip of its middle (its width fills 832).
+
+**Trusted pixels** (`imagined/trust.py`). `trust.npy` has three levels:
+
+- *kept* (2): at least `MIN_AGREE` (half) of the other frames that saw the surface show the colour shown, within `NEAR_COLOUR` (48 of
+  255); a surface one frame alone saw has nobody to confirm it;
+- *doubtful* (1): real, but not that;
+- *gone* (0): no frame saw it, or the frame shown has a mover there. Never shown to the model: a walker smeared on a wall would be
+  painted as one.
+
+`mask.npy` stays what no frame saw. A real pixel painted again is the model's in the clip, and the badge counts it; it makes no
+point and nothing is trained on it.
+
+**The sweep** (`eval/imagined/keep.py`, 2026-12-22): the simulated walk with its people, today's stand, 21 of the 81 views, 2.6 million
+real pixels where the truth is the place; two scans of it, with the depth model's cameras as they come and with refined ones.
+What is kept, and its PSNR against the truth:
+
+| Kept | Cameras as they come | Refined cameras |
+| --- | --- | --- |
+| every real pixel (today) | 100%, 13.31 dB | 100%, 14.20 dB |
+| no mover there (the masks as they are) | 96.6%, 13.86 dB | 96.5%, 14.98 dB |
+| no mover within 12 px (at 256 columns) | 87.7%, 14.11 dB | 88.2%, 15.38 dB |
+| seen by 2 frames or more | 85.7%, 13.19 dB | 86.3%, 14.11 dB |
+| seen by 4 or more | 53.5%, 13.29 dB | 57.7%, 14.25 dB |
+| 4 px or more from a silhouette | 58.4%, 13.56 dB | 59.7%, 14.22 dB |
+| half of the others agree within 48 | 59.5%, 15.19 dB | 68.8%, 16.30 dB |
+| **no mover there, and half of the others agree within 48 (the code)** | **58.6%, 15.43 dB** | **67.7%, 16.62 dB** |
+| the same, seen by 4 or more | 35.2%, 16.29 dB | 44.4%, 17.59 dB |
+
+- How many frames saw a surface and how far a pixel is from a silhouette say nothing about how right it is; that the frames agree on its
+  colour does, and the movers' masks do for almost nothing. So the code asks those two alone. Agreement needs a second frame, so a
+  surface one frame saw is doubtful.
+- The curve of the best settings bends twice: at the masks alone, and at masks with agreement. On the refined scan both are as far
+  above the line between its ends (0.149 and 0.146 of its height), on the other the first is (0.10 and 0.03). The second is
+  taken: what is kept wrong the painter cannot put right, what is given up it can still be shown.
+- What is left is not in these rules: 16.6 dB is still a wrong pixel on average, by the cameras, the mesh and the light.
+- The simulator's people are boxes, which the person model does not see: the masks here are the free-space test's alone, so more of
+  a walker is left than on a real walk. The man ahead stands in both photographs of the clip with anchors for the same reason.
+
+**The fill without a model** (`imagined/fill.py`): the sky's colour above the horizon, the median of what the keyframes see there past
+the mesh (of its higher half: the mesh lacks far roofs too), and below it the nearest kept colour from below it (push-pull,
+Gortler et al. 1996). In a room (`capture.json` `sky` 0), or where the keyframes saw no sky (under 2% of their pixels), the nearest
+colour everywhere. It is what a painting must beat, and what `holes: fill` starts from. On
+the pixels no frame saw of the first benchmark's request (above) it scores 15.66 dB and LPIPS 0.653, where the first version of
+it, request 82's, had 14.21 and 0.657 and the best painting 10.69 dB (legacy) and 0.674 (rcm4): the sky is the same, the ground is
+spread by the paper's weights. So the bar is higher than request 82's. Made from the trusted pixels alone it is closer than made from
+every real one (refined scan, today's stand: 16.07 against 15.88 dB).
+
+**The sentence** (`imagined/facts.py`): "The same place outdoors with a bench and a truck, continuing naturally ...": indoors or outdoors
+from the scan's `sky` (none is a room, as the importer files it), and the things the person model listed in
+`track/objects.json` that stand in a place (24 of COCO's classes: vehicles, street and house furniture), were seen three times
+or more and did not move. Never a person, an animal or what a person carries, and nothing that was not found.
+
+**The stand** (`eval/imagined/stand.py`, 2026-12-23, the same walk; 24 stands, 5 views of each at 416 x 240, the truth rendered from every
+one): how much of the picture some frame saw, how right that is, and how right the trusted pixels are.
+
+| back x rise (units) | cameras as they come: seen (first view) | dB of it | dB, trusted | refined cameras: seen (first view) | dB of it | dB, trusted |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1.5 x 0.75, today | 30% (10%) | 13.53 | 15.37 | 31% (11%) | 14.32 | 16.42 |
+| 1 x 0.75 | 34% (14%) | 13.80 | 15.74 | 34% (15%) | 14.72 | 17.17 |
+| 1 x 0.5 | 35% (12%) | 13.62 | 15.88 | 35% (13%) | 14.54 | 17.30 |
+| 0.75 x 0.5 | 36% (15%) | 14.04 | 16.26 | 36% (16%) | 14.79 | 17.52 |
+| 0.5 x 0.75 | 37% (22%) | 14.20 | 16.20 | 38% (22%) | 15.24 | 17.65 |
+| **0.5 x 0.5** | 38% (19%) | 14.35 | 16.59 | 39% (20%) | 15.28 | 17.80 |
+| 0.5 x 0.25 | 38% (16%) | 14.33 | 16.89 | 40% (17%) | 14.96 | 17.79 |
+| 0.25 x 0.5 | 40% (26%) | 14.45 | 16.55 | 41% (26%) | 15.51 | 17.85 |
+| 0.25 x 0.25 | 40% (22%) | 14.57 | 17.03 | 42% (23%) | 15.38 | 18.06 |
+| 0.25 x 0.1 | 41% (18%) | 14.53 | 17.36 | 42% (20%) | 15.21 | 18.26 |
+
+There is no sharp bend: nearer is better on almost everything, all the way in. Half a unit behind and half over the phone (2 m and 2 m
+on this square) has about 80% of what the nearest stands gain in PSNR, and twice today's share of the clip's first view; lower stands see
+less of the first view, nearer ones stand in the back of whoever held the phone (1 m at 0.25). So `bench.py`'s nearer stand
+(`NEAR`) is 0.5 x 0.5, and it is the recommendation for the viewer's Live stand, which this does not change (1.5 x 0.75,
+`meshStand.ts`). The stand alone does not make a view real: from the nearest, about 60% of it is still what no frame saw.
+
+### The repair benchmark
+
+**The matrix** (`eval/imagined/bench.py`), one change at a time from `today`, each with rCM in 4 steps at 832 x 480:
+
+| Setting | Clip | Changes |
+| --- | --- | --- |
+| `today` | the stand | nothing: the painter as it was |
+| `references` | the stand | three keyframes shown whole |
+| `keep-hint` | the stand | trusted pixels kept, doubtful ones shown and painted again |
+| `keep-hole` | the stand | trusted pixels kept, doubtful ones not shown |
+| `prompt` | the stand | the sentence from facts |
+| `backdrop` | the stand | the holes start from the fill |
+| `anchors` | leaves from and returns to a photograph | the anchors alone |
+| `near` | a nearer stand (`NEAR`) | the stand alone |
+| `all` | nearer, with anchors | all of them, doubtful pixels as hints |
+
+```
+uv run python eval/imagined/bench.py MOMENT OUT --sim SIM     # the simulated walk: requests, truth of every 4th view, OUT/requests.zip
+uv run python eval/imagined/bench.py MOMENT OUT               # a real walk: requests alone
+```
+
+makes the four clips as requests with every layer in them, a `bench.json` in each (what each setting sets) and `plan.json` (the order).
+A setting is scored on its own clip's truth, against its own clip's fill: clips look at different places, so numbers of
+different clips are compared by what they gain over their fill.
+
+**The launcher** (outside the repository; `REPAIR-BENCH.cmd`, PowerShell 5.1) is `repair.py` with copies of `services/painter/paint.py`
+and `eval/imagined/score.py` beside `requests.zip`. It finds the installed app by its uninstall entry and the painter pack and the
+models in the app's data folder, reads them, and writes only into its own folder (the prompts it reads are kept there, too;
+nothing is downloaded). It paints in the order `today, all, references, keep-hint, anchors, near, backdrop, keep-hole,
+prompt` and leaves out what would end past its time (`-Minutes`, 40 as delivered): a run took 162 s on the RTX 5070 on 2026-12-11, so the nine are
+about 25 to 28 minutes with the scoring, estimated. Where a `real.zip` (the same clips of a real walk) lies beside it, the two
+settings that gained the most PSNR are painted on that too, in the same time: six minutes are kept back for them, so with 30 one or two of the last
+settings would be left out. `-Minutes 0` paints nothing and scores and packs what a stopped run left. A run that is there is not painted again.
+`SEND-BACK.zip` has the scores, the sheets, the log and every scored frame, from which LPIPS is added:
+`score.py REQUEST RESULTS` where `lpips` is installed.
+
+**The bar** (the refined scan of the simulated walk, 21 views a clip, `score.py` without paintings):
+
+| Clip | no frame saw | the fill: PSNR | LPIPS | left grey: PSNR | LPIPS | the real pixels: PSNR |
+| --- | --- | --- | --- | --- | --- | --- |
+| stand | 68% | **16.07** | **0.626** | 11.67 | 0.713 | 14.20 |
+| anchored | 57% | **15.90** | **0.622** | 11.80 | 0.708 | 15.21 |
+| near | 61% | **15.21** | **0.626** | 11.68 | 0.709 | 14.69 |
+| all | 51% | **15.14** | **0.618** | 11.84 | 0.700 | 15.50 |
+
+**The gate:** on what no frame saw, a setting has more PSNR and less LPIPS than its clip's fill without a model. Then
+`job.BY_ITSELF` can be true with that setting. Not run: this needs the card. What ran here is the launcher's Python on the tiny
+model (all nine settings, a stop and a second start, and a stand-in for the real walk); its PowerShell and `.cmd` have not run.
+
 ## One card, and a video that is dropped
 
 The painter needs about 8.2 GB at the default 832 x 480, offloaded (derived, `needs`; it peaked at 12.5 GB whole on the
@@ -340,7 +529,7 @@ with the default, a few, not measured).
 encoding, each step, the decoding, the end). Where it has not changed (its time and size, `job.heartbeat`) for `STALL_S` =
 600 s, the painter is ended as on a drop (terminated, killed after 10 s), the depth models are started again, the job ends
 `failed` with "The painter made no progress for 10 minutes and was stopped; the world is trained without what it would have
-painted", the log's line says so (`error`), and the moment's training runs next without painted views. The limit is about six
+painted", the log's line says so (`error`), and the moment's training runs next. The limit is about six
 and a half times the longest silent phase measured on the RTX 5070 (reading the prompt, 92.4 s; loading the painter 72.4 s,
 decoding 66.2 s, a step of the old settings 29.1 s), for a slower card or disk, an interpreter that imports torch before its
 first line, and a decode tried again in tiles after running out of memory. A painter that hangs holds the card, and every job
@@ -388,7 +577,7 @@ A painted pixel (mask true) becomes a point, in the colour the model gave it:
 
 Points are merged per voxel of the mesh (`scene.json` `mesh.voxel_m`): one point a voxel, at the mean of the places its
 pixels stand for, in the mean of their colours. They are at most `MOST_POINTS` (650,000), the voxel growing until they fit,
-because they join the training's starting cloud: a video scan's real starting cloud is at most 1.2 M depth points and
+because they join the training's starting cloud where it learns from painted views: a video scan's real starting cloud is at most 1.2 M depth points and
 150,000 on the sky, and it trains at most 2 M splats (`VIDEO_MAX_SPLATS`).
 
 Into the moment, `imagined/`:
@@ -402,7 +591,11 @@ Into the moment, `imagined/`:
 | `views/cameras.json` | the request's `cameras` (C1: `size`, `K`, `c2w` per frame, `t`, `convention`), in the frame of `mesh/scene.glb` |
 | `imagined.json` | `made`, `model`, `sampler`, `steps`, `seconds`, `real_share`, `painted_share`, `points`, `pixels` (how many painted pixels the points stand for), `voxel_m` (the one used), `layout` (the words above), `views` (how many were kept), `lifted` (`frames`, `skipped`, `pixels`, `reach_m`; `stopped` or `error` where it ended early; `not` and why where it did not run), `preempted` if it was stopped before |
 
-The views are what the training learns the painted pixels from ([splat.md](splat.md#painted-views-in-the-training-set)).
+A real pixel that a repair had painted again is in neither: it makes no point, its mask is 0, and nothing learns from it. The
+views of a clip with anchors that have a lens of their own are not kept (`lift.stand_views`).
+
+The views are what the training learns the painted pixels from where `TRAIN_ON_IMAGINED` is on (off as shipped;
+[splat.md](splat.md#painted-views-in-the-training-set)).
 One clip's views are about 4 to 8 MB, not measured on painted frames: 3.5 MB of pictures (44 KB each) for a real walk's 57
 keyframes cropped to 16:9, scaled to 832 x 480 and written 81 times at `-q:v 2`, and 7.1 MB (88 KB each) for the real walk's
 own request frames (the mesh drawn from the Live stand, grey where nothing real is), with 0.3 to 0.7 MB of masks (3.8 to
@@ -434,15 +627,24 @@ with the other derived files, and importing the same capture again keeps `imagin
   not installed; it was run once here in a CPU environment of the same locked versions): the files left, real pixels
   exact where the mask is false, the badge, the steps told, the prompt kept and read once, an error left for a person,
   nothing downloaded.
+- `tests/test_painter.py` too: what `compose` shows the model under the mask for each kind of repair, and a painting with two
+  references of other shapes than the clip, doubtful pixels as hints and the fill in its holes: the trusted pixels exact, the
+  doubtful ones the model's, the badge's share, the request's own `bench.json`.
 - `tests/test_imagined_request.py` on a box room (`tests/imagined_room.py`): the stand's offsets, read from the viewer's
-  source, the even spread, the mask exactly where no frame sees, hits NaN off the mesh.
+  source, the even spread, the mask exactly where no frame sees, hits NaN off the mesh; each part of a repair: the photographs at
+  the clip's ends whole and at the phone's own place and lens, every mesh point on its own pixel through them, a nearer stand,
+  what two frames agree on, no sky in a room, the references and a crowded keyframe left behind.
+- `tests/test_imagined_repair.py`: the fill, the horizon and the sky, the levels of trust, the lens a photograph fills, the ends of a
+  clip, the sentence, on numbers made by hand.
+- `tests/test_imagined_score.py`: a painting against the fill on PSNR and on LPIPS (a stand-in for it), and scored again from
+  the frames kept of it.
 - `tests/test_imagined_lift.py`: voxel merging, colours, the files, a second painting, no points, the moment
   endpoint's `imagined`; the views kept (pictures, masks in Brush's polarity, cameras) and none without cameras; the
   lift with a stand-in metric model that answers the box room's true depth, with a ceiling, at an unknown scale and at a
   finer size: the lifted points on the ceiling, joined to the mesh's points, none for the sky, past the reach or from a
   frame that meets too little of the mesh, a drop or a model that stops ending it with the painting kept, and the
-  points merged coarser past `MOST_POINTS`; cameras in another convention than `"opencv"` keep the views and lift nothing.
-- `tests/test_imagined_job.py`: queued only with the pack and a GPU, `Depth.close` and `start` around it, a drop ending a
+  points merged coarser past `MOST_POINTS`; the views near a photograph left out, a real pixel painted again making no point; cameras in another convention than `"opencv"` keep the views and lift nothing.
+- `tests/test_imagined_job.py`: not queued as shipped; with `BY_ITSELF` on, queued only with the pack and a GPU, `Depth.close` and `start` around it, a drop ending a
   sleeping stand-in painter and the job queued again behind the scan, a failing painter, the step messages and
   `GET /jobs?kind=&moment=`, the job's result (sampler, steps, peak memory, seconds, views); a stand-in painter that stops
   writing `progress.txt` ended at the stall limit (the card back, the process gone, the line `failed` with its reason), and a

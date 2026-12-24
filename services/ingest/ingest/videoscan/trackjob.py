@@ -7,6 +7,9 @@ capture). It runs behind every scan waiting, and before any painting: the painte
 job, which is queued again behind that scan, and the frames written are kept; the next run goes on from them if it
 runs at the same rate (``track.read_partial``), else starts over.
 
+Where the scan's cameras were put right by what its pictures share (``bundle``), the frames between its keyframes are too, by the same
+request to the same models; an older pack that cannot answer it makes the track without (``track.build``).
+
 When the frames are made and the person model runs, the job goes on to the things in them (``objects``: ``track/objects.json``,
 listed in the index, and each frame's ``.id8``, which thing each pixel shows, ``ids``): the people, cars and the like, each with a
 place, a size and a heading in every frame. They are one more
@@ -94,11 +97,11 @@ def ready(depth: Depth, stopped: Callable[[], bool]) -> dict[str, Any]:
 
 
 def forget(vault: Vault, moment: Path) -> None:
-    """The moment's ``scene.json`` without a ``track`` entry: while the track is made again it is not one the viewer
-    can use."""
+    """The moment's ``scene.json`` without a ``track`` entry, nor the ``replay`` made of it (``splat.replay``): while the track is
+    made again it is not one the viewer can use."""
     with vault.lock:
         scene = read_json(moment / "scene.json")
-        if scene.pop("track", None) is not None:
+        if [scene.pop(key, None) for key in ("track", "replay")] != [None, None]:
             vault.write_json(moment / "scene.json", scene)
 
 
@@ -154,7 +157,7 @@ def make(vault: Vault, depth: Depth | None, day: str, moment_id: str, step: Step
             made = track.build(
                 moment / "capture", video, moment / FOLDER, see=models_in_use.video, fps=fps, say=log.info,
                 step=lambda _name, done, total: step(TRACKING, done, total), stopped=stopped,
-                find_people=models_in_use.people,
+                find_people=models_in_use.people, refine=getattr(models_in_use, "refine", None),
             )  # fmt: skip
             things = place_things(moment, video, models_in_use, step, stopped)
         except track.Stopped:

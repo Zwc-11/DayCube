@@ -1,7 +1,7 @@
 """What the simulator truly shows from each camera of an imagine request made from the simulated walk's scan: the
 answer key of the painting benchmark (docs/imagined-server.md, "The benchmark").
 
-    uv run python eval/imagined/truth.py SIM MOMENT REQUEST [--samples N] [--frames A:B]
+    uv run python eval/imagined/truth.py SIM MOMENT REQUEST [--samples N] [--frames A:B:STEP] [--empty]
 
 SIM is ``eval/videoscan/town.py``'s output (``poses.json``, ``phone/``), MOMENT the scan of its walk (``mesh/``,
 ``capture/``), REQUEST the imagine request made from that scan (``ingest.imagined.request``: ``request.json`` with its
@@ -10,14 +10,16 @@ what the cameras saw, ``behind.fit_seen``), each request camera is carried back 
 ``town.py``'s square from there, its people posed at that moment of the walk. Writes ``REQUEST/truth/``:
 
 - ``cameras.json``: the fit (``scale``, ``turn``, ``shift``: simulator to scan, as ``tum.align``), ``offset_s`` (the
-  walk's time at the video's 0, from the keyframes matched to the walk's pictures), and each camera in the simulator's
-  world (``position``; ``rotation``, OpenCV axes as columns), with the lens (``size``, ``hfov``);
+  walk's time at the video's 0, from the keyframes matched to the walk's pictures), the pictures' ``size``, and each camera
+  in the simulator's world (``position``; ``rotation``, OpenCV axes as columns) with its lens (``hfov``);
 - ``NNNN.png``: the picture (sRGB) and ``NNNN.valid.png``: 255 where the truth is the place, 0 where one of the walk's
   people stands. A scan is made without its people (their pixels are masked), so what is painted is the place alone.
 
 The rendering runs in Blender's own environment, started from here (``--render TRUTH``, with ``town.py``'s
 dependencies: Blender as a Python module, OpenEXR). At 16 samples a view of 832 x 480 takes about 13 s on two processor
-cores (``town.py``), so the 81 views of a request about 18 minutes; a view whose picture exists is not rendered again.
+cores (``town.py``), so the 81 views of a request about 18 minutes and every fourth (``--frames ::4``) about 5; a view whose
+picture exists is not rendered again. ``--empty`` is for a scan of the square without its people and parked cars (``town.py
+--empty``, ``fixtures/video-walk``): SIM is the same, since both walks have the same cameras.
 """
 
 from __future__ import annotations
@@ -62,13 +64,14 @@ def carry(cameras: dict[str, Any], fit: tuple[float, np.ndarray, np.ndarray], of
     """``cameras.json``: the request's cameras (``request.json`` ``cameras``) in the simulator's world."""
     s, R, t = fit
     width, height = cameras["size"]
+    lenses = cameras.get("focal", [cameras["K"][0][0]] * len(cameras["t"]))  # a view's own, near a photograph
     views = []
-    for c2w, time_s in zip(np.array(cameras["c2w"]), cameras["t"], strict=True):
-        position = R.T @ (c2w[:3, 3] - t) / s
-        views.append({"t": time_s + offset_s, "position": position.tolist(), "rotation": (R.T @ c2w[:3, :3]).tolist()})
-    hfov = 2 * math.atan(width / 2 / cameras["K"][0][0])
+    for c2w, time_s, focal in zip(np.array(cameras["c2w"]), cameras["t"], lenses, strict=True):
+        position, rotation = R.T @ (c2w[:3, 3] - t) / s, R.T @ c2w[:3, :3]
+        views.append({"t": time_s + offset_s, "position": position.tolist(), "rotation": rotation.tolist(),
+                      "hfov": 2 * math.atan(width / 2 / focal)})  # fmt: skip
     fitted = {"scale": float(s), "turn": R.tolist(), "shift": t.tolist()}
-    return {"fit": fitted, "offset_s": offset_s, "size": [width, height], "hfov": hfov, "views": views}
+    return {"fit": fitted, "offset_s": offset_s, "size": [width, height], "views": views}
 
 
 def convert(exr: Path) -> None:
@@ -94,8 +97,8 @@ def convert(exr: Path) -> None:
     exr.unlink()
 
 
-def render(truth: Path, samples: int, frames: str | None) -> None:
-    """Blender's side: ``town.py``'s square from each camera of ``truth/cameras.json``."""
+def render(truth: Path, samples: int, frames: str | None, empty: bool = False) -> None:
+    """Blender's side: ``town.py``'s square, or the ``empty`` one, from each camera of ``truth/cameras.json``."""
     sys.path.insert(0, str(VIDEOSCAN))
     import bpy
     import town
@@ -104,21 +107,21 @@ def render(truth: Path, samples: int, frames: str | None) -> None:
     meta = json.loads((truth / "cameras.json").read_text())
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
-    figures = town.build_scene(True)
-    assert figures is not None
-    for _, boxes in figures.bodies:
+    figures = town.build_scene(not empty)
+    for _, boxes in figures.bodies if figures else ():
         for part in boxes:
             part.pass_index = WALKER_INDEX
     town.film(scene, samples)
     bpy.context.view_layer.use_pass_object_index = True
     scene.render.resolution_x, scene.render.resolution_y = meta["size"]
-    scene.camera.data.lens = 18.0 / math.tan(meta["hfov"] / 2)  # on town.py's 36 mm sensor, fitted horizontally
     for k in town.frame_slice(frames, len(meta["views"])):
         target = truth / f"{k:04d}"
         if target.with_suffix(".png").exists():
             continue
         view = meta["views"][k]
-        figures.pose(view["t"])
+        if figures:
+            figures.pose(view["t"])
+        scene.camera.data.lens = 18.0 / math.tan(view["hfov"] / 2)  # on town.py's 36 mm sensor, fitted horizontally
         axes, eye = np.array(view["rotation"]), view["position"]
         right, up, back = (
             axes[:, 0],
@@ -133,15 +136,23 @@ def render(truth: Path, samples: int, frames: str | None) -> None:
         print(f"truth {k} of {len(meta['views'])}", flush=True)
 
 
+def blender(truth: Path, samples: int = SAMPLES, frames: str | None = None, empty: bool = False) -> None:
+    """Render ``truth/cameras.json`` in Blender's own environment."""
+    more = ["--samples", str(samples)] + ([f"--frames={frames}"] if frames else [])
+    more += ["--empty"] if empty else []
+    subprocess.run([*BLENDER, str(Path(__file__).resolve()), "--render", str(truth), *more], check=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("paths", nargs="*", type=Path, help="SIM MOMENT REQUEST")
     parser.add_argument("--render", type=Path, metavar="TRUTH", help="Blender's side: render TRUTH/cameras.json")
     parser.add_argument("--samples", type=int, default=SAMPLES, help="path tracer samples a pixel")
-    parser.add_argument("--frames", help="A:B, a slice of the views")
+    parser.add_argument("--frames", help="A:B or A:B:STEP, a slice of the views")
+    parser.add_argument("--empty", action="store_true", help="the square without its people and parked cars")
     args = parser.parse_args()
     if args.render:
-        render(args.render, args.samples, args.frames)
+        render(args.render, args.samples, args.frames, args.empty)
         return
     if len(args.paths) != 3:
         parser.error("give SIM MOMENT REQUEST")
@@ -152,8 +163,7 @@ def main() -> None:
     cameras = json.loads((request / "request.json").read_text())["cameras"]
     (truth / "cameras.json").write_text(json.dumps(carry(cameras, fit, offset_s)))
     print(f"fit: scale {fit[0]:.3f}, walk time at video 0: {offset_s:+.2f} s", flush=True)
-    more = ["--samples", str(args.samples)] + (["--frames", args.frames] if args.frames else [])
-    subprocess.run([*BLENDER, str(Path(__file__).resolve()), "--render", str(truth), *more], check=True)
+    blender(truth, args.samples, args.frames, args.empty)
 
 
 if __name__ == "__main__":

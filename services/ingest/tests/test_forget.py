@@ -5,16 +5,20 @@ bring it back."""
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 from conftest import CAPTURE_DAY, DAY, capture_session
 from fastapi.testclient import TestClient
-from ingest.api import create_app
+from ingest import forget, holds
+from ingest.api import create_app, videos
+from ingest.api.jobs import Jobs
 from ingest.config import Settings
 from ingest.forget import _cut_csv, _cut_zip
 from ingest.notes import Notes
@@ -102,6 +106,174 @@ def test_a_recording_in_the_span_goes_whole_and_the_day_stays_valid(vault: Vault
     for place in json.loads((folder / "day.json").read_text(encoding="utf-8"))["places"]:
         a, b = instant(place["t0"]), instant(place["t1"])
         assert not (span[0] <= a < span[1] or span[0] < b <= span[1]) or (a < span[0] and b > span[1])
+
+
+class Held:
+    """Files that a program has open, as Windows has them: they cannot be removed, nor the folders they are in, until they are ``let_go``."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *paths: Path) -> None:
+        self.paths, unlink = set(paths), Path.unlink
+        self.tries = 0
+
+        def held(path: Path, missing_ok: bool = False) -> None:
+            if path in self.paths:
+                self.tries += 1
+                raise PermissionError(13, "[WinError 32] the file is being used by another process", str(path))
+            unlink(path, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", held)
+
+    def let_go(self) -> None:
+        self.paths.clear()
+
+
+RECORDING = ("12:30:00", "12:41:00")  # the span that mo_001 is in
+
+
+@pytest.mark.parametrize("name", ["replay/new/matte/000001.png", "track/f000007.jpg", "video.mp4"])
+def test_a_file_that_is_held_open_is_said_and_the_next_deletion_takes_it(
+    vault: Vault, api: TestClient, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    moment = vault.day_path(DAY) / "moments" / "mo_001"
+    for file in ("replay/new/matte/000001.png", "track/f000007.jpg", "track/z.jpg", "video.mp4", "zz.bin"):
+        (moment / file).parent.mkdir(parents=True, exist_ok=True)
+        (moment / file).write_bytes(b"x")
+    monkeypatch.setattr(forget, "HELD_S", 0.6)
+    held = Held(monkeypatch, moment / name)
+    first = delete(api, DAY, *RECORDING).json()
+    assert first["left"] == [f"{DAY}/moments/mo_001/{name}"] and first["removed"]["recordings"] == 0 and held.tries > 2
+    assert sorted(p.relative_to(moment).as_posix() for p in moment.rglob("*") if p.is_file()) == sorted(
+        [forget.MARK, name]
+    )
+    assert (
+        api.get(f"/day/{DAY}").status_code == 200 and Vault(vault.root).validate(DAY)["valid"]
+    )  # the day does not have it
+    assert api.get(f"/day/{DAY}/deletions").json()[-1]["left"] == first["left"]
+    assert forget.finish(vault) == first["left"]
+    held.let_go()
+    again = delete(api, CAPTURE_DAY, "03:00:00", "03:01:00").json()  # any deletion takes it
+    assert again["removed"]["recordings"] == 1 and "left" not in again and not moment.exists()
+
+
+def test_a_folder_that_does_not_go_at_the_last_is_still_found(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    moment, rmdir = vault.day_path(DAY) / "moments" / "mo_001", Path.rmdir
+    outside = vault.root.parent / "elsewhere"
+    outside.mkdir()
+    (outside / "kept.txt").write_text("x")
+    (moment / "link").symlink_to(outside)
+    monkeypatch.setattr(forget, "HELD_S", 0.3)
+    with monkeypatch.context() as open_in_explorer:
+
+        def held(path: Path) -> None:
+            if path == moment:
+                raise PermissionError(13, "[WinError 32]", str(path))
+            rmdir(path)
+
+        open_in_explorer.setattr(Path, "rmdir", held)
+        left = forget.forget(vault, DAY, tuple(instant(f"{DAY}T{t}-04:00") for t in RECORDING))["left"]
+    assert left == [f"{DAY}/moments/mo_001"] and [p.name for p in moment.iterdir()] == [forget.MARK]
+    assert forget.finish(vault) == [] and not moment.exists() and (outside / "kept.txt").is_file()
+
+
+def test_a_file_that_is_let_go_soon_is_waited_for(
+    vault: Vault, api: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    moment = vault.day_path(DAY) / "moments" / "mo_001"
+    spoken = vault.root / "derived" / "speech" / DAY / "mo_001" / "words.json"
+    spoken.parent.mkdir(parents=True)
+    spoken.write_bytes(b"x")
+    held = Held(monkeypatch, moment / "scene.json", spoken)
+    threading.Timer(0.7, held.let_go).start()
+    done = delete(api, DAY, *RECORDING).json()
+    assert (
+        done["removed"]["recordings"] == 1 and "left" not in done and not moment.exists() and not spoken.parent.exists()
+    )
+
+
+def test_what_was_left_goes_when_the_api_starts(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    spoken = vault.root / "derived" / "speech" / DAY / "mo_001" / "words.json"
+    spoken.parent.mkdir(parents=True)
+    spoken.write_bytes(b"x")
+    monkeypatch.setattr(forget, "HELD_S", 0.3)
+    held = Held(monkeypatch, spoken)
+    done = forget.forget(vault, DAY, tuple(instant(f"{DAY}T{t}-04:00") for t in RECORDING))
+    assert done["left"] == [spoken.relative_to(vault.root).as_posix()] and done["removed"]["recordings"] == 1
+    held.let_go()
+    with TestClient(create_app(Settings(vault_root=vault.root, vector_search=False, _env_file=None))):
+        deadline = time.monotonic() + 5
+        while spoken.parent.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    assert not spoken.parent.exists()
+
+
+def test_a_folder_that_an_old_deletion_left_goes_with_the_next_one_and_one_being_imported_does_not(
+    vault: Vault, api: TestClient
+) -> None:
+    moments = vault.day_path(DAY) / "moments"
+    for name in ("mo_scan_left", "mo_scan_coming"):
+        (moments / name / "track").mkdir(parents=True)
+        (moments / name / "track" / "f000000.jpg").write_bytes(b"x")
+    long_ago = time.time() - 2 * forget.ABANDONED_S
+    for path in [*(moments / "mo_scan_left").rglob("*"), moments / "mo_scan_left"]:
+        os.utime(path, (long_ago, long_ago))
+    delete(api, DAY, "03:00:00", "03:01:00")
+    assert not (moments / "mo_scan_left").exists() and (moments / "mo_scan_coming/track/f000000.jpg").is_file()
+
+
+def writing(moment: Path, begun: threading.Event) -> Callable:
+    """A job's work that writes a file in ``moment`` every 10 ms until it is told to stop, making its folder again as a careless one would."""
+
+    def work(step: object, stopped: Callable[[], bool], preempted: int) -> dict:
+        for n in range(10**6):
+            (moment / "track").mkdir(parents=True, exist_ok=True)
+            (moment / "track" / f"f{n:06d}.jpg").write_bytes(b"x")
+            begun.set()
+            if stopped():
+                raise videos.Preempted
+            time.sleep(0.01)
+        return {}
+
+    return work
+
+
+def test_a_job_that_writes_in_the_recording_is_stopped_first_and_none_begins_after(
+    vault: Vault, api: TestClient
+) -> None:
+    moment, jobs, begun = vault.day_path(DAY) / "moments" / "mo_001", Jobs(), threading.Event()
+    work = videos.in_moment(vault, DAY, "mo_001", writing(moment, begun))
+    running = jobs.admit_track(DAY, "mo_001", work)
+    waiting = jobs.admit_splat(DAY, "mo_001", work)
+    assert begun.wait(5)
+    done = delete(api, DAY, *RECORDING).json()
+    assert done["removed"]["recordings"] == 1 and "left" not in done
+    deadline = time.monotonic() + 5
+    while any(jobs.get(j)["status"] != "failed" for j in (running, waiting)) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert [(jobs.get(j)["status"], jobs.get(j)["message"]) for j in (running, waiting)] == [
+        ("failed", holds.DELETED)
+    ] * 2
+    assert not moment.exists()
+
+
+def test_a_job_that_does_not_stop_keeps_the_recording_findable(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    moment, over = vault.day_path(DAY) / "moments" / "mo_001", threading.Event()
+    span = tuple(instant(f"{DAY}T{t}-04:00") for t in RECORDING)
+    monkeypatch.setattr(forget.holds, "STOP_S", 0.2)
+    inside = threading.Event()
+
+    def stubborn() -> None:
+        with holds.working(moment):
+            inside.set()
+            over.wait(10)
+
+    thread = threading.Thread(target=stubborn)
+    thread.start()
+    assert inside.wait(5)
+    first = forget.forget(vault, DAY, span)
+    assert first["left"] == [f"{DAY}/moments/mo_001"] and [p.name for p in moment.iterdir()] == [forget.MARK]
+    over.set()
+    thread.join()
+    assert forget.forget(vault, DAY, span)["removed"]["recordings"] == 1 and not moment.exists()
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="FFmpeg is not installed")

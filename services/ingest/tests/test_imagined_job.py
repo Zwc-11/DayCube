@@ -1,5 +1,5 @@
-"""The painting as a job (``ingest.imagined.job``, ``api.jobs``): queued after a video scan where the painter and a GPU
-are, behind every scan waiting, the card handed over and handed back whichever way it ends, and a dropped video
+"""The painting as a job (``ingest.imagined.job``, ``api.jobs``): not queued by a scan as shipped; where ``BY_ITSELF`` is on,
+queued after a video scan where the painter and a GPU are, behind every scan waiting, the card handed over and handed back whichever way it ends, and a dropped video
 stopping it. The model is replaced by a stand-in ``paint.py`` that sleeps, fails or fills the mask with one colour; the
 depth models by a ``Depth`` that says what was done to it. No model runs here."""
 
@@ -141,11 +141,21 @@ def lines(vault: Vault) -> list[dict]:
     return read_lines(vault.root / job.LOG)
 
 
+def test_no_scan_is_painted_by_itself_until_a_painting_beats_the_fill_without_a_model(
+    files: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    here = tmp_path / "python"
+    here.write_text("")
+    monkeypatch.setenv("DAYCUBE_PAINTER_PYTHON", str(here))
+    assert job.BY_ITSELF is False and not job.wanted(SimpleNamespace(status=lambda: GPU), files)  # type: ignore[arg-type]
+
+
 def test_a_scan_is_painted_only_where_the_pack_is_installed_and_the_models_run_on_a_gpu(
     files: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     here = tmp_path / "python"
     here.write_text("")
+    monkeypatch.setattr(job, "BY_ITSELF", True)
     monkeypatch.setenv("DAYCUBE_PAINTER_PYTHON", str(here))
     assert job.painter_python() == here
     assert job.wanted(SimpleNamespace(status=lambda: GPU), files)  # type: ignore[arg-type]
@@ -493,6 +503,7 @@ def test_a_scan_that_is_done_queues_its_painting_and_the_job_is_found_by_moment(
 ) -> None:
     here = tmp_path / "python"
     here.write_text("")
+    monkeypatch.setattr(job, "BY_ITSELF", True)
     monkeypatch.setenv("DAYCUBE_PAINTER_PYTHON", str(here))
     assert client.get("/jobs", params={"kind": "imagine", "moment": MOMENT}).json() is None  # none yet
     assert finished(client, drop(client, auth))["status"] == "complete"
@@ -518,20 +529,24 @@ def test_a_scan_that_is_done_queues_its_painting_and_the_job_is_found_by_moment(
 
 
 @pytest.mark.parametrize(
-    ("installed", "status"), [(False, GPU), (True, CPU), (True, OFF)], ids=["no pack", "cpu", "no models"]
+    ("by_itself", "installed", "status"),
+    [(False, True, GPU), (True, False, GPU), (True, True, CPU), (True, True, OFF)],
+    ids=["as shipped", "no pack", "cpu", "no models"],
 )
-def test_a_scan_is_not_followed_by_a_painting_without_the_pack_or_a_gpu(
+def test_a_scan_is_not_followed_by_a_painting_as_shipped_nor_without_the_pack_or_a_gpu(
     client: TestClient,
     auth: dict[str, str],
     api: list[tuple],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     events: list[str],
+    by_itself: bool,
     installed: bool,
     status: dict,
 ) -> None:
     here = tmp_path / "python"
     here.write_text("")
+    monkeypatch.setattr(job, "BY_ITSELF", by_itself)
     monkeypatch.setenv("DAYCUBE_PAINTER_PYTHON", str(here if installed else tmp_path / "nowhere"))
     client.app.state.depth = Card(events, status)  # type: ignore[attr-defined]
     assert finished(client, drop(client, auth))["status"] == "complete"

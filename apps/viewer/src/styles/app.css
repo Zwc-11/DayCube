@@ -3730,6 +3730,12 @@ button.np-link:hover {
   background: var(--overlay);
 }
 
+/* In the scan's dialog the view's controls fill its top row, and would lie over the switches in the corner: the corner is under them. */
+.viewer .splat__corner,
+.viewer .imagined {
+  top: 60px;
+}
+
 /* A visit's scan on the day's stage (components/diorama/ScanStage.tsx). */
 .splat__gpu {
   padding: 3px 8px;

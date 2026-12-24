@@ -32,15 +32,22 @@ the instance's mask, a bit a pixel (``numpy.packbits`` along the width), and ``i
 ``PEOPLE_SCORE``, any other class from ``OBJECT_SCORE``. ``masks`` is the union of the instances of class ``person``, as it was before
 instances were listed (``ingest.videoscan.objects`` places the instances in the world).
 
+A fourth, ``refine <name>``, puts the cameras of a scan right (``videoscan/bundle.py``, which is loaded from its file): the pictures in
+``<name>.npy`` and, in ``<name>.scene.npz``, the ``c2w``, ``K`` and ``depth`` that the scan has for them and, where it knows, the
+``people`` in them, and which cameras are to stay ``still`` (a window of the track's two keyframes). It writes what ``bundle.refine`` answers into ``<name>.npz``. Its models, ALIKED's keypoints and LightGlue's
+matches (``MATCHING``), are loaded by the first such request, from the disk only: where they are missing, or an older pack has no
+kornia, the request is answered with ``error`` and the scan keeps the cameras it has.
+
 ``--serve`` asks Hugging Face for nothing when both of its models are in the local cache (``cached``): it sets
 ``HF_HUB_OFFLINE=1`` before the package is imported, since a load that is not offline makes a request to the hub each
 time, with the models on disk, and waits on it. Where a model is missing (the first use) it goes online as it did, and a
 load that fails offline is made again online. ``HF_HUB_OFFLINE`` set by whoever starts it is kept as it is.
 
 ``python poses.py --fetch`` loads each of ``MODELS`` once, which downloads it into ``HF_HOME``, and downloads the person
-model's weights (``PEOPLE_BYTES``, into ``rf_home``) with the licence notice of the two (``notice``): what the desktop app's
-``poses`` pack does once its environment is built, so that the first scan waits for no download. A person model that
-cannot be fetched is said in a line and does not fail the fetch: scans go on without it.
+model's weights (``PEOPLE_BYTES``, into ``rf_home``) with the licence notice of the two (``notice``) and the matching models'
+(``MATCHING``, into ``torch_home``) with theirs: what the desktop app's ``poses`` pack does once its environment is built, so that
+the first scan waits for no download. A person model or a matching model that cannot be fetched is said in a line and does not
+fail the fetch: scans go on without it.
 
 The same ``--fetch`` then installs the trainer Brush (``ingest/splat/brush.py``: its pinned release, SHA-256 checked, unpacked into
 the tools folder the API looks in), so that no scan's training waits for a download (a scan never downloads it). It is loaded from its
@@ -51,14 +58,17 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
+import json
 import os
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 MODEL = "depth-anything/DA3-SMALL"  # items: poses for a video's shots
@@ -94,6 +104,26 @@ PEOPLE_SCORE = 0.3
 # listed that is not there is a model in the viewer that is not there. Not measured on a video with cars in it (the walk it
 # was measured on had people alone); the town simulation (``eval/videoscan``) scores what it gives.
 OBJECT_SCORE = 0.5
+# What a scan's cameras are put right by (``ingest.videoscan.bundle``): ALIKED's keypoints (``aliked-n16``) and LightGlue's matches,
+# as Kornia runs them (``recon/learned.py``; kornia is Apache-2.0). ALIKED, its weights in its own repository: BSD-3-Clause
+# (https://github.com/Shiaoming/ALIKED, and kornia/aliked's card on Hugging Face: "Original license: BSD-3-Clause"). LightGlue:
+# "the pretrained weights of LightGlue and the code provided in this repository are released under the Apache-2.0 license"
+# (https://github.com/cvg/LightGlue; kornia/lightglue's card says Apache-2.0 too). By the names Kornia keeps them under in torch's
+# hub folder, each file's SHA-256, which is checked before a file is opened (``checked_matching``), and the revision it is fetched from:
+# Kornia itself fetches from a branch, whose files can change.
+MATCHING = {
+    "aliked-n16.pth": "5be8704840ed662d9d8c561bf7279c222092674e7eb05fd0feab94899e9d82f2",  # 2.7 MB
+    "aliked_lightglue_v0-1_arxiv-pth": "d975e965b105311a6143194852297dff4f02aea5cc2e10cecfed966ca0e22503",  # 47.6 MB
+}
+MATCHING_FROM = {
+    "aliked-n16.pth": "https://huggingface.co/kornia/aliked/resolve/0e6209632e05e1f4e30908b63997870124985e9b/aliked-n16.pth",
+    "aliked_lightglue_v0-1_arxiv-pth": "https://huggingface.co/kornia/lightglue/resolve/68c04837a6fe52a082beb1fecded7438a99c8496/aliked_lightglue.pth",
+}
+MATCHING_NAMES = ("ALIKED-n16", "LightGlue")
+# At most this many a picture, of those over ALIKED's own threshold: about 500 on the simulated walk, 440 on a real one. The 2048 strongest however
+# weak tied 56 of that walk's 58 keyframes against 49, for eight times the matching, and the cameras were no better: matches that neither had seen
+# lay as far off (0.54 px and 0.58, 0.95 and 0.92).
+KEYPOINTS = 1024
 FIELDS = {"w2c": "extrinsics", "K": "intrinsics", "depth": "depth", "conf": "conf", "sky": "sky"}  # answer: prediction
 
 
@@ -333,10 +363,102 @@ def notice() -> str:
     )
 
 
+def torch_home() -> Path:
+    """Where torch keeps the matching models: ``TORCH_HOME``, else ``torch`` beside Hugging Face's ``hub`` folder, as ``rf_home``."""
+    return Path(os.environ.get("TORCH_HOME") or hub_cache().parent / "torch").expanduser()
+
+
+def matching_weights() -> list[Path]:
+    """The matching models' files (``MATCHING``)."""
+    return [torch_home() / "hub" / "checkpoints" / name for name in MATCHING]
+
+
+class Matching:
+    """The keypoint and matching models as ``bundle.refine`` asks them (its ``Matcher``): ``features`` is
+    ``recon/learned.py``'s ``Features``."""
+
+    names = MATCHING_NAMES
+
+    def __init__(self, features: Any) -> None:
+        self.features = features
+        self.now: dict[Any, Any] = {}  # what this request has asked for
+        self.last: dict[
+            Any, Any
+        ] = {}  # and the one before it: a walk with gaps is asked twice, with the same keyframes
+
+    def begin(self) -> None:
+        """A new request: what the last one asked for is kept, what only an older one did is let go."""
+        self.last, self.now = self.now, {}
+
+    def once(self, key: Any, make: Callable[[], Any]) -> Any:
+        """``make()``, or what it gave when it was last asked under this ``key``."""
+        if key not in self.now:
+            self.now[key] = self.last[key] if key in self.last else make()
+        return self.now[key]
+
+    def detect(self, picture: Any, keep: Any) -> tuple[Any, Any]:
+        """``bundle.Matcher.detect``: the keypoints where ``keep`` is true, counted from the picture's corner."""
+        key = tuple(hashlib.sha256(a.tobytes()).digest() for a in (picture, keep) if a is not None)
+        return self.once(key, lambda: self.found(key, picture, keep))
+
+    def found(self, key: Any, picture: Any, keep: Any) -> tuple[Any, Any]:
+        found = self.features.detect(picture)
+        xy = self.features.pixels(found) + 0.5  # Kornia's are from the middle of the first pixel
+        if keep is not None:
+            col, row = xy.astype(int).T
+            ok = keep[row.clip(0, keep.shape[0] - 1), col.clip(0, keep.shape[1] - 1)]
+            xy, found = xy[ok], (found[0][ok], found[1][ok], *found[2:])
+        return xy, (key, found)
+
+    def match(self, a: Any, b: Any) -> Any:
+        return self.once((a[0], b[0]), lambda: self.features.match(a[1], b[1]))
+
+
+def checked_matching() -> list[Path]:
+    """The matching models' files that are not there, or are not the ones DayCube was tested with (``MATCHING``)."""
+    return [
+        path
+        for path in matching_weights()
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != MATCHING[path.name]
+    ]
+
+
+def matching_models(device: str) -> Matching:
+    """The matching models on ``device``, from their files in ``torch_home``, which are to be there (``checked_matching``)."""
+    import torch
+
+    torch.hub.set_dir(str(torch_home() / "hub"))
+    return Matching(beside("recon", "learned").Features(KEYPOINTS, torch.device(device)))
+
+
+def load_matching(device: str) -> Matching:
+    """``matching_models`` from their files on disk. Raises FileNotFoundError, worded for a person, where they are
+    not there or not the right ones: Kornia would download them, and a scan must not wait for that or for a network."""
+    missing = checked_matching()
+    if missing:
+        raise FileNotFoundError(
+            f"the matching models are not on this PC ({missing[0]}): the 3D from video pack fetches them"
+        )
+    return matching_models(device)
+
+
+def refine_answer(model: Matching, file: Path) -> None:
+    """``bundle.refine``'s answer for the pictures in ``file`` (``.npy``) and their scene (``.scene.npz``), written beside them as
+    ``.npz``: its arrays, and its ``record`` as JSON."""
+    import numpy as np
+
+    with np.load(file.with_suffix(".scene.npz")) as sent:
+        scene = dict(sent)
+    model.begin()
+    bundle = beside("videoscan", "bundle")
+    answer = bundle.refine(np.load(file), matcher=model, **bundle.held(scene))
+    np.savez(file.with_suffix(".npz"), **{**answer, "record": np.array(json.dumps(answer["record"]))})
+
+
 def serve(folder: Path, video_model: str = VIDEO_MODEL, warm: Sequence[tuple[str, int, int, int]] = ()) -> None:
     """Both of a scan's models, loaded once, and run once on each of the ``warm`` shapes (``shapes``); then each
-    line ``<video|metric|people> <name>`` on the input answered with ``<name>``, or ``error <name> <what went wrong, on
-    one line>``. The person model is loaded by the first ``people`` line."""
+    line ``<video|metric|people|refine> <name>`` on the input answered with ``<name>``, or ``error <name> <what went wrong,
+    on one line>``. The person model is loaded by the first ``people`` line, the matching models by the first ``refine``."""
     answers, sys.stdout = sys.stdout, sys.stderr
     models = (("video", video_model), ("metric", METRIC_MODEL))
     # Before the imports below: the hub library reads the variable once, when it is imported.
@@ -356,15 +478,18 @@ def serve(folder: Path, video_model: str = VIDEO_MODEL, warm: Sequence[tuple[str
         predict(nets[kind], np.zeros((count, height, width, 3), np.uint8))
     card = torch.cuda.get_device_name(0) if device == "cuda" else "cpu"
     print(f"ready {card} {loaded - started:.1f} {time.monotonic() - loaded:.1f}", file=answers, flush=True)
-    people: Persons | None = (
-        None  # loaded by the first request for it, and kept; a load that failed is tried again by the next
-    )
+    # Loaded by the first request for them, and kept; a load that failed is tried again by the next.
+    people: Persons | None = None
+    matching: Matching | None = None
     for line in sys.stdin:
         kind, _, name = line.strip().partition(" ")
         try:
             if kind == "people":
                 people = people or load_people(device)
                 people_answer(people, folder / f"{name}.npy")
+            elif kind == "refine":
+                matching = matching or load_matching(device)
+                refine_answer(matching, folder / f"{name}.npy")
             else:
                 infer(nets[kind], folder / f"{name}.npy")
         except Exception as error:  # a bad request is answered; the models stay loaded for the next
@@ -418,22 +543,87 @@ def fetch_people() -> None:
     )
 
 
-def load_brush() -> Any:
-    """``ingest/splat/brush.py``, which imports nothing outside the standard library. This file runs in the poses environment,
-    where ``ingest`` is not a package that can be imported, so the module is loaded from its file, two folders up; where ``ingest``
+MATCHING_NOTICE = """The matching models of the 3D from video pack, run by DayCube to put a video's cameras right.
+
+aliked-n16.pth: ALIKED (https://github.com/Shiaoming/ALIKED). BSD 3-Clause License.
+  Copyright (c) 2022, Zhao Xiaoming. All rights reserved.
+  Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following
+  conditions are met: 1. Redistributions of source code must retain the above copyright notice, this list of conditions and the
+  following disclaimer. 2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the
+  following disclaimer in the documentation and/or other materials provided with the distribution. 3. Neither the name of the
+  copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without
+  specific prior written permission. THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR
+  IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+  ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+  EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+  DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+  OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+  POSSIBILITY OF SUCH DAMAGE.
+
+aliked_lightglue: LightGlue (https://github.com/cvg/LightGlue), Lindenberger, Sarlin and Pollefeys, ICCV 2023. Apache License,
+  Version 2.0: http://www.apache.org/licenses/LICENSE-2.0
+"""
+
+
+def download_matching(url: str, path: Path, sha256: str) -> None:
+    """The file at ``url`` as ``path``, through a temporary file beside it. Raises RuntimeError, and leaves nothing, where its
+    SHA-256 is another."""
+    import torch
+
+    torch.hub.download_url_to_file(url, str(path), hash_prefix=sha256, progress=False)
+
+
+def fetch_matching() -> None:
+    """Download the matching models into ``torch_home`` from ``MATCHING_FROM``, load them once and write their licence notice beside
+    them; one line on stdout. A file is checked against ``MATCHING`` before it is given its name, and only then opened. A failure is one
+    line on stderr and nothing more: scans keep the depth model's own cameras, and that is not worth a pack that does not install. No GPU."""
+    started = time.monotonic()
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            for path in checked_matching():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                download_matching(MATCHING_FROM[path.name], path, MATCHING[path.name])
+            matching_models("cpu")
+        folder = matching_weights()[0].parent
+        (folder / "NOTICE-matching.txt").write_text(MATCHING_NOTICE, encoding="utf-8")
+    except Exception as error:
+        print(
+            f"{' and '.join(MATCHING_NAMES)}: not fetched, scans will keep the depth model's cameras "
+            f"({type(error).__name__}: {error})",
+            file=sys.stderr,
+        )
+        return
+    print(f"{' and '.join(MATCHING_NAMES)}: ready ({time.monotonic() - started:.1f} s, {folder})", flush=True)
+
+
+def beside(package: str, name: str) -> ModuleType:
+    """``ingest/<package>/<name>.py``, a module that imports nothing of ``ingest``. This file runs in the poses environment, where
+    ``ingest`` is not a package that can be imported, so the module is loaded from its file, two folders up; where ``ingest``
     can be imported (the tests, a checkout's own interpreter) the module that is imported is the one used."""
     try:
-        return importlib.import_module("ingest.splat.brush")
+        return importlib.import_module(f"ingest.{package}.{name}")
     except ImportError:
         pass
-    path = Path(__file__).resolve().parents[1] / "splat" / "brush.py"
-    spec = importlib.util.spec_from_file_location("daycube_brush", path)
+    known = f"daycube_{name}"
+    if known in sys.modules:
+        return sys.modules[known]
+    path = Path(__file__).resolve().parents[1] / package / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(known, path)
     if spec is None or spec.loader is None:
         raise ImportError(f"{path} cannot be loaded")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module  # its dataclasses look their module up here
-    spec.loader.exec_module(module)
+    sys.modules[known] = module  # its dataclasses look their module up here
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        del sys.modules[known]
+        raise
     return module
+
+
+def load_brush() -> Any:
+    """``ingest/splat/brush.py`` (``beside``)."""
+    return beside("splat", "brush")
 
 
 def fetch_brush() -> None:
@@ -457,6 +647,7 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--fetch"]:
         fetch()
         fetch_people()
+        fetch_matching()
         fetch_brush()
     elif sys.argv[1:2] == ["--serve"]:
         parser = argparse.ArgumentParser(prog="poses.py --serve")

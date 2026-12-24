@@ -7,16 +7,22 @@ layer, with a badge, and a real frame wins wherever there is one. This page is w
 with it, in the Mesh view of a scan, on the day's stage and in the moment's dialog alike, and with the
 imagined part of a trained splat in the Splat view ([The imagined world](#the-imagined-world-in-the-splat-view)).
 
+**It is off until the person switches it on.** Measured on the simulated walk (request 82), what the painter draws is further
+from the truth than the video's own sky and ground colours (9.6 dB against 14.2 on the part no frame saw), so those stand there
+([live.md](live.md#the-backdrop)) and the painting is there to be asked for. The switch is one choice for every view
+(`lib/imaginedSetting.ts`), kept in this browser's local storage (`daycube.imagined.v1`); where storage is blocked or empty it is
+off, and a choice then holds for the visit. While it is off, nothing of the layer is drawn, no badge shows, and neither
+`points.bin` nor `imagined.splat` is asked for.
+
 ## What the person sees
 
 - **While it paints**, a small status in the Mesh view's top right corner: "Imagining… 12 of 30", the
   step the job is at. Nothing while the job is only queued behind other scans.
-- **When it is done** the points appear without the view being rebuilt, and three things sit in that
-  corner: the badge "Imagined 66%" (the share of the fly-through's picture that is painted), a switch (a
-  sparkle icon, "Show what the video never saw (imagined)") that is on, and a button (a clapperboard icon,
-  "Play the imagined fly-through").
-- **The switch** hides the points and the badge, and shows them again. It is on whenever the moment has a
-  layer, and is not remembered: a view that opens again has it on.
+- **When it is done** two things come into that corner, without the view being rebuilt: a switch (a sparkle
+  icon, "Show what the video never saw (imagined)"), off unless the person has it on, and a button (a clapperboard
+  icon, "Play the imagined fly-through").
+- **The switch** on, the points are fetched and drawn, with the badge "Imagined 66%" (the share of the fly-through's
+  picture that is painted) beside it; off, both go. It is the same switch in every view, and is remembered.
 - **The fly-through** opens `chase.mp4` in a dialog with the browser's own player: five seconds from behind
   the camera, with the badge burned into its picture, and under it "Painted by a model where the video saw
   nothing". Escape closes the clip and leaves the moment's dialog under it.
@@ -91,15 +97,17 @@ The count in "k of N" is the one the job's message ends with (`step 12 of 30`).
 
 In development builds `window.__mesh.imagined` is the number of points drawn now: all of them, or 0 while
 the switch is off or no layer is in. `apps/viewer/e2e/imagined.spec.ts` serves the moment, the layer's files
-and the job from mocks, and reads the canvas. With no frames: a patch past the mesh's edge is in its painted colour, a patch on
+and the job from mocks, and reads the canvas: off at first with no file asked for, on by the switch, remembered by a page
+opened again, one choice for the Splat view, the Mesh view and the day's stage, and off where storage throws
+(`apps/viewer/tests/imagined-setting.test.mjs` has the choice alone). With no frames: a patch past the mesh's edge is in its painted colour, a patch on
 the ground has no pixel showing, a patch above the ground shows over it. With frames: the same patch on the
 ground shows its painted colour where no frame covers it and the frame's colour where one does, and the
 switch off draws the same pixels as a moment with no layer.
 
 ## The imagined world in the Splat view
 
-A training that used painted views (the server's side: [splat.md](splat.md) and
-[imagined-server.md](imagined-server.md)) writes the splats that no real frame saw in a file of their own,
+A training that used painted views (not done by default since they were measured farther from the truth than no paint at all:
+[splat.md](splat.md) and [imagined-server.md](imagined-server.md)) writes the splats that no real frame saw in a file of their own,
 beside the place's: `splat/imagined.splat`, in the same format as `splat/scene.splat`. `scene.json` says so:
 
 ```json
@@ -109,15 +117,15 @@ beside the place's: `splat/imagined.splat`, in the same format as `splat/scene.s
           "training": {"...": "...", "imagined_views": 81}}
 ```
 
-- **Drawn with the place.** The Splat view of the trained splat loads the file once the place is drawn, as a
-  second Spark mesh in the place's own pass: one Spark renderer sorts the two together and holds them to one
+- **Drawn with the place, once switched on.** The Splat view of the trained splat then loads the file, after the place is
+  drawn, as a second Spark mesh in the place's own pass: one Spark renderer sorts the two together and holds them to one
   splat budget (the budget counts the part while it is shown). A part whose file cannot be had is left out,
   and the place stays.
 - **The badge** "Imagined 41%" (`share` as a whole percent, the same words as the Mesh view's) is in the view's
   top right corner while the part is drawn, with the line that says which GPU draws when there is one.
-- **The switch** is the Mesh view's: the sparkle, "Show what the video never saw (imagined)". It is on
-  whenever the view opens and is not remembered; off, the part is hidden and the badge goes. The scan's dialog
-  has it; the day's stage draws the part always, with its badge, and no switch.
+- **The switch** is the Mesh view's, and the same choice: the sparkle, "Show what the video never saw (imagined)". Off,
+  the part is hidden and the badge goes. The scan's dialog has it; the day's stage has no switch, and draws the part,
+  with its badge, only while the choice is on.
 - **Live's present is drawn over both**, in the view's overlay pass, as it is over the place
   ([live.md](live.md#present-splats)).
 - **An entry that cannot be shown is not drawn**: none; one of no splats (nothing to draw, and so no badge); one
@@ -130,18 +138,19 @@ beside the place's: `splat/imagined.splat`, in the same format as `splat/scene.s
   or 0 while switched off or not in.
 
 `apps/viewer/e2e/imagined.spec.ts` ("the imagined part of a trained splat") serves the scan of
-`fixtures/present.ts` with a cyan patch as its imagined part and reads the canvas: the patch is drawn with its
-badge and switch, gone with the switch off and back with it on; in Live the frame's wall is drawn over it; with
-the switch off the picture is, pixel for pixel, that of the same splat with no entry; an entry with no share, and
-one of no splats, show nothing and ask for no file; the day's stage draws the patch with its badge and no switch.
+`fixtures/present.ts` with a cyan patch as its imagined part and reads the canvas: the view opens without the patch and
+asks for no file; the switch draws the patch with its badge, takes it away and brings it back; in Live the frame's wall is
+drawn over it; with the switch off the picture is, pixel for pixel, that of the same splat with no entry; an entry with no
+share, and one of no splats, show nothing and ask for no file; switched on in the dialog, the patch is on the day's stage
+with its badge and no switch, and there after a reload.
 
 ## Not done
 
 - A later real frame does not take points away from the file: where it covers a spot, the frame is drawn over
   the points there (as the server says, v1), and the points stay in `points.bin`.
 - A mesh with no frames keeps its vertex colours over the points; only a mesh with frames lets them show.
-- With the layer on and no frame covering the view at all, the mesh is not drawn: only the points and the
-  background are. The switch brings the mesh back.
+- With the layer on and no frame covering the view at all, the mesh is not drawn: only the points and what is
+  behind them are. The switch brings the mesh back.
 - Points with no mesh hit, such as the sky, are only in the clip.
 - The LiDAR points view has no Imagined layer. The Splat view draws a trained splat's imagined part, not the
   Mesh view's points or its fly-through button.

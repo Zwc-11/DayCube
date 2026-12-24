@@ -670,7 +670,7 @@ def test_the_share_of_sky_is_the_median_over_the_frames_the_metric_model_looked_
             answer["sky"] = mask
         return answer
 
-    scale, sky, share = settle.metres(metric, np.zeros((n, 1, 1, 3)), scene, count=n)
+    scale, sky, share = settle.metres(settle.looks(metric, np.zeros((n, 1, 1, 3)), count=n), scene)
     assert scale == pytest.approx(1.0) and sorted(sky) == [1, 2, 3]  # masks only where the model gave them
     assert share == pytest.approx(np.median([0.0, 2 / 8, 4 / 8, 6 / 8]))  # a frame without a mask counts 0
 
@@ -688,6 +688,28 @@ def window(rng: np.random.Generator, m: int = 3, size: tuple[int, int] = (24, 32
     c2w[:, :3, :3] = [random_rotation(rng) for _ in range(m)]
     c2w[:, :3, 3] = rng.uniform(-3, 3, (m, 3))
     return {"c2w": c2w, "depth": depth.astype(np.float32), "conf": rng.uniform(1, 2, depth.shape).astype(np.float32)}
+
+
+def test_a_walk_that_the_model_makes_smaller_and_smaller_is_made_of_one_size() -> None:
+    """The metric model tells how the scene's unit drifts, away from who stands before the lens, and the way walked is stretched with the depth."""
+    n, size = 9, (12, 16)
+    drift = np.linspace(0, 0.6, n)  # logs: metres in one unit, more and more
+    metres = np.full((n, *size), 4.0)
+    near = np.zeros((n, *size), np.uint8)
+    near[4, :, :12] = 1  # a head, which the model has at its own size
+    depth = metres * np.exp(-drift)[:, None, None]
+    depth[4, :, :12] = 1.0
+    c2w = np.tile(np.eye(4), (n, 1, 1))
+    c2w[1:, 2, 3] = np.cumsum(np.exp(-(drift[1:] + drift[:-1]) / 2))  # a metre a step
+    K = np.tile(np.array([[300.0, 0, 8], [0, 300.0, 6], [0, 0, 1]]), (n, 1, 1))
+    scene = {"c2w": c2w, "K": K, "depth": depth, "conf": np.ones((n, *size))}
+    looked = settle.looks(lambda p: {"depth": metres[int(p[0, 0, 0, 0])][None]}, np.arange(n)[:, None, None, None], 5)
+    assert list(looked) == [0, 2, 4, 6, 8]
+    found = settle.sizes(looked, scene, near)
+    assert np.allclose(found, drift - 0.3, atol=1e-6)
+    whole = settle.sized(scene, found)
+    assert np.allclose(np.diff(whole["c2w"][:, 2, 3]), np.exp(-0.3)) and np.ptp(whole["depth"][:, 0, 14]) < 1e-5
+    assert np.array_equal(settle.sizes({}, scene, None), np.zeros(n))
 
 
 def test_a_window_is_laid_on_the_one_before_by_the_keyframes_they_share() -> None:

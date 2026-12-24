@@ -1,6 +1,6 @@
 import {
   DaycubeClient, ApiError, type Deletion, type Episode, type FeelingModel, type FeelingReport, type ItemSet, type ItemSetListed,
-  type Job, type LabelCorrection, type LiveAnswer, type MapsConfig, type PackInfo, type RecallOutcome, type RecallStatus, type RecallToday, type Seen,
+  type Job, type LabelCorrection, type LiveAnswer, type MapsConfig, type PackInfo, type RecallOutcome, type RecallStatus, type RecallToday, type SceneBackdrop, type SceneReplay, type Seen,
 } from '@daycube/api-client';
 import type {
   AskResult as SchemaAskResult, DataCenter, DayNotes, DayResponse, DayReview, Entity, GazeLearning, KnowledgeGraph, Note,
@@ -603,6 +603,16 @@ export class BackendBridge {
    *  `ApiError`: 409 when the scan has no video to make it from or its track is made, 404 for no such moment. */
   retryTrack(moment: string, date: string): Promise<{ job_id: string }> {
     return this.client.retryTrack(moment, date);
+  }
+
+  /** Give a scan's track the replay it has not (needs the vault token): seconds. Null where it cannot be made. */
+  makeReplay(moment: string, date: string): Promise<SceneReplay | null> {
+    return this.client.makeReplay(moment, date);
+  }
+
+  /** Give a video's scan the backdrop it has not (needs the vault token): seconds. Null where there is none to give. */
+  makeBackdrop(moment: string, date: string): Promise<SceneBackdrop | null> {
+    return this.client.makeBackdrop(moment, date);
   }
 
   /** The latest splat-training job of a moment (its photographic 3D, docs/api.md), or null when none was made since the API began. */

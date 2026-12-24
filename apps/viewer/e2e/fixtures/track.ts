@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import type { Page } from '@playwright/test';
 import { DAY, MOMENT } from './scanScene';
 import { flatQuadsGlb } from './meshView';
-import { GROUND_TEXTURE, groundPictures } from './groundPicture';
+import { GROUND_TEXTURE, groundPictures, png } from './groundPicture';
 
 // A scan's track (docs/live.md, "The track") for the specs of the 3D that plays with the video: a few seconds of a plane at a
 // known depth, 2 m in front of a camera that walks along -z at 1 m/s, with a "mover" patch of the plane marked in each frame's
@@ -75,7 +75,7 @@ export function cameraAt(k: number, wobble: number): [number, number, number] {
 }
 
 /** ``frames.json``, as the server writes it. The camera looks along -z with y up: OpenCV's x right is the world's +x, its y down is -y, its z forward is -z. */
-export function framesJson(wobble: number, historyS = 3): object {
+export function framesJson(wobble: number, historyS = 3, refined = false): object {
   return {
     version: 1, stage: 'track', fps: FPS, history_s: historyS,
     frames: Array.from({ length: FRAMES }, (_, k) => {
@@ -87,6 +87,7 @@ export function framesJson(wobble: number, historyS = 3): object {
         image: { file: `${key(k)}.jpg`, w: IMAGE.w, h: IMAGE.h },
         depth: { file: `${key(k)}.f16`, w: DEPTH.w, h: DEPTH.h },
         mask: { file: `${key(k)}.u8`, w: DEPTH.w, h: DEPTH.h },
+        ...(refined ? { refined: true } : {}),
       };
     }),
   };
@@ -105,6 +106,31 @@ export function depthFile(): Buffer {
   for (let k = 0; k < ALL_SAMPLES; k++) depth.writeUInt16LE(0x4000, 2 * k);
   return depth;
 }
+
+// The replay of the specs' track (docs/scan-replay.md): one page, for each frame a tile of the plane at its depth, every sample measured and, but for the mover patch, confirmed; beside it
+// the patch's own tile, at the same depth. One matte does for all of them.
+
+const COLUMNS = 8;
+export const REPLAY = {
+  version: 1, track: 'a'.repeat(32), width: DEPTH.w, height: DEPTH.h, columns: COLUMNS, rows: 40, frames: FRAMES, pages: [`replay/${'b'.repeat(32)}/grid000.png`],
+  mattes: `replay/${'b'.repeat(32)}/matte`, bytes: 1000, seconds: 0.1,
+};
+
+const [MEASURED, CONFIRMED, MOVES, BEHIND] = [1, 2, 4, 8];
+
+/** The page; ``movers``: the patch moves, as the track's masks then say. */
+export function replayPage(movers: boolean): Buffer {
+  const mm = PLANE_M * 1000;
+  return png(2 * COLUMNS * DEPTH.w, Math.ceil(FRAMES / COLUMNS) * DEPTH.h, 3, (c, r) => {
+    const moves = movers && isMover(c % DEPTH.w, r % DEPTH.h);
+    if (Math.floor(c / DEPTH.w) % 2) return moves ? [mm >> 8, mm & 255, MOVES] : [0, 0, 0];
+    return [mm >> 8, mm & 255, moves ? BEHIND : MEASURED + CONFIRMED];
+  });
+}
+
+/** A photograph's matte: white where the patch moves. */
+export const replayMatte = (movers: boolean): Buffer =>
+  png(DEPTH.w, DEPTH.h, 3, (c, r) => (movers && isMover(c, r) ? [255, 255, 255] : [0, 0, 0]));
 
 const hex = ([r, g, b]: readonly number[]) => [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('');
 
@@ -168,6 +194,10 @@ export interface TrackAnswers {
   trackPossible: boolean | undefined;
   /** The mesh has a ground texture (``mesh.ground.texture``, ``fixtures/groundPicture.ts``) and the files of it are served. */
   ground: boolean;
+  /** ``scene.replay`` (``REPLAY``), its page served: a replay to draw; null, none and none to ask for; undefined, one that the viewer asks for (``POST /moment/<id>/replay``, which gives it). */
+  replay: typeof REPLAY | { track: string; failed: true } | null | undefined;
+  /** The track's cameras were put right between the keyframes: only such a track has a replay. */
+  refined: boolean;
   /** The track job that ``GET /jobs?kind=track&moment=`` answers: null for none (a scan from before tracks, or an API that has restarted). */
   job: TrackJobAnswer | null;
   /** The jobs route does not answer (503). */
@@ -267,7 +297,7 @@ function ranged(body: Buffer, range: string | undefined, type: string) {
  */
 export async function serveTrack(page: Page, folder: TrackFolder, over: Partial<TrackAnswers> = {}): Promise<TrackAnswers> {
   const answers: TrackAnswers = {
-    track: true, movers: true, wobble: 0, historyS: 3, video: true, markers: false, ground: false, trackPossible: true, job: null, jobsDown: false,
+    track: true, movers: true, wobble: 0, historyS: 3, video: true, markers: false, ground: false, replay: null, refined: false, trackPossible: true, job: null, jobsDown: false,
     retry: { status: 202, body: { job_id: 'job-2' }, then: RETRIED_JOB }, retried: [], asked: new Map(),
     splat: { possible: undefined, model: false, trained: false, job: null, retry: { status: 202, body: { job_id: 'splat-1' }, then: null }, retried: [] }, ...over,
   };
@@ -283,6 +313,8 @@ export async function serveTrack(page: Page, folder: TrackFolder, over: Partial<
         ...real,
         scene: {
           ...real.scene,
+          backdrop: null, // none, and none to ask for (backdrop.spec.ts has them)
+          ...(answers.replay === undefined ? {} : { replay: answers.replay }),
           mesh: answers.ground ? { ...MESH, ground: { height: 0, cells: 2, area_m2: 192, texture: GROUND_TEXTURE } } : MESH,
           splat: {
             ...SPLAT,
@@ -322,6 +354,9 @@ export async function serveTrack(page: Page, folder: TrackFolder, over: Partial<
     if (answers.retry.status === 202) answers.job = answers.retry.then;
     return route.fulfill({ status: answers.retry.status, json: answers.retry.body });
   });
+  await page.route(`**${SCAN}/${REPLAY.pages[0]}`, (route) => (count('grid'), route.fulfill({ body: replayPage(answers.movers), contentType: 'image/png' })));
+  await page.route(`**${SCAN}/${REPLAY.mattes}/*.png`, (route) => (count('matte'), route.fulfill({ body: replayMatte(answers.movers), contentType: 'image/png' })));
+  await page.route(new RegExp(`/api/moment/${MOMENT}/replay\\?date=${DAY}$`), (route) => (count('replay'), route.fulfill({ json: { replay: REPLAY } })));
   if (answers.ground) {
     const pictures = groundPictures();
     await page.route(`**${SCAN}/${GROUND_TEXTURE.colour}`, (route) => route.fulfill({ body: pictures.colour, contentType: 'image/png' }));
@@ -340,7 +375,7 @@ export async function serveTrack(page: Page, folder: TrackFolder, over: Partial<
     const name = /\/track\/([^/?]+)$/.exec(route.request().url())![1];
     answers.asked.set(name, (answers.asked.get(name) ?? 0) + 1);
     const frame = /^f(\d{6})\.(jpg|f16|u8)$/.exec(name);
-    if (name === 'frames.json') return route.fulfill({ json: framesJson(answers.wobble, answers.historyS) });
+    if (name === 'frames.json') return route.fulfill({ json: framesJson(answers.wobble, answers.historyS, answers.refined) });
     if (!frame) return route.fulfill({ status: 404, body: '' });
     const k = Number(frame[1]);
     if (frame[2] === 'jpg') return route.fulfill({ body: folder.picture(k), contentType: 'image/jpeg' });

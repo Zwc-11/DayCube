@@ -61,7 +61,8 @@ export interface Buildings {
 export type Layer = 'seen' | 'known' | 'mapped' | 'imagined';
 export const LAYERS: Layer[] = ['seen', 'known', 'mapped', 'imagined'];
 export type Layers = Record<Layer, boolean>;
-export const DEFAULT_LAYERS: Layers = { seen: true, known: true, mapped: true, imagined: true };
+/** What a model filled in stays off until it is asked for, as in every other view (docs/imagined.md). */
+export const DEFAULT_LAYERS: Layers = { seen: true, known: true, mapped: true, imagined: false };
 
 export const worldKey = (w: Pick<World, 'date' | 'id'>): string => `${w.date}/${w.id}`;
 export const worldFileUrl = (w: Pick<World, 'date' | 'id'>, name: string): string =>
@@ -141,13 +142,19 @@ export function reach(world: World): number {
   return Math.max(30, 1.2 * span);
 }
 
-const LAYERS_KEY = 'daycube.world.layers';
+/** Version 2: version 1 saved ``imagined: true`` with any other layer's change, from when that layer was on by default, so of an old choice
+ *  all but that one is kept. */
+const LAYERS_KEY = 'daycube.world.layers.v2';
+const OLD_LAYERS_KEY = 'daycube.world.layers';
 
 /** The layers this viewer chose last, from local storage (which can be empty or throw). */
 export function savedLayers(): Layers {
   try {
-    const raw = JSON.parse(globalThis.localStorage?.getItem(LAYERS_KEY) ?? 'null') as Partial<Layers> | null;
-    return { ...DEFAULT_LAYERS, ...(raw && typeof raw === 'object' ? pick(raw) : {}) };
+    const read = (key: string) => JSON.parse(globalThis.localStorage?.getItem(key) ?? 'null') as Partial<Layers> | null;
+    const now = read(LAYERS_KEY);
+    const raw = now ?? read(OLD_LAYERS_KEY);
+    const chosen = raw && typeof raw === 'object' ? pick(raw) : {};
+    return { ...DEFAULT_LAYERS, ...chosen, ...(now ? {} : { imagined: false }) };
   } catch {
     return { ...DEFAULT_LAYERS };
   }

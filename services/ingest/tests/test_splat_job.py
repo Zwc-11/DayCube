@@ -43,7 +43,8 @@ WAIT_S = 60  # a job on this box's two cores, in a worker thread beside the test
 # Every flag of Brush 0.3.0 that ``brush.train`` passes, from its source at the tag v0.3.0 (crates/brush-process/src/config.rs,
 # crates/brush-dataset/src/config.rs, crates/brush-train/src/config.rs): a flag that is not here is a guess.
 BRUSH_FLAGS = {"--total-steps", "--max-splats", "--growth-stop-iter", "--sh-degree", "--max-resolution",
-               "--eval-split-every", "--eval-every", "--export-every", "--export-path", "--export-name"}  # fmt: skip
+               "--eval-split-every", "--eval-every", "--eval-save-to-disk", "--export-every", "--export-path",
+               "--export-name"}  # fmt: skip
 
 
 def wait_until(condition: Callable[[], bool], seconds: float = WAIT_S) -> None:
@@ -127,6 +128,7 @@ def test_brush_is_given_only_flags_that_its_source_documents_and_the_video_setti
     args = json.loads((vault.root / "derived" / "splat" / DAY / MOMENT / "export" / "argv.json").read_text())
     flags = [a for a in args if a.startswith("--")]
     assert set(flags) <= BRUSH_FLAGS and len(flags) == len(set(flags))
+    assert flags.pop(flags.index("--eval-save-to-disk"))  # a switch: the held-out pictures' renders, for our own score
     given = {f: args[args.index(f) + 1] for f in flags}
     assert (given["--total-steps"], given["--max-splats"], given["--sh-degree"]) == (
         str(splat.VIDEO_STEPS), str(splat.VIDEO_MAX_SPLATS), str(splat.VIDEO_SH_DEGREE))  # fmt: skip
@@ -466,6 +468,7 @@ def test_a_depth_models_capture_is_trained_with_the_video_settings_where_no_sett
     assert old["steps"] == 30_000 and old.get("growth_stop_iter") is None and old.get("sh_degree") is None
     keywords = splat.video_tuning(MODEL_KEYFRAMES, MODEL_SIZE).keywords()
     assert {k: new[k] for k in keywords} == keywords
+    assert old["save_renders"] is False and new["save_renders"] is True
 
 
 # Whether the scan can be trained (``splat_possible`` of ``GET /moment/{id}``).

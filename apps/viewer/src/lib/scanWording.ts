@@ -61,14 +61,20 @@ export function imaginedBadge(paintedShare: number): string {
   return `Imagined ${Math.round(100 * paintedShare)}%`;
 }
 
+/** What the soft sky and ground behind a scan are (``BackdropLayer``): the tooltip of the view's name, which is all that is said of them. */
+export const BACKDROP_HINT = "Where nothing was filmed: soft sky and ground in the video's own colours";
+
 /** What a running imagine job is at: "Imagining… 12 of 30" from the count its message ends with, else "Imagining…". */
 export function imagineStatus(message: string): string {
   const counted = /(\d+) of (\d+)\s*$/.exec(message);
   return counted ? `Imagining… ${counted[1]} of ${counted[2]}` : 'Imagining…';
 }
 
+/** How the message of a track job's last step begins (``api/videos.py``'s ``REPLAYING``): its percentage starts again at 0. */
+const PHOTOGRAPHS = 'Making its photographs ready';
+
 /**
- * What a track job says over the 3D (docs/live.md), where the Live / Memory toggle will be: "Live replay · making it · 41%"; without a
+ * What a track job says over the 3D (docs/live.md), where the Live / Memory toggle will be: "Live replay · making it · 41%", and in its last step "Live replay · its photographs · 12%"; without a
  * percentage until the job has one; "Live replay · waiting" while it is queued behind a scan; "Live replay failed: <why>" with the
  * job's own words, which the API words for a person; and, with no job (``null``) for a scan that can have a track, "Live replay not made".
  */
@@ -77,5 +83,6 @@ export function trackStatus(job: Pick<Job, 'status' | 'message' | 'pct'> | null)
   if (job.status === 'failed') return `Live replay failed: ${job.message}`;
   if (job.status === 'queued') return 'Live replay · waiting';
   const pct = Math.round(job.pct ?? 0);
-  return pct > 0 ? `Live replay · making it · ${pct}%` : 'Live replay · making it';
+  const doing = `Live replay · ${job.message.startsWith(PHOTOGRAPHS) ? 'its photographs' : 'making it'}`;
+  return pct > 0 ? `${doing} · ${pct}%` : doing;
 }

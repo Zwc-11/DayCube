@@ -32,6 +32,8 @@ export interface Deletion {
   date: string;
   reason: string | null;
   removed: Record<string, number>;
+  /** The files that a program held open and that are still there, from the vault's root; absent where all went. Deleting the span again takes them. */
+  left?: string[];
 }
 
 /** What was on screen through a day, page by page (``GET /day/{date}/seen``). */
@@ -212,6 +214,15 @@ export interface SceneSplat {
     masked_share?: number;
     /** The painted views it trained on, 0 without; absent from a splat trained before they were kept. */
     imagined_views?: number;
+    /** The track's frames it trained on beside the keyframes, 0 without; whether there was a track; and, where they were trained on, the seconds
+     *  around a held-out picture that have none. All absent from a splat trained before them. */
+    track_frames?: number;
+    track_tried?: boolean;
+    heldout_gap_s?: number | null;
+    /** The median seconds from a held-out picture to the nearest trained one: the nearer, the easier the held-out score. */
+    heldout_nearest_s?: number | null;
+    /** The held-out score (dB) without the pixels of people, who are not in the splat; null where they could not be told. */
+    psnr_people_free_db?: number | null;
   };
   /** The trained splat's imagined part; absent without one. */
   imagined?: SceneSplatImagined;
@@ -271,6 +282,44 @@ export interface SceneMesh {
   voxel_m: number;
   bounds: { min: [number, number, number]; max: [number, number, number] } | null;
   check: { points: number; median_m: number | null; p90_m: number | null };
+}
+
+/** A scan's replay (scene.json ``replay``, made by ``ingest.splat.replay``): its track's depths, votes and movers as tiles of ``width`` x ``height`` samples, in the track's
+ *  frame order, ``columns`` to a row and ``rows`` rows to a page. Absent for a scan that has none, or was not given one yet (``makeReplay``); ``{track, failed: true}`` for
+ *  one that could not be made of that track. */
+export interface SceneReplay {
+  version: 1;
+  /** The hash of the ``track/frames.json`` that it was made from. */
+  track: string;
+  width: number;
+  height: number;
+  columns: number;
+  rows: number;
+  frames: number;
+  /** The pages' files, from the moment's folder. */
+  pages: string[];
+  /** The folder of the photographs' mattes there: ``000000.png`` and on. */
+  mattes: string;
+  bytes: number;
+  seconds: number;
+}
+
+/** A colour of a scan's backdrop at an elevation: ``rgb`` (sRGB, 0 to 255) at ``deg`` degrees over the horizon. */
+export interface SceneBackdropStop { deg: number; rgb: [number, number, number] }
+
+/** What stands behind a video's scan where no frame saw anything (scene.json ``backdrop``, ``splat/backdrop.py``): soft colours of the video's
+ *  own, no model's, and not filmed there. Null in ``scene.json`` for a scan whose video saw neither sky nor ground; absent from one that has not been
+ *  given it yet (``makeBackdrop``). */
+export interface SceneBackdrop {
+  /** ``splat/backdrop.json``: this entry with its counts. */
+  file: string;
+  /** The sky's colours, from the horizon up; null in a room, and where no sky could be told. */
+  sky: SceneBackdropStop[] | null;
+  /** Without a ``sky``, one colour for all over the horizon, the tone of the walls and ceiling, or of the street; null with one. */
+  room: SceneBackdropStop[] | null;
+  /** The ground: a small JPEG of its colour over the level plane ``y = plane`` (the scan's metres), between ``bounds``, each x and z; row 0 is the
+   *  least z. Past its edge the ground is the edge's colour. Null where none was seen. */
+  ground: { plane: number; file: string; bounds: { min: [number, number]; max: [number, number] } } | null;
 }
 
 /** One picture of a mesh's frames and the camera that took it, in the world's own frame (metres, y up)
@@ -378,6 +427,9 @@ export interface TrackFrame {
   /** Seconds into the video. */
   t: number;
   keyframe: boolean;
+  /** Its camera was matched against the scan's refined keyframes (a refined keyframe's is true as well); absent from a track made before scans were refined. */
+  refined?: boolean;
+  /** In a refined scan the scan's one lens, the same in every frame. */
   K: number[][];
   c2w: number[][];
   image: TrackFile;
@@ -766,6 +818,17 @@ export class DaycubeClient {
    *  scan has no video to make it from, or that its track is made. Needs the vault token. */
   retryTrack(momentId: string, date: string) {
     return this.request(`/moment/${encodeURIComponent(momentId)}/track?${new URLSearchParams({ date })}`, { method: 'POST' }) as Promise<{ job_id: string }>;
+  }
+  /** Give a scan's track the replay it has not (`POST /moment/{id}/replay?date=`): made while the call waits, seconds; null where it cannot be made. */
+  async makeReplay(momentId: string, date: string): Promise<SceneReplay | null> {
+    const made = await this.request(`/moment/${encodeURIComponent(momentId)}/replay?${new URLSearchParams({ date })}`, { method: 'POST' });
+    return (made as { replay: SceneReplay | null }).replay;
+  }
+  /** Give a video's scan the backdrop it has not (`POST /moment/{id}/backdrop?date=`): made while the call waits, seconds; null where the video saw
+   *  neither sky nor ground. 409 for a scan that is not a video's world. Needs the vault token. */
+  async makeBackdrop(momentId: string, date: string): Promise<SceneBackdrop | null> {
+    const made = await this.request(`/moment/${encodeURIComponent(momentId)}/backdrop?${new URLSearchParams({ date })}`, { method: 'POST' });
+    return (made as { backdrop: SceneBackdrop | null }).backdrop;
   }
   /** Queue the training of a scan's photographic splat (`POST /moment/{id}/splat?date=`), or answer the job already queued or running for it. A 409's `detail` says in words why it cannot be
    *  trained (already trained, no GPU, no trainer, not a video's world), a 429 that the API's registry is full. Needs the vault token. */

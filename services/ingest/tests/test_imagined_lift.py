@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 from conftest import DAY
 from fastapi.testclient import TestClient
-from ingest.imagined import lift, request
+from ingest.imagined import anchors, lift, request
 from ingest.splat import dataset
 from ingest.vault import Vault, read_json
 
@@ -361,3 +361,47 @@ def test_cameras_in_another_convention_keep_the_views_and_lift_nothing(asked: Pa
     info = lift.write(vault, moment, asked, voxel_m=VOXEL_M, depth=Models(asked))  # type: ignore[arg-type]
     assert info["views"] == FEW and info["lifted"] == {"frames": 0, "pixels": 0,
                                                        "not": "the painted views' cameras.convention is 'opengl', not 'opencv'"}  # fmt: skip
+
+
+def test_the_views_near_a_photograph_are_left_out_so_that_one_lens_is_every_views(
+    moment: Path, vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clip with anchors has views with a lens of their own: ``views/cameras.json`` keeps contract C1 (one ``K``) with the
+    others alone, and the depth models' points are lifted through each view's own lens."""
+    monkeypatch.setattr(request, "SIZE", SMALL)
+    monkeypatch.setattr(request, "FRAMES", 5)
+    monkeypatch.setattr(anchors, "EASE", 2)
+    folder = tmp_path / "anchored"
+    asked = request.make(moment, folder, repair=request.Repair(anchors=True))["cameras"]
+    src, mask = np.load(folder / "src.npy"), np.load(folder / "mask.npy")
+    painted = np.where(mask[..., None], np.array(PAINT, np.uint8), src)
+    np.save(folder / "painted.npy", painted)
+    (folder / "run.json").write_text(json.dumps({"model": "tiny", "steps": 4, "seconds": 1.0, "painted_share": 0.5}))
+    (folder / "filled.mp4").write_bytes(b"a stand-in")
+    assert lift.write(vault, moment, folder, voxel_m=VOXEL_M)["views"] == 1  # of five, two ease at either end
+    views = moment / "imagined" / lift.VIEWS
+    kept = read_json(views / "cameras.json")
+    assert "focal" not in kept and kept["K"] == asked["K"] and kept["c2w"] == [asked["c2w"][2]]
+    assert kept["t"] == [asked["t"][2]] and sorted(p.name for p in views.iterdir()) == [
+        "00000.jpg",
+        "00000.png",
+        "cameras.json",
+    ]
+    assert np.array_equal(dataset.imagined_cameras(kept) @ dataset.MIRROR, np.array([asked["c2w"][2]]))
+    lenses = lift.lenses(asked)
+    assert lenses[:, 0, 0].tolist() == asked["focal"] and np.allclose(lenses[2], asked["K"])
+
+
+def test_a_real_pixel_that_was_painted_again_is_neither_a_point_nor_learned(
+    asked: Path, moment: Path, vault: Vault
+) -> None:
+    """The painter repaints real pixels it does not trust (``request.Repair.keep``); real wins here all the same: they are not in
+    the mask, so they make no point and their pixel of the training's mask is 0."""
+    before = lift.write(vault, moment, asked, voxel_m=VOXEL_M)
+    painted, mask = np.load(asked / "painted.npy"), np.load(asked / "mask.npy")
+    painted[~mask] = (1, 2, 3)  # every real pixel painted again
+    np.save(asked / "painted.npy", painted)
+    after = lift.write(vault, moment, asked, voxel_m=VOXEL_M)
+    assert after["points"] == before["points"]
+    records = np.frombuffer((moment / "imagined" / "points.bin").read_bytes(), lift.RECORD)
+    assert (records["rgb"] == PAINT).all()

@@ -13,7 +13,10 @@ docs/splat.md):
   reads; ``sky``, the share of the picture that is sky, is what the importer files the scan by;
   ``movers_share``, the share of the keyframes' pixels that are movers, whatever found them; ``people_share``, the share
   that the person model found (``people``), and ``people``: ``{model, version, score, grow}`` of that model, or null where
-  the scan was made without it, or it failed. A capture made before the person model has neither key).
+  the scan was made without it, or it failed. A capture made before the person model has neither key; ``refined``, whether the cameras
+  were put right by what the pictures share (``bundle``): its ``status`` is ``refined``, ``kept`` (its own checks said no: ``why``) or
+  ``failed`` (it could not be run), with what it found and the median distance of a point from its keypoint before and after,
+  in pixels of a keyframe picture. A capture made without it, or before it was written, has no such key).
 """
 
 from __future__ import annotations
@@ -26,11 +29,35 @@ from pathlib import Path
 import numpy as np
 
 from ..moments.media import executable
+from ..splat.dataset import ASPECT_TOL
 from . import movers
 from . import people as people_masks
+from .join import Look
 from .keyframes import Info, at_rate
 
 LONG_SIDE = 1920  # the keyframe video is no larger than this, on its long side
+
+
+def at_aspect(look: Look) -> Look:
+    """``look`` with its maps at the shape of the pictures it is given. The models round a picture's sides to steps of 14 px, which
+    makes a wide or a tall one another shape: 864 x 304 becomes 504 x 182, and maps over ``ASPECT_TOL`` off the video's shape are
+    refused by the scan pipeline. Such maps get the number of rows that the shape has (each the nearest of the model's), and the
+    intrinsics with them; others are left as they are."""
+
+    def seen(pictures: np.ndarray) -> dict[str, np.ndarray]:
+        answer = look(pictures)
+        (h, w), (rows, cols) = pictures.shape[1:3], answer["depth"].shape[1:]
+        if abs(cols * h / (rows * w) - 1) <= ASPECT_TOL:
+            return answer
+        wanted = round(cols * h / w)
+        nearest = ((np.arange(wanted) + 0.5) * rows / wanted).astype(int)
+        out = {k: v[:, nearest] if k in ("depth", "conf", "sky") else v for k, v in answer.items()}
+        if "K" in out:
+            out["K"] = np.array(out["K"], np.float64)
+            out["K"][:, 1] *= wanted / rows
+        return out
+
+    return seen
 
 
 def quaternion(R: np.ndarray) -> np.ndarray:
@@ -83,7 +110,8 @@ def write_maps(folder: Path, maps: np.ndarray, pix_fmt: str) -> None:
 
 def write(out: Path, video: Path, info: Info, fps: float, idx: np.ndarray, scene: dict, depth: np.ndarray,
           trust: np.ndarray, *, scale: float, sky: float, model: str, metric_model: str, started: float,
-          moving: list[np.ndarray] | None = None, people: people_masks.Found | None = None) -> dict:  # fmt: skip
+          moving: list[np.ndarray] | None = None, people: people_masks.Found | None = None,
+          refined: dict | None = None) -> dict:  # fmt: skip
     """Write the capture of ``video``'s keyframes ``idx`` (scanned at ``fps``) into ``out``. ``scene``
     holds the cameras (``c2w`` (n, 4, 4), OpenCV axes) and intrinsics ``K`` at the model's size;
     ``depth`` is in metres and ``trust`` 0, 1 or 2 per pixel (``settle``); ``scale`` is metres per
@@ -91,7 +119,7 @@ def write(out: Path, video: Path, info: Info, fps: float, idx: np.ndarray, scene
     the conversion began (``time.monotonic``). ``moving``: each keyframe's mover mask (``movers.movers``), written
     as ``movers/`` and counted in ``movers_share``; none, and the capture has neither. ``people``: what the person model
     found (``people.find``), already in ``moving``: counted in ``people_share`` and named in ``people``, which are null
-    where it is None. Returns ``capture.json``."""
+    where it is None. ``refined``: ``bundle.put_right``'s record. Returns ``capture.json``."""
     out.mkdir(parents=True, exist_ok=True)
     w, h = keyframe_video(video, out / "rgb.mp4", fps, idx, info, LONG_SIDE)
     mh, mw = depth.shape[1:]
@@ -111,6 +139,8 @@ def write(out: Path, video: Path, info: Info, fps: float, idx: np.ndarray, scene
             "keyframes": len(idx), "duration_s": info.duration, "video": [w, h], "depth": [mw, mh],
             "metres_per_unit": round(scale, 4), "reach_m": round(float(np.quantile(depth[trust > 0], 0.98)), 2),
             "sky": round(sky, 4)}  # fmt: skip
+    if refined is not None:
+        meta["refined"] = refined
     if moving is not None:
         meta["movers_share"] = round(movers.share(moving), 4)
         meta["people_share"] = None if people is None else round(movers.share(people.masks), 4)

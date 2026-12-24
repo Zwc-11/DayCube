@@ -209,6 +209,12 @@ fn forget_last_hour(shell: &Shell) -> String {
 pub fn deleted_in_words(body: &str) -> String {
     let mut counts: Vec<(String, u64)> = Vec::new();
     let reply: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let held: usize =
+        reply["deleted"].as_array().into_iter().flatten().filter_map(|day| day["left"].as_array()).map(Vec::len).sum();
+    let still = match held {
+        0 => String::new(),
+        n => format!("\n{n} files are in use and are still there: close what shows them and delete the hour again."),
+    };
     for day in reply["deleted"].as_array().into_iter().flatten() {
         for (kind, n) in day["removed"].as_object().into_iter().flatten() {
             let n = n.as_u64().unwrap_or(0);
@@ -220,11 +226,11 @@ pub fn deleted_in_words(body: &str) -> String {
     }
     counts.retain(|(_, n)| *n > 0);
     if counts.is_empty() {
-        return "Nothing was recorded in the last hour.".into();
+        return if held == 0 { "Nothing was recorded in the last hour.".into() } else { still.trim_start().into() };
     }
     let total: u64 = counts.iter().map(|(_, n)| n).sum();
     let parts: Vec<String> = counts.iter().map(|(k, n)| format!("{k} {n}")).collect();
-    format!("Deleted the last hour: {total} records ({}).", parts.join(", "))
+    format!("Deleted the last hour: {total} records ({}).{still}", parts.join(", "))
 }
 
 #[cfg(test)]
@@ -238,6 +244,12 @@ mod tests {
             r#"{"deleted": [{"removed": {"capture": 380, "events": 2}}, {"removed": {"capture": 20, "places": 0}}]}"#;
         assert_eq!(deleted_in_words(body), "Deleted the last hour: 402 records (capture 400, events 2).");
         assert_eq!(deleted_in_words(r#"{"deleted": [{"removed": {}}]}"#), "Nothing was recorded in the last hour.");
+        let held = "2 files are in use and are still there: close what shows them and delete the hour again.";
+        assert_eq!(
+            deleted_in_words(r#"{"deleted": [{"removed": {"events": 3}, "left": ["a", "b"]}]}"#),
+            format!("Deleted the last hour: 3 records (events 3).\n{held}")
+        );
+        assert_eq!(deleted_in_words(r#"{"deleted": [{"removed": {}, "left": ["a", "b"]}]}"#), held);
     }
 
     #[test]

@@ -64,6 +64,8 @@ export interface TrackProp {
   /** Live is off but about to come (the day's playhead before the scan's span): the present's frames for the clock's time are built ahead, so
    *  that Live shows a frame the moment it comes (``PresentLayer``; the sheets load fast enough without). */
   warm?: boolean;
+  /** Whether the replay (``ReplayLayer``) has the present drawn now: this layer then draws the history alone, or somebody would be there twice. Absent without a replay. */
+  covers?: { current: boolean };
 }
 
 /** What the end-to-end tests read (``window.__track``, development and test builds): the frame drawn as the one at the time (its
@@ -101,6 +103,7 @@ class TrackDrawing {
   private dirty = true;
   private lastT = Number.NaN;
   private shown = '';
+  private covered = false;
 
   constructor(
     private readonly host: TrackHost,
@@ -124,8 +127,9 @@ class TrackDrawing {
     this.dirty = true;
   }
 
-  update(t: number, live: boolean, historyS: number, leaveMovers: boolean): void {
-    if (!this.dirty && t === this.lastT) return;
+  update(t: number, live: boolean, historyS: number, leaveMovers: boolean, covered = false): void {
+    if (!this.dirty && t === this.lastT && covered === this.covered) return;
+    this.covered = covered;
     this.dirty = false;
     this.lastT = t;
     const { frames, fps, history_s } = this.index;
@@ -139,7 +143,8 @@ class TrackDrawing {
     const { current, past } = shownAt(frames, t, history);
     // Only a frame that is decoded is on show: the layer has holes while a seek loads, and never an old frame in the place of the new.
     const ready = (frame: { key: string } | null): string | null => (frame && this.sheets.get(frame.key) ? frame.key : null);
-    this.show(past.map(ready).filter((key): key is string => key !== null), ready(current), t, leaveMovers);
+    const now = ready(current); // loaded where the replay covers it too: the sheet is there the moment the replay is not
+    this.show(past.map(ready).filter((key): key is string => key !== null), covered ? null : now, t, leaveMovers);
   }
 
   /** Puts on show the sheets of ``past`` (their still triangles) and of ``current`` (all of them), by key. */
@@ -204,10 +209,10 @@ interface TrackLayerProps extends TrackProp {
   host: TrackHost | null;
 }
 
-export const TrackLayer: React.FC<TrackLayerProps> = ({ host, index, base, live, historyS, clock, objects }) => {
+export const TrackLayer: React.FC<TrackLayerProps> = ({ host, index, base, live, historyS, clock, objects, covers }) => {
   const leaveMovers = !!objects;
-  const now = useRef({ live, historyS, clock, leaveMovers });
-  now.current = { live, historyS, clock, leaveMovers };
+  const now = useRef({ live, historyS, clock, leaveMovers, covers });
+  now.current = { live, historyS, clock, leaveMovers, covers };
   const drawing = useRef<TrackDrawing | null>(null);
 
   useEffect(() => {
@@ -218,8 +223,8 @@ export const TrackLayer: React.FC<TrackLayerProps> = ({ host, index, base, live,
     const tick = () => {
       frame = requestAnimationFrame(tick);
       if (document.visibilityState !== 'visible') return;
-      const { live, historyS, clock, leaveMovers } = now.current;
-      made.update(clock(), live, historyS, leaveMovers);
+      const { live, historyS, clock, leaveMovers, covers } = now.current;
+      made.update(clock(), live, historyS, leaveMovers, !!covers?.current);
     };
     frame = requestAnimationFrame(tick);
     return () => {

@@ -19,6 +19,11 @@ recording, cannot bring it back. Then everything it holds leaves the source file
 
 What is derived from them (the search database, notes, timeline, review, week) is the caller's to
 rebuild (``api.py``). The vault's own copies are gone; a backup made before is not reached.
+
+Jobs that write in a recording's folder are stopped first (``holds``). A folder that goes is marked (``MARK``) before anything in it goes, and the
+mark goes last, after what says that the day has it: a file that a program holds open, which Windows does not let go, is tried again for ``HELD_S``,
+and what is there even then is named in the deletion (``left``). The next deletion on any day finds the mark and takes the rest, and so does the API as it
+starts (``finish``).
 """
 
 from __future__ import annotations
@@ -27,47 +32,72 @@ import contextlib
 import csv
 import io
 import json
+import os
 import shutil
 import subprocess
+import time
 import zipfile
 from collections import Counter
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from . import holds
+from .holds import MARK
 from .time import instant
 from .vault import DELETIONS, Record, Vault, overlaps, read_json, read_lines, record_bounds, stored, text_lines
 
 Span = tuple[datetime, datetime]
 DERIVED = ("splat", "mesh", "speech", "imagined")  # vault/derived/<kind>/<date>/<moment>: made from a recording
+HELD_S = 5.0  # how long a deletion tries again, in all, for files that a program holds open (a player closing, FFmpeg ending). Chosen
+HELD_POLL_S = 0.25
+# A folder of a recording without a ``meta.json`` in which nothing has changed for this long is what a deletion left when a file was held
+# (before 2026-12-24 it took ``meta.json`` first), and not one that an import is writing. Chosen
+ABANDONED_S = 3600.0
+SAID = (
+    "meta.json",
+    "memory.json",
+    "items.json",
+)  # what a day finds its recordings, memories and items by: they go first, or it would list a half
+KINDS = {
+    "moments": "recordings",
+    "memories": "memories",
+    "items": "item sets",
+}  # a day's folders, and what a deletion counts in them
 
 
 def forget(vault: Vault, day: str, span: Span, *, reason: str | None = None, now: datetime | None = None) -> Record:
     """Delete ``span`` (t0, t1) of ``day`` from the vault's sources. Returns the deletion as
-    ``deletions.jsonl`` keeps it: the span, when, the reason given, and what went, per kind."""
+    ``deletions.jsonl`` keeps it: the span, when, the reason given, and what went, per kind; and, only where some file could not be
+    removed, ``left``: those files, from the vault's root."""
     t0, t1 = span
     if not t0 < t1:
         raise ValueError("The span must end after it starts")
     removed: Counter[str] = Counter()
-    with vault.lock:
+    held = _Held()
+    with holds.cleared([*_recordings(vault, day, span), *_marked(vault)]) as busy, vault.lock:
         audio_cuts = _audio_overlapping(vault, span)
         if audio_cuts and shutil.which("ffmpeg") is None:
             raise RuntimeError("Cutting the span out of a kept hour of sound needs FFmpeg on the PATH")
         when = (now or datetime.now(UTC)).isoformat(timespec="seconds")
         record = {"t0": t0.isoformat(), "t1": t1.isoformat(), "at": when, "date": day, "reason": reason, "removed": {}}
         vault.append_lines(vault.root / DELETIONS, [record])
+        _finish(vault, held, busy, removed)
         folder = vault.root / "capture" / day
         for name in sorted({p.name.removesuffix(".zst") for p in folder.glob("*.jsonl*")}):
             removed["capture"] += _filter_lines(vault, folder / name, span)  # plain or compacted
         gone = set()  # the recordings that went
         if (vault.day_path(day, must_exist=False) / "day.json").is_file():  # a phone or sample day
-            gone = _day_files(vault, day, span, removed)
-        _memories(vault, span, gone, removed)
-        _items(vault, day, span, gone, removed)
+            gone = _day_files(vault, day, span, removed, held, busy)
+        _memories(vault, span, gone, removed, held)
+        _items(vault, day, span, gone, removed, held)
         _sensor_sources(vault, span, removed)
         _audio_sources(vault, audio_cuts, span, removed)
         _imported(vault, span, removed)
         vault.invalidate_index(day)
         record["removed"] = dict(removed)
+        if held.left:
+            record["left"] = sorted(p.relative_to(vault.root).as_posix() for p in held.left)
         kept = read_lines(vault.root / DELETIONS)
         vault.write_lines(vault.root / DELETIONS, [*kept[:-1], record])  # with what went
     return record
@@ -76,6 +106,96 @@ def forget(vault: Vault, day: str, span: Span, *, reason: str | None = None, now
 def deletions(vault: Vault, day: str) -> list[Record]:
     """The deletions made from ``day``, oldest first."""
     return [r for r in read_lines(vault.root / DELETIONS) if r.get("date") == day]
+
+
+class _Held:
+    """The time that one deletion has for files that are held open, and the files that were there after it."""
+
+    def __init__(self) -> None:
+        self.until: float | None = None  # from the first held file on
+        self.left: list[Path] = []
+
+    def again(self) -> bool:
+        """Whether to try once more, after a moment."""
+        now = time.monotonic()
+        self.until = now + HELD_S if self.until is None else self.until
+        if now >= self.until:
+            return False
+        time.sleep(HELD_POLL_S)
+        return True
+
+
+def finish(vault: Vault) -> list[str]:
+    """Take what earlier deletions could not (``MARK``), as the API starts: what held it may be gone. The files that are there still, from the vault's root."""
+    held = _Held()
+    with holds.cleared(_marked(vault)) as busy, vault.lock:
+        _finish(vault, held, busy, Counter())
+    return sorted(p.relative_to(vault.root).as_posix() for p in held.left)
+
+
+def _marked(vault: Vault) -> list[Path]:
+    """The folders of days and of what was made from recordings (``DERIVED``) that a deletion has begun on."""
+    return [p.parent for at in ("????-??-??/*/*", "derived/*/*/*") for p in sorted(vault.root.glob(f"{at}/{MARK}"))]
+
+
+def _finish(vault: Vault, held: _Held, busy: Collection[Path], removed: Counter[str]) -> None:
+    for folder in _marked(vault):
+        gone = _erase(folder, held, busy=folder in busy)
+        if gone and folder.parent.name in KINDS:
+            removed[KINDS[folder.parent.name]] += 1
+
+
+def _erase(folder: Path, held: _Held, *, busy: bool = False) -> bool:
+    """Remove ``folder`` whole. Whether it is gone; else it is marked, and what is left of it is added to ``held``: so it is where a job is still ``busy``
+    in it and may write yet."""
+    if not folder.is_dir():
+        return True
+    mark = folder / MARK
+    mark.write_text("{}\n", encoding="utf-8")
+    for name in SAID:
+        with contextlib.suppress(OSError):
+            (folder / name).unlink(missing_ok=True)
+    stuck: list[Path] = []
+    for keep in (mark, None):
+        while stuck := _sweep(folder, keep):
+            if not held.again():
+                break
+        if not stuck and busy:
+            stuck = [folder]
+        if stuck:
+            held.left += stuck
+            with contextlib.suppress(OSError):  # it may be what went last
+                mark.write_text("{}\n", encoding="utf-8")
+            return False
+    return True
+
+
+def _sweep(folder: Path, keep: Path | None) -> list[Path]:
+    """Remove all of ``folder`` that can be, but for the file ``keep`` and the folder itself with it; the files (or the folders, where only they are left)
+    that could not be."""
+    files, folders = [], []
+    for at, _, names in os.walk(folder, topdown=False):
+        here = Path(at)
+        for path in (here / name for name in names):
+            if path == keep:
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    path.chmod(0o666)  # a read-only file does not go on Windows: it does the next time
+                files.append(path)
+        if keep is not None and here == folder:
+            continue
+        try:
+            for link in [
+                p for p in here.iterdir() if p.is_symlink()
+            ]:  # to a folder: ``walk`` neither follows nor names it
+                link.unlink()
+            here.rmdir()
+        except OSError:
+            folders.append(here)
+    return files or folders
 
 
 def _filter_lines(vault: Vault, path: Path, span: Span) -> int:
@@ -98,18 +218,31 @@ def _hit(record: Record, span: Span) -> bool:
     return bounds is not None and overlaps(*bounds, span)
 
 
-def _day_files(vault: Vault, day: str, span: Span, removed: Counter[str]) -> set[str]:
+def _recordings(vault: Vault, day: str, span: Span) -> list[Path]:
+    """The folders of the day's recordings that overlap the span; and those that a deletion of before there were marks left without the ``meta.json``
+    that says when they were: they cannot be shown to lie outside the span, so they go with any deletion on their day."""
+    found = []
+    for folder in sorted((vault.day_path(day, must_exist=False) / "moments").glob("*/")):
+        if (folder / "meta.json").is_file():
+            meta = read_json(folder / "meta.json")
+            start = instant(meta["t0"])
+            if overlaps(start, start + timedelta(seconds=float(meta.get("duration_s") or 0)), span):
+                found.append(folder)
+        elif time.time() - max((p.stat().st_mtime for p in [folder, *folder.rglob("*")]), default=0) > ABANDONED_S:
+            found.append(folder)
+    return found
+
+
+def _day_files(
+    vault: Vault, day: str, span: Span, removed: Counter[str], held: _Held, busy: Collection[Path]
+) -> set[str]:
     path = vault.day_path(day)
     gone: set[str] = set()  # ids of the events and recordings that went
-    for moment in sorted((path / "moments").glob("*/meta.json")):
-        meta = read_json(moment)
-        start = instant(meta["t0"])
-        if overlaps(start, start + timedelta(seconds=float(meta.get("duration_s") or 0)), span):
-            gone.add(meta["id"])
-            shutil.rmtree(moment.parent)
-            for kind in DERIVED:
-                shutil.rmtree(vault.root / "derived" / kind / day / meta["id"], ignore_errors=True)
-    removed["recordings"] += len(gone)
+    for folder in _recordings(vault, day, span):
+        gone.add(folder.name)
+        for kind in DERIVED:
+            _erase(vault.root / "derived" / kind / day / folder.name, held)
+        removed["recordings"] += _erase(folder, held, busy=folder in busy)
     events = read_lines(path / "events.jsonl")
     keep = [e for e in events if not _hit(e, span) and e.get("moment_id") not in gone]
     gone |= {e["id"] for e in events} - {e["id"] for e in keep}
@@ -158,17 +291,16 @@ def _day_files(vault: Vault, day: str, span: Span, removed: Counter[str]) -> set
     return gone
 
 
-def _memories(vault: Vault, span: Span, gone: set[str], removed: Counter[str]) -> None:
+def _memories(vault: Vault, span: Span, gone: set[str], removed: Counter[str], held: _Held) -> None:
     """A memory (``docs/memories.md``) whose photo was taken in the span, or that is a frame of a
     recording that went, goes whole: its photo, its scene and its films."""
     for meta_path in vault.root.glob("????-??-??/memories/mem_*/memory.json"):
         source = (read_json(meta_path) or {}).get("source") or {}
         if source.get("moment") in gone or _taken_in(source, span):
-            shutil.rmtree(meta_path.parent)
-            removed["memories"] += 1
+            removed["memories"] += _erase(meta_path.parent, held)
 
 
-def _items(vault: Vault, day: str, span: Span, gone: set[str], removed: Counter[str]) -> None:
+def _items(vault: Vault, day: str, span: Span, gone: set[str], removed: Counter[str], held: _Held) -> None:
     """A set of items (``docs/items.md``) goes whole when it was made from a scan that went, or
     from a recording that overlaps the span. A set that says neither cannot be shown to lie
     outside the span, so it goes with any deletion on the day it is filed under."""
@@ -183,8 +315,7 @@ def _items(vault: Vault, day: str, span: Span, gone: set[str], removed: Counter[
         else:
             inside = path.parents[2].name == day
         if inside or source.get("moment") in gone:
-            shutil.rmtree(path.parent)
-            removed["item sets"] += 1
+            removed["item sets"] += _erase(path.parent, held)
 
 
 def _taken_in(source: Record, span: Span) -> bool:

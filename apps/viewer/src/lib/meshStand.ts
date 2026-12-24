@@ -3,11 +3,16 @@ import type { Vec3 } from './meshFrames';
 /**
  * Where the mesh view's camera stands while it follows the phone: on the phone, as the video was
  * taken; behind it, a little above; or high above it, looking down ahead of it. How far back and
- * how high comes from the size of the scan (``standUnit``), not from metres fixed in advance.
+ * how high comes from the size of the scan (``standUnit``), not from metres fixed in advance. ``phone`` is
+ * for a scan with a replay (docs/scan-replay.md): half a metre behind the phone, on its path without its shake.
  */
-export type Stand = 'camera' | 'behind' | 'above';
+export type Stand = 'phone' | 'camera' | 'behind' | 'above';
 
+/** The stands of every scan. */
 export const STANDS: readonly Stand[] = ['camera', 'behind', 'above'];
+
+/** Whether ``stand`` is on the phone or as good as: the phone's marker and its path would be in the lens, and are not drawn. */
+export const onPhone = (stand: Stand): boolean => stand === 'camera' || stand === 'phone';
 
 /** A mesh's bounding box, in the world's metres. */
 export interface Bounds {
@@ -35,6 +40,13 @@ const OFFSETS = {
 
 /** Metres ahead of the phone that the camera on the phone looks at (the orbit controls' pivot). */
 const LOOK_AHEAD_M = 3;
+
+/** How far behind the phone the stand ``phone`` is, metres: of the 13 places measured in the simulated walk (on the path to 2 m off it) the replay
+ *  scored best here (LPIPS 0.184, 0.202 on the path itself: docs/scan-replay.md), and the picture's own edge is just out of view. */
+export const PHONE_BACK_M = 0.5;
+
+/** Seconds of the path's smoothing at the stand ``phone`` (a Gaussian's deviation): enough for a hand's shake and a step's bounce, short of a turn. Chosen on a real walk, not measured. */
+const PATH_SMOOTH_S = 0.4;
 
 /** A direction along the ground: a unit vector (x, z). */
 export type Heading = readonly [number, number];
@@ -99,9 +111,31 @@ export function smoothedHeading(times: readonly number[], forwards: readonly (re
   return n && length / n >= MIN_HEADING_RUN ? [x / length, z / length] : last;
 }
 
+/** A path walked: where it was (``positions``) and looked (``forwards``, unit) at ``times``, ascending. */
+export interface Path {
+  times: readonly number[];
+  positions: readonly (readonly number[])[];
+  forwards: readonly (readonly number[])[];
+}
+
+/** Where ``path`` was and looked at ``at`` seconds, without its shake: the mean of its samples weighted by a Gaussian of ``PATH_SMOOTH_S``, ``at`` held to its span. */
+export function smoothedPose(path: Path, at: number): { position: Vec3; forward: Vec3 } {
+  const { times } = path;
+  const centre = Math.min(Math.max(at, times[0]), times[times.length - 1]);
+  const weights = times.map((t) => Math.exp(-0.5 * ((t - centre) / PATH_SMOOTH_S) ** 2));
+  const total = weights.reduce((sum, w) => sum + w, 0);
+  const mean = (samples: Path['positions'], axis: number): number => samples.reduce((sum, sample, k) => sum + weights[k] * sample[axis], 0) / total;
+  const forward = [0, 1, 2].map((axis) => mean(path.forwards, axis));
+  const length = Math.hypot(...forward) || 1;
+  return {
+    position: [mean(path.positions, 0), mean(path.positions, 1), mean(path.positions, 2)],
+    forward: [forward[0] / length, forward[1] / length, forward[2] / length],
+  };
+}
+
 /**
  * The camera's position and the point it looks at for a phone at ``position`` looking along
- * ``forward`` (unit): on the phone, 3 m ahead; or, behind and above, a position off the phone by the
+ * ``forward`` (unit): on the phone, 3 m ahead; ``PHONE_BACK_M`` behind it, looking as it looks (``phone``, given ``smoothedPose``); or, behind and above, a position off the phone by the
  * stand's offsets along ``heading`` (``smoothedHeading``) and the point ahead of it. The position
  * is the phone's own, not smoothed, so that what marks the phone is where it was.
  */
@@ -113,6 +147,10 @@ export function standView(stand: Stand, position: Vec3, forward: Vec3, heading: 
     };
   }
   const [hx, hz] = heading;
+  if (stand === 'phone') {
+    const back = [position[0] - hx * PHONE_BACK_M, position[1], position[2] - hz * PHONE_BACK_M] as const;
+    return { position: back, target: [back[0] + LOOK_AHEAD_M * forward[0], back[1] + LOOK_AHEAD_M * forward[1], back[2] + LOOK_AHEAD_M * forward[2]] };
+  }
   const unit = standUnit(bounds);
   const { back, rise, ahead } = OFFSETS[stand];
   return {

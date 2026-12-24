@@ -42,10 +42,10 @@ Work = Callable[
 Imagine = Callable[[Step, Callable[[], bool], int], Record]
 # What waiting work is ranked by, the lower first: every scan goes before any track, every track before any painting and every
 # painting before any training. A track needs the depth models, which a painting takes off the card (``imagined.job``); a
-# training trains on what the painting made (its painted views, ``splat.dataset.add_imagined``), and the painting's card memory
+# training trains on the track's frames (``splat.dense``) and, where it is told to, on the painted views; the painting's card memory
 # (docs/imagined-server.md, "What it costs") does not fit beside Brush's. A painting that gives way to a video is queued again at its rank, so it still runs before
 # its moment's training. A splat trained again (``api.videos.retrain_later``: trained with its people in it, or without the
-# painted views its moment has now) is a training too, but waits behind every other job: what a new video makes is wanted first.
+# track its moment has now) is a training too, but waits behind every other job: what a new video makes is wanted first.
 VIDEO, TRACK, IMAGINE, SPLAT, AGAIN = 0, 1, 2, 3, 4
 RANK = {"video": VIDEO, "track": TRACK, "imagine": IMAGINE, "splat": SPLAT}
 WORDS = {  # what the log says and what the job says (a failure that is not meant for people) when work fails

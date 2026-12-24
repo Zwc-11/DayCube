@@ -101,7 +101,7 @@ OpenCV 4; the rest of DayCube has numpy 2 and OpenCV 5). It scans a video droppe
 ([splat](splat.md)) and gives the items their camera poses ([items](items.md)). It is about 7 GB: the
 environment about 5 GB (PyTorch for CUDA 12.8; `torch\lib` alone is 4.2 GB), the two models a scan runs
 (DA3-BASE and DA3METRIC-LARGE) 1.8 GB, measured on an RTX 5070, and the person model (RF-DETR-Seg Medium) 136 MiB
-(`PEOPLE_BYTES` in `poses.py`, the size Roboflow's server lists). Its `--fetch` also installs the trainer, Brush (the version pinned in `splat/brush.py`), so a scan is trained without a download; a failed trainer download leaves the pack installed and its scans untrained.
+(`PEOPLE_BYTES` in `poses.py`, the size Roboflow's server lists), and the matching models that put a scan's cameras right (ALIKED and LightGlue, 50 MB; `MATCHING`). Its `--fetch` also installs the trainer, Brush (the version pinned in `splat/brush.py`), so a scan is trained without a download; a failed trainer download leaves the pack installed and its scans untrained.
 - **The models are fetched at install time.** After the sync, the app runs the pack's interpreter on
   `src\services\ingest\ingest\items\poses.py --fetch`, which loads each of the app's depth models once
   (`MODELS` in that file: DA3-SMALL for the items, DA3-BASE and DA3METRIC-LARGE for scans) and so downloads
@@ -137,14 +137,15 @@ environment about 5 GB (PyTorch for CUDA 12.8; `torch\lib` alone is 4.2 GB), the
   without them reads as it always did.
 
 **Imagined views** (`painter`, `services/painter`) is Wan 2.1 VACE 1.3B (diffusers, PyTorch for CUDA 12.8) in an
-environment of its own, which paints what a dropped video never saw, in the background, after its scan
-([imagined-server](imagined-server.md)). It is about 30 GB: the environment 4.85 GB installed on Windows (7.35 GB on
+environment of its own, which paints what a dropped video never saw. **No scan asks for it at present**: its paintings were
+farther from the truth than the video's own sky and ground colours, so it is off until a setting of it beats them
+([imagined-server](imagined-server.md)), and there is no need to install it. It is about 30 GB: the environment 4.85 GB installed on Windows (7.35 GB on
 Linux; computed from the wheels, not installed here) and the model 19.04 GB.
 - **The model is fetched at install time**, as the poses pack's are: after the sync the app runs the pack's interpreter
   on `src\services\painter\paint.py --fetch Wan-AI/Wan2.1-VACE-1.3B-diffusers`, into the same cache and the same
   `packs\painter.log`. If it fails, the install fails: `the painting model could not be fetched; see <log>`.
-- **It is found without a restart**, as the poses pack is: the app always sets `DAYCUBE_PAINTER_PYTHON`. A scan is
-  painted only where the file exists and the depth models run on a GPU; nothing fails without it, the scan is as it was.
+- **It is found without a restart**, as the poses pack is: the app always sets `DAYCUBE_PAINTER_PYTHON`. Without it nothing
+  fails: a scan is what it is with it.
 
 `DayCube.exe --install-pack <speech|recon|poses|painter>` installs a pack with the code of the tools window's button
 and the fetch above. It opens no window and starts no service, prints the end of the pack's log and the

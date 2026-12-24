@@ -9,6 +9,8 @@ dependencies = [
   "depth-anything-3==0.1.1",  # code and the DA3-SMALL weights: Apache-2.0
   "rfdetr==1.12.1",           # RF-DETR-Seg, the people masks (ingest/videoscan/people.py): code and segmentation weights Apache-2.0
   "addict>=2.4,<3",           # imported by the package, missing from its requirements
+  "kornia>=0.8,<1",           # the scan's keypoints and matches (ALIKED BSD-3, LightGlue Apache-2.0; ingest/videoscan/bundle.py): Apache-2.0
+  "pycolmap>=4.2,<5",         # COLMAP: which of those matches one motion of the camera explains (depth-anything-3 asks for it too, at no version): BSD-3
   "torch==2.9.1",
   "torchvision==0.24.1+cu128 ; sys_platform == 'win32'",
   "torchvision==0.24.1+cpu ; sys_platform != 'win32'",

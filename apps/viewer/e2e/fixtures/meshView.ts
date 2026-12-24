@@ -2,13 +2,13 @@ import type { Page } from '@playwright/test';
 
 // What the specs that look at a mesh view share: a glTF binary to serve as the scan's mesh, a picture to serve as a frame of it, and the colour the view's canvas shows where a world spot is.
 
-/** A glTF binary of triangles: positions (xyz), a linear colour (rgb) for each vertex, and the indices. */
-export function glb(positions: number[], colours: number[], indices: number[]): Buffer {
+/** A glTF binary of triangles: positions (xyz), a linear colour (rgb) for each vertex, and the indices. ``generator``: what the file says wrote it. */
+export function glb(positions: number[], colours: number[], indices: number[], generator?: string): Buffer {
   const bin = Buffer.concat([Buffer.from(new Float32Array(positions).buffer), Buffer.from(new Float32Array(colours).buffer), Buffer.from(new Uint16Array(indices).buffer)]);
   const [a, b] = [positions.length * 4, indices.length * 2];
   const axis = (k: number) => positions.filter((_, i) => i % 3 === k);
   const gltf = {
-    asset: { version: '2.0' },
+    asset: { version: '2.0', generator },
     scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0 }],
     meshes: [{ primitives: [{ attributes: { POSITION: 0, COLOR_0: 1 }, indices: 2 }] }],
     buffers: [{ byteLength: bin.length }],
@@ -40,7 +40,7 @@ export function glb(positions: number[], colours: number[], indices: number[]): 
 }
 
 /** Horizontal quads (y, x range, z range, linear rgb) as a glTF binary. */
-export function flatQuadsGlb(quads: { y: number; x: [number, number]; z: [number, number]; colour: [number, number, number] }[]): Buffer {
+export function flatQuadsGlb(quads: { y: number; x: [number, number]; z: [number, number]; colour: [number, number, number] }[], generator?: string): Buffer {
   const positions: number[] = [];
   const colours: number[] = [];
   const indices: number[] = [];
@@ -49,7 +49,7 @@ export function flatQuadsGlb(quads: { y: number; x: [number, number]; z: [number
     for (let i = 0; i < 4; i++) colours.push(...colour);
     indices.push(...[0, 1, 2, 0, 2, 3].map((i) => 4 * k + i));
   });
-  return glb(positions, colours, indices);
+  return glb(positions, colours, indices, generator);
 }
 
 /** The colour (rgb) the canvas inside ``view`` (a selector) shows where each world spot is drawn, seen by the camera of the mesh view mounted

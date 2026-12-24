@@ -293,7 +293,10 @@ const PrivacySection: React.FC<SettingsProps> = ({
               {deletions.map((d) => (
                 <tr key={d.id}>
                   <td>{formatRange(d.t0, d.t1)}</td>
-                  <td>{d.purgedEventsCount}</td>
+                  <td>
+                    {d.purgedEventsCount}
+                    {d.heldFiles > 0 && `; ${d.heldFiles} ${d.heldFiles === 1 ? 'file is' : 'files are'} in use and still there: close what shows them and delete the range again`}
+                  </td>
                   <td>{d.reason}</td>
                   <td>{new Date(d.appliedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</td>
                 </tr>
