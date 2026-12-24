@@ -15,6 +15,7 @@ test.beforeAll(async () => {
   folder = await makeTrackFolder();
 });
 test.afterAll(() => folder?.dispose());
+test.afterEach(({ page }) => page.unrouteAll({ behavior: 'ignoreErrors' })); // a walk asks for painted views again and again, and may be asking as the page goes
 
 const VIEW = '[role="dialog"] [data-testid="mesh-view"]';
 interface Walk { x: number; y: number; z: number; yaw: number; vx: number; vz: number; reach: number; solid: boolean; locked: boolean }
@@ -189,19 +190,22 @@ test('keys that a person types, and the page\'s own shortcuts, are not the walk\
   expect(to.z).toBeLessThan(from.z - 0.3);
 });
 
-test('a scan of before replays, and one whose photographs are off, cannot be walked in', async ({ page }) => {
-  const { dialog, answers } = await open(page, { replay: null });
-  await expect(dialog.getByRole('group', { name: 'Stand' })).toBeVisible();
+test('a scan of before replays has no walk, and is as it was', async ({ page }) => {
+  const { dialog } = await open(page, { replay: null });
+  await expect(dialog.getByRole('group', { name: 'Stand' }).getByRole('button')).toHaveCount(3);
   await expect(button(dialog)).toHaveCount(0);
-  answers.replay = REPLAY;
-  await page.unrouteAll();
-  const again = await open(page);
-  await expect(button(again.dialog)).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Photos' })).toHaveCount(0);
+});
+
+test('the photographs switched off end the walk: it is made of them', async ({ page }) => {
   await noLock(page);
-  await begin(page, again.dialog);
-  await again.dialog.getByRole('button', { name: 'Photos' }).click();
-  await expect(button(again.dialog)).toHaveCount(0);
+  const { dialog } = await open(page);
+  await begin(page, dialog);
+  await dialog.getByRole('button', { name: 'Photos' }).click();
+  await expect(button(dialog)).toHaveCount(0);
   await expect.poll(() => walk(page)).toBeNull();
+  await dialog.getByRole('button', { name: 'Photos' }).click();
+  await expect(button(dialog)).toHaveAttribute('aria-pressed', 'false'); // and it does not begin again by itself
 });
 
 const painted = (page: Page) => page.evaluate(() => (window as unknown as { __painted?: { views: number; drawn: number; heldMs: number } }).__painted ?? null);

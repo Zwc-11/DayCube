@@ -3812,7 +3812,7 @@ button.np-link:hover {
 /* Walking in a scan (components/live/WalkLayer.tsx): what is said, the buttons, and the stick for a thumb. */
 .walk {
   position: absolute;
-  inset: 0;
+  inset: 0 0 auto;
   z-index: 2;
   pointer-events: none;
 }

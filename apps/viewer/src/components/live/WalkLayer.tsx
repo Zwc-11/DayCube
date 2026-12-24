@@ -235,8 +235,18 @@ export const WalkLayer: React.FC<WalkLayerProps> = ({ host, track, mesh, ground,
     };
   }, [host, index, clock, mesh, ground]);
 
+  // Over the picture alone: what is under it in the scan's dialog is not covered.
+  const [high, setHigh] = useState(0);
+  useEffect(() => {
+    const element = host?.element;
+    if (!element) return;
+    const size = new ResizeObserver(() => setHigh(element.clientHeight));
+    size.observe(element);
+    return () => size.disconnect();
+  }, [host]);
+
   return (
-    <div className="walk">
+    <div className="walk" style={{ height: high }}>
       {imagined && painted && <PaintedLayer host={host} painted={painted} onShown={onPainted} />}
       {off && <p className="walk__note" role="status">Little was filmed here. The picture falls apart.</p>}
       <div className="walk__bar">
