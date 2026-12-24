@@ -23,7 +23,7 @@ The launcher uses the repository's recon environment and installed Three.js buil
 | ALIKED, LightGlue (kornia) | Camera motion | BSD-3-Clause, Apache-2.0 |
 | Wan 2.1 VACE 1.3B | Painting unseen ground and views, optional | Apache-2.0. The street adapter was trained on dashcam clips whose rights were not checked: it is a local file, not part of the repository, and not to be shipped |
 
-**Every number on this page was measured with the Large model** (and, where it says so, its adapter). The Small model is lighter and less exact; the live world has not been measured with it. To repeat a measurement, start with `--depth-model large`.
+**Every number on this page was measured with the Large model** (and, where it says so, its adapter). The Small model is lighter; how exact the live world is with it has not been measured, nor its speed on a graphics card. It runs: on two processor cores, without one, 20 frames of the simulated walk (`fixtures/video-walk/walk.mp4`, 1 a second) took 2.3 s each (`eval/benchmark_live_world.py`). To repeat a measurement, start with `--depth-model large`.
 
 Painting needs four packages that the recon environment does not have. They are not in its lock, since the app's 3D pack is installed from that. Install them beside it, and again whenever `uv sync` (or `update.cmd`) has run there:
 
