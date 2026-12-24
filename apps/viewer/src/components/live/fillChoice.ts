@@ -9,6 +9,8 @@ import type { ReplayPhotos } from './replayPhotos';
 const MOVE_M = 0.15;
 const COS_TURN = Math.cos((5 * Math.PI) / 180);
 const FRAMES_ON = 5;
+/** ... but not before the last choice is drawn, or a view that moves would never see one; nor later than this after it, ms, where a photograph is slow to come. */
+const LATE_MS = 1000;
 
 /** What ``camera`` sees, as the choice of photographs takes it. */
 export function viewOf(camera: PerspectiveCamera): View {
@@ -28,6 +30,7 @@ export class FillChoice {
   private drawn: readonly TrackFrame[] = [];
   private next: readonly TrackFrame[] = [];
   private sent = true;
+  private chosen = 0;
 
   constructor(frames: readonly TrackFrame[], private readonly photos: ReplayPhotos) {
     this.list(frames);
@@ -43,15 +46,16 @@ export class FillChoice {
 
   /** The photographs to draw for ``camera``, the most useful first, beside those that ``plan`` draws of the still world. */
   at(camera: PerspectiveCamera, plan: ReplayPlan | null): number[] {
+    if (this.sent && this.next.every((frame) => this.photos.settled(frame.key))) this.drawn = this.next;
     const view = viewOf(camera);
     const covered = plan ? plan.sources.filter((s) => s.rank >= 0).map((s) => s.frame) : [];
     const time = covered.length ? Math.floor(plan!.nearest / FRAMES_ON) : -1;
-    if (!this.same(view) || time !== this.time) {
-      [this.view, this.time] = [view, time];
+    const now = performance.now();
+    if ((this.settled || now - this.chosen > LATE_MS) && (!this.same(view) || time !== this.time)) {
+      [this.view, this.time, this.chosen] = [view, time, now];
       this.next = fillersOf(this.shots, view, covered, this.places(this.next)).map((k) => this.frames[k]);
       this.sent = false;
     }
-    if (this.sent && this.next.every((frame) => this.photos.settled(frame.key))) this.drawn = this.next;
     return this.places(this.drawn);
   }
 

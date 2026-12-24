@@ -206,7 +206,8 @@ class ReplayDrawing {
       still = stillAt(away, this.splat);
     }
     const fills = plan && camera && this.fill ? this.fill.at(camera as PerspectiveCamera, plan) : [];
-    this.photos.request(plan ? [...wantedPhotos(frames, plan), ...(this.fill?.wanted() ?? [])] : []);
+    const wanted = plan ? wantedPhotos(frames, plan) : []; // what the time draws, then what it will
+    this.photos.request([...wanted.slice(0, plan?.sources.length), ...(plan && this.fill ? this.fill.wanted() : []), ...wanted.slice(plan?.sources.length)]);
     // Until the time's own photograph is in, nothing is shown, but to somebody who walks: the place is there before the people in it.
     this.plan = plan && (this.photos.get(frames[plan.nearest].key) || (walking && fills.length)) ? plan : null;
     const drawn = this.plan ? this.plan.sources.filter((s) => this.set(s)) : [];

@@ -134,6 +134,41 @@ test('a drag turns the look; a wall stops the walker; looking back, where nothin
   expect((await walk(page))!.reach).toBeLessThan(0.1);
 });
 
+test('where the page may hold the mouse it turns the look, and letting it go is the Escape that leaves; another window is not', async ({ page }) => {
+  // A browser without a screen has no mouse to hold: what the page is told is played here.
+  await page.addInitScript(() => {
+    let held: Element | null = null;
+    const tell = (next: Element | null) => { held = next; document.dispatchEvent(new Event('pointerlockchange')); };
+    Object.defineProperty(document, 'pointerLockElement', { get: () => held });
+    Element.prototype.requestPointerLock = function (this: Element) { tell(this); return Promise.resolve(); };
+    document.exitPointerLock = () => tell(null);
+    let focus = true;
+    document.hasFocus = () => focus;
+    Object.assign(window, { __free: (still: boolean) => { focus = still; tell(null); } });
+  });
+  const { dialog } = await open(page);
+  await begin(page, dialog);
+  await expect.poll(async () => (await walk(page))!.locked).toBe(true);
+  const move = (x: number) => page.locator(VIEW).evaluate((view, by) => view.dispatchEvent(new PointerEvent('pointermove', { movementX: by, pointerId: 1 })), x);
+  await move(250);
+  await expect.poll(async () => (await walk(page))!.yaw).toBeCloseTo(-Math.PI / 5, 1); // the mouse to the right: the look to the right
+  const free = (still: boolean) => page.evaluate((focus) => (window as unknown as { __free: (focus: boolean) => void }).__free(focus), still);
+  await free(false); // the person went to another window
+  await page.waitForTimeout(400);
+  expect(await walk(page)).toMatchObject({ locked: false });
+  await page.locator(VIEW).click();
+  await expect.poll(async () => (await walk(page))!.locked).toBe(true);
+  await page.keyboard.press('Control+k'); // a field to type in gives the mouse back, and the walk goes on
+  await expect.poll(async () => (await walk(page))?.locked).toBe(false);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(300);
+  await page.locator(VIEW).click();
+  await expect.poll(async () => (await walk(page))?.locked).toBe(true);
+  await free(true);
+  await expect.poll(() => walk(page)).toBeNull();
+  await expect(dialog).toBeVisible();
+});
+
 test('keys that a person types, and the page\'s own shortcuts, are not the walk\'s', async ({ page }) => {
   await noLock(page);
   const { dialog } = await open(page);

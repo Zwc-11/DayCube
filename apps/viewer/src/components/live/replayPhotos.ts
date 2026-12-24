@@ -40,29 +40,42 @@ async function bitmapOf(url: string, signal?: AbortSignal): Promise<ImageBitmap>
   return createImageBitmap(await response.blob(), AS_IT_IS);
 }
 
+interface Page {
+  image: Promise<ImageBitmap>;
+  /** Parts being cut out of it, and whether it is to go when they are. */
+  cuts: number;
+  gone: boolean;
+}
+
 /** The pages last used, each decoded once and off the page's thread. A photograph takes its own part of one: a quarter of a megabyte for the card, and not the page's sixteen. */
 class Pages {
-  private readonly kept = new Map<string, { page: Promise<ImageBitmap>; cuts: Promise<unknown>[] }>();
+  private readonly kept = new Map<string, Page>();
 
   async cut(url: string, x: number, y: number, width: number, height: number): Promise<ImageBitmap> {
-    const entry = this.kept.get(url) ?? { page: bitmapOf(url), cuts: [] };
+    const page = this.kept.get(url) ?? { image: bitmapOf(url), cuts: 0, gone: false };
     this.kept.delete(url);
-    this.kept.set(url, entry); // the last used is the last to go
+    this.kept.set(url, page); // the last used is the last to go
     for (const old of [...this.kept.keys()].slice(0, -PAGES)) this.drop(old);
-    const made = entry.page.then((page) => createImageBitmap(page, x, y, width, height, AS_IT_IS));
-    entry.cuts.push(made.catch(() => undefined));
+    page.cuts++;
     try {
-      return await made;
+      return await createImageBitmap(await page.image, x, y, width, height, AS_IT_IS);
     } catch (error) {
-      if (this.kept.get(url) === entry) this.kept.delete(url); // asked for again with the photograph's next try
+      if (this.kept.get(url) === page) this.kept.delete(url); // asked for again with the photograph's next try
       throw error;
+    } finally {
+      page.cuts--;
+      this.free(page);
     }
   }
 
   private drop(url: string): void {
-    const entry = this.kept.get(url);
+    const page = this.kept.get(url);
     this.kept.delete(url);
-    if (entry) void Promise.all(entry.cuts).then(() => entry.page).then((page) => page.close(), () => undefined);
+    if (page) this.free(Object.assign(page, { gone: true }));
+  }
+
+  private free(page: Page): void {
+    if (page.gone && !page.cuts) void page.image.then((image) => image.close(), () => undefined);
   }
 
   dispose(): void {

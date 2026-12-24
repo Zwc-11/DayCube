@@ -146,8 +146,12 @@ export const WalkLayer: React.FC<WalkLayerProps> = ({ host, track, mesh, ground,
       if (e.code === 'Space' && mine(e) && !usesArrows(e.target)) e.preventDefault(); // a button that has the focus is not pressed by it
     };
     const letGo = (): void => held.clear();
+    let given = false; // the mouse was given back here, and not by the person's Escape
     const onFocus = (e: FocusEvent): void => {
-      if (typed(e.target)) letGo();
+      if (!typed(e.target)) return;
+      letGo();
+      given = locked();
+      if (given) document.exitPointerLock();
     };
 
     // The look: the held mouse turns it, and a drag holds the place under the finger.
@@ -181,8 +185,8 @@ export const WalkLayer: React.FC<WalkLayerProps> = ({ host, track, mesh, ground,
     const onLock = (): void => {
       drag = null;
       // The browser keeps the Escape that lets the mouse go to itself: it means what it means here.
-      if (was && !locked()) window.setTimeout(() => alive && !locked() && document.hasFocus() && now.current.onLeave(), FOCUS_MS);
-      was = locked();
+      if (was && !locked() && !given) window.setTimeout(() => alive && !locked() && document.hasFocus() && now.current.onLeave(), FOCUS_MS);
+      [was, given] = [locked(), false];
     };
 
     const listen: [EventTarget, string, EventListener, boolean][] = [
