@@ -106,6 +106,8 @@ export interface ReplayStatus {
   settled: boolean;
   /** How much of the still place is the photographs': less than 1 over a trained splat alone, 0 while the replay shows nothing. */
   still: number;
+  /** How far a depth step is mixed with what is beside it, in pixels of the view (``SOFT``), as last drawn. */
+  soft: number;
   /** Whether a frame of it was drawn yet, or the GPU refused it. */
   state: 'untried' | 'drawn' | 'refused';
 }
@@ -142,6 +144,8 @@ class ReplayDrawing {
   private readonly size = new Vector2();
   private plan: ReplayPlan | null = null;
   private shown = '';
+  /** The focal length of the time's photograph over its height. Of the photograph, not of a slot: with nobody to draw, or nothing loaded, no slot has one yet. */
+  private lens = 1;
   /** ``refused``: the GPU would not link a program of it, or draw into its targets, and it is not shown again in this view. */
   private state: 'untried' | 'drawn' | 'refused' = 'untried';
   private readonly judged = new Set<WebGLProgram>();
@@ -197,6 +201,7 @@ class ReplayDrawing {
     const { camera } = this.host;
     let plan = live && this.state !== 'refused' ? planAt(frames, t, leaveMovers) : null;
     let still = 1;
+    if (plan) this.lens = frames[plan.nearest].K[1][1] / frames[plan.nearest].image.h;
     if (plan && camera) {
       trackPoseAt(frames, t, this.pose);
       camera.getWorldPosition(this.eye);
@@ -225,7 +230,7 @@ class ReplayDrawing {
       this.shown = now;
       this.host.touch();
     }
-    publish({ frame: this.plan ? frames[this.plan.nearest].key : null, t, photos: drawn.length, fills: filled.length, settled, still: shown ? still : 0, state: this.state });
+    publish({ frame: this.plan ? frames[this.plan.nearest].key : null, t, photos: drawn.length, fills: filled.length, settled, still: shown ? still : 0, soft: this.shared.uSoft.value, state: this.state });
     return shown && this.state === 'drawn';
   }
 
@@ -255,7 +260,7 @@ class ReplayDrawing {
       this.slots.forEach((slot, k) => {
         slot.visible = !!slot.userData.on && targetOf(k) === which;
       });
-      this.shared.uSoft.value = SOFT * ((0.5 * this.size.y * lift[5]) / (this.slots[PIECES_SLOT].material.uniforms.uLens.value.y * this.index.height)); // pixels to a sample
+      this.shared.uSoft.value = SOFT * ((0.5 * this.size.y * lift[5]) / (this.lens * this.index.height)); // pixels to a sample
       if (this.state !== 'untried') return;
       const gl = renderer.getContext();
       if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) this.refuse('it cannot draw into its targets');
@@ -294,7 +299,7 @@ class ReplayDrawing {
     this.slots.forEach((slot) => slot.material.dispose());
     this.sheet.dispose();
     this.host.touch();
-    publish({ frame: null, t: Number.NaN, photos: 0, fills: 0, settled: true, still: 0, state: this.state });
+    publish({ frame: null, t: Number.NaN, photos: 0, fills: 0, settled: true, still: 0, soft: 0, state: this.state });
   }
 }
 

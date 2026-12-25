@@ -4,6 +4,7 @@ import { BODY_M } from '../src/lib/solid';
 import { PHONE_BACK_M } from '../src/lib/meshStand';
 import { DAY } from './fixtures/scanScene';
 import { TOLERANCE, away, drawnAt } from './fixtures/meshView';
+import { serveObjects } from './fixtures/objects';
 import { EYE_M, PAINTED_COLOUR, PLANE_M, REPLAY, type TrackAnswers, type TrackFolder, WALL_X, key, makeTrackFolder, serveTrack } from './fixtures/track';
 
 // Walking in a scan with a replay (components/live/WalkLayer.tsx, docs/scan-replay.md "Walk"): the keys, the drag and the thumb, the eye's height, the wall, the way back to the stand, the keys that
@@ -28,8 +29,9 @@ const video = (page: Page) => page.evaluate(() => {
 const button = (dialog: Locator) => dialog.getByRole('button', { name: 'Walk', exact: true });
 
 /** The scan's dialog in its Mesh view, the video at 1 s. */
-async function open(page: Page, over: Partial<TrackAnswers> = {}): Promise<{ dialog: Locator; answers: TrackAnswers }> {
+async function open(page: Page, over: Partial<TrackAnswers> = {}, objects = false): Promise<{ dialog: Locator; answers: TrackAnswers }> {
   const answers = await serveTrack(page, folder, { replay: REPLAY, ...over });
+  if (objects) await serveObjects(page);
   await page.goto(`/?date=${DAY}`);
   await page.getByRole('button', { name: /Outdoors/ }).first().click();
   await page.getByRole('main', { name: 'Diorama' }).getByRole('button', { name: 'Video and scenes' }).click();
@@ -131,7 +133,11 @@ test('a drag turns the look; a wall stops the walker; looking back, where nothin
   expect(at.x).toBeGreaterThan(0.6);
   expect(at.x).toBeLessThan(WALL_X - BODY_M + 0.1);
   for (let k = 0; k < 8 && (await walk(page))!.yaw > -2.9; k++) await drag(page, -200);
-  await expect(dialog.getByText('Little was filmed here')).toBeVisible();
+  const note = dialog.getByText('Little was filmed here');
+  await expect(note).toBeVisible();
+  // To be read: not under the scan's controls or the walk's.
+  const [said, ...rows] = await Promise.all([note, dialog.locator('.splat__controls'), dialog.locator('.walk__bar')].map(async (part) => (await part.boundingBox())!));
+  for (const row of rows) expect(said.y >= row.y + row.height || said.y + said.height <= row.y).toBe(true);
   expect((await walk(page))!.reach).toBeLessThan(0.1);
 });
 
@@ -255,6 +261,37 @@ test('people are drawn where they are at the time, and the place from photograph
   const state = () => page.evaluate(() => (window as any).__replay);
   await expect.poll(state, { timeout: 15000 }).toMatchObject({ frame: key(40), photos: 1, state: 'drawn', settled: true }); // what moves, from the time's own alone: the walker is 3 m behind the phone
   expect((await state()).fills).toBeGreaterThan(0);
+});
+
+test('a walk begins among the people as they were filmed; its own switch brings the figures, over the place as it was, and the stands keep theirs', async ({ page }) => {
+  await noLock(page);
+  const { dialog } = await open(page, {}, true);
+  const figures = dialog.getByRole('button', { name: 'Figures', exact: true });
+  const state = () => page.evaluate(() => (window as any).__replay);
+  await expect(figures).toHaveAttribute('aria-pressed', 'true');
+  // At the stand with the figures, nobody was taken from a photograph yet. A depth step was then mixed with the picture's corners and not with what is beside it: the measure of it came from an empty slot.
+  await expect.poll(state, { timeout: 15000 }).toMatchObject({ state: 'drawn', settled: true });
+  const { soft } = await state();
+  expect(soft).toBeGreaterThan(0);
+  expect(soft).toBeLessThan(100);
+  await begin(page, dialog);
+  await expect(figures).toHaveAttribute('aria-pressed', 'false');
+  await page.keyboard.press(' ');
+  await dialog.locator('video').evaluate((v: HTMLVideoElement) => { v.currentTime = 4; });
+  await expect.poll(state, { timeout: 15000 }).toMatchObject({ frame: key(40), photos: 1, settled: true });
+  // Over the people's heads, where the photographs of other times are.
+  const spots = { left: [-0.9, 1.45, -3], right: [0.9, 1.45, -3], over: [0, 1.5, -3] };
+  const filmed = await drawnAt(page, VIEW, spots);
+  await figures.click();
+  await expect.poll(state, { timeout: 15000 }).toMatchObject({ frame: key(40), photos: 0, settled: true });
+  expect((await state()).fills).toBeGreaterThan(0);
+  await expect.poll(() => page.evaluate(() => (window as any).__objects?.drawn ?? 0)).toBeGreaterThan(0);
+  const among = await drawnAt(page, VIEW, spots);
+  for (const spot of Object.keys(spots)) expect(away(among[spot], filmed[spot]), spot).toBeLessThan(TOLERANCE);
+  await dialog.getByRole('button', { name: 'Stop walking' }).click();
+  await expect(figures).toHaveAttribute('aria-pressed', 'true');
+  await begin(page, dialog);
+  await expect(figures).toHaveAttribute('aria-pressed', 'false'); // each walk begins so
 });
 
 test.describe('touched', () => {

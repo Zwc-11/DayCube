@@ -73,6 +73,7 @@ splats over the place, as without a replay ([live.md](live.md), "Present splats"
 230 adults: Bohannon, *Age and Ageing* 26:15, 1997, [doi:10.1093/ageing/26.1.15](https://doi.org/10.1093/ageing/26.1.15)). The mouse turns the look: the page holds it (pointer lock), and where a browser does not let it, a drag does. On a screen that is
 touched one finger looks and a stick walks. The space bar stops the time and starts it. Escape, or the button, leaves, and the camera is back at the stand it came from. `components/live/WalkLayer.tsx` reads all of that,
 `lib/walk.ts` has the steps.
+A walk begins without the figures, among the people as they were filmed; **Figures** brings them for that walk alone, and the stands keep theirs.
 
 - **Time** is the video's. It goes on wherever the person is, and round and round; when they leave, the video is paused if it was.
 - **The eye** is as high over the scan's ground (`mesh.ground`) as the phone was held, in the median. The ground is one level plane, so where the phone's path climbs or falls by more than a hand does (0.25 m), the

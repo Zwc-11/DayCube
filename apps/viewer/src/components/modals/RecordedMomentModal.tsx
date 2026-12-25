@@ -212,13 +212,19 @@ export const RecordedMomentModal: React.FC<RecordedMomentModalProps> = ({ date, 
   const [stand, pickStand] = useStand(momentId, layer === 'live' && !!trackIndex && !!trackUrl, opensWithReplay);
   // What the track found in the video (docs/live.md "Things as objects"), drawn as figures in Live: on whenever the track has any, until the person turns them off.
   const objectTracks = useObjectTracks(trackUrl, trackIndex);
-  const [figures, setFigures] = useState(true);
+  const [standsFigures, setStandsFigures] = useState(true);
   // Walking in the scan (docs/scan-replay.md, "Walk"): only where its photographs are drawn, in Live. Time goes on meanwhile, round and round, and is as it was when the walk is left.
   const [wantsWalk, setWalk] = useState(false);
   const walking = wantsWalk && replay !== null && layer === 'live' && view !== 'video';
   useEffect(() => {
     if (wantsWalk && !walking) setWalk(false); // Memory, the video or the switch of the photographs ended it
   }, [wantsWalk, walking]);
+  // A walk is among the people as they were filmed: it begins without the figures, has its own switch of them, and leaves the stands' as it was.
+  const [walksFigures, setWalksFigures] = useState(false);
+  useEffect(() => {
+    if (!walking) setWalksFigures(false);
+  }, [walking]);
+  const [figures, setFigures] = walking ? [walksFigures, setWalksFigures] : [standsFigures, setStandsFigures];
   const [paused, setPaused] = useState(false);
   const painted = usePainted(date, momentId, walking);
   const leaveWalk = useCallback(() => {
