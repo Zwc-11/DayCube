@@ -46,8 +46,9 @@ The still world's flags are 1 measured (the track's own depth), 2 confirmed, 4 m
 - **The present stays the present.** What moves is taken from the photograph nearest in time alone, so nobody is drawn at two times. With **Figures** on, no photograph shows a person.
 - A triangle over a depth step is left out where the camera sees it wider than the photograph did (`STREAK`): that is a streak from a thing to what is behind it. Where the depth of the finished picture
   steps, a pixel is mixed with its neighbours over half a sample of the grid, so that an edge is not a stair.
-- **From any time.** The place stands still. What those photographs leave open of it is filled by up to six others of the scan, whatever their time, that looked there (`lib/fillers.ts`): each is the one that adds
-  the most to what is seen, and to how much like this view's its own look was. Only what does not move is taken from them, and only what other photographs confirm or what is past the track's reach (a far wall, the sky).
+- **From any time.** The place stands still. The holes those photographs leave in it are filled by up to six others of the scan, whatever their time (`lib/fillers.ts`): first the one from a second or more before the time and
+  the one from after it whose look is most like this view's, since somebody who hides a thing has mostly gone on by then, and after them each that adds the most to what is seen. Only what does not move is taken from
+  them, only what other photographs confirm or what is past the track's reach and far (a far wall, the sky), and nothing that would be drawn more than ten times wider, in area, than in the photograph: that is a blur or a row of splinters.
   They are chosen again after 15 cm, 5 degrees or half a second, and a new choice is drawn once all of it is on the card. Where they have nothing the mesh shows, and where that has nothing, the backdrop. Not over a
   trained splat: it has the place itself.
 - Of each photograph the card is given its picture, its matte and its own tiles, cut from a page that is decoded once: a quarter of a megabyte and not a page's sixteen. At most 22 photographs and six decoded pages
@@ -155,6 +156,70 @@ Up to 2 m and Behind the replay is better than either in every one of the views,
 On the simulated walk the splat's still place is better at each of these. On the real one each is better by one number; the photographs are taken there because a splat's floaters show in motion, which is a choice and not a measurement. The people are not in
 the splat: over them the replay has LPIPS 0.16 to 0.52 against its 0.58 to 0.67 up to 2 m off, and 0.51 against 0.63 on the real pictures. What was not measured: Live's own splats of the present
 ([live.md](live.md), "Present splats"), which the replay takes the place of on the path.
+
+**On cameras that were not put right.** 2026-12-24, eight walks of ten to twenty-four seconds, indoors and outdoors, by day and at night, seven held level: every tenth picture of the track left out with the ones beside it, and drawn. Covered,
+PSNR and LPIPS, holes black:
+
+| Walk | Live before there were replays | Replay, cameras as the pose model gave them | Replay, cameras put right |
+| --- | --- | --- | --- |
+| 1 (23 pictures) | 84 %, 11.6 dB, 0.318 | 99 %, 19.5 dB, 0.191 | 21.8 dB, 0.165 |
+| 2 (21 pictures) | 80 %, 11.4 dB, 0.403 | 98 %, 16.3 dB, 0.225 | 18.5 dB, 0.199 |
+| 3 (23 pictures) | 80 %, 11.0 dB, 0.378 | 99 %, 21.2 dB, 0.191 | 23.8 dB, 0.172 |
+| 4 (13 pictures) | 67 %, 10.2 dB, 0.543 | 96 %, 15.5 dB, 0.348 | could not be |
+| 5 (9 pictures) | 82 %, 12.9 dB, 0.337 | 98 %, 17.1 dB, 0.215 | 19.1 dB, 0.184 |
+| 6 (19 pictures) | 74 %, 13.5 dB, 0.388 | 99 %, 20.8 dB, 0.167 | 23.3 dB, 0.150 |
+| 7 (22 pictures) | 92 %, 14.7 dB, 0.245 | 100 %, 20.0 dB, 0.144 | 23.7 dB, 0.097 |
+| 8 (19 pictures) | 79 %, 14.7 dB, 0.391 | 100 %, 21.9 dB, 0.198 | 24.5 dB, 0.175 |
+
+The replay is better on every one of the eight, on all three numbers, whatever its cameras. So each track made since there are replays gets one.
+
+**Photographs of any time.** 2026-12-24.
+
+What is open of the picture, neither photograph nor mesh, so that the backdrop shows, at the stand Phone in the scan's dialog (896 x 664 pixels), every 1.2 s of two walks on which the phone stands still or goes slowly. It was measured before the
+last changes to which of the photographs fill first and where (the two paragraphs under the next table), and not again after them:
+
+| Walk | Without them, the view's own lens | With them, and the photographs' lens at this stand |
+| --- | --- | --- |
+| Held level (19 views) | 36.9 % of the picture, 55 % at the most | 3.2 %, 8 % at the most |
+| Held upright (12 views) | 43.6 %, 51 % at the most | 30.7 %, 49 % at the most |
+
+Two things had made the edge. The view was wider than the photographs: of the walk held level the time's own photographs cover 49 % of the picture at the old lens and 94 % at the new (their grids, splatted into the view). And what they leave open was the mesh's, which has nothing past the scan's
+reach. What is still open of the walk held upright is mostly what nobody filmed: a tall picture in a wide window has little to either side.
+
+The pictures left out of the track, drawn as above, on eight walks: six of those in the table before (2 and 8 were not drawn again) and two more. Covered, PSNR and LPIPS:
+
+| Walk | Without | With |
+| --- | --- | --- |
+| 1 (23 pictures) | 99.2 %, 21.81 dB, 0.1654 | 99.4 %, 22.00 dB, 0.1642 |
+| 3 (23 pictures) | 99.5 %, 23.82 dB, 0.1719 | 99.8 %, 23.84 dB, 0.1709 |
+| 4 (13 pictures) | 96.2 %, 15.88 dB, 0.3390 | 96.5 %, 15.95 dB, 0.3378 |
+| 5 (9 pictures) | 98.2 %, 19.10 dB, 0.1841 | 98.5 %, 19.27 dB, 0.1816 |
+| 6 (19 pictures) | 98.3 %, 23.33 dB, 0.1500 | 98.6 %, 23.44 dB, 0.1433 |
+| 7 (22 pictures) | 99.7 %, 23.70 dB, 0.0970 | 99.8 %, 23.71 dB, 0.0968 |
+| 9 (13 pictures) | 98.6 %, 19.15 dB, 0.2027 | 98.7 %, 19.21 dB, 0.2026 |
+| 10 (25 pictures) | 99.2 %, 23.22 dB, 0.2081 | 99.2 %, 23.24 dB, 0.2080 |
+
+In the mean of its pictures no walk is worse on any of the three numbers, and none is better by much: at the phone's own place there is little to fill. What it is for is the edge of the view, and the walk.
+
+Which photographs fill: with those that add to what is seen alone, two walks' pictures were the same as without, to the pixel, because the small holes behind people were not asked for. So the two from a second or more before and after come first.
+Where they fill: mixed in at the photographs' borders and in place of their depth steps too, the photographs of other times made the same pictures worse (23.8 to 23.6 dB on one walk, 23.7 to 23.4 on another): they are drawn in holes alone.
+
+**Walking.** The simulated walk again, at the thirteen places on and beside the path of the table above, 8 moments each, but the time shown is 9.5 s on: the phone is 10 to 13 m away, as it is for somebody who stays behind. Still pixels alone, covered, PSNR and
+LPIPS. "Without" is Live as it was, the mesh and the time's sheet:
+
+| Camera, from the phone's place 9.5 s before | Without | In the walk |
+| --- | --- | --- |
+| On it | 78 %, 9.6 dB, 0.486 | 98 %, 17.6 dB, 0.202 |
+| 0.3 m to the side | 78 %, 9.6 dB, 0.491 | 97 %, 16.6 dB, 0.216 |
+| 1 m to the side | 76 %, 9.1 dB, 0.518 | 95 %, 14.1 dB, 0.311 |
+| 2 m to the side | 70 %, 8.1 dB, 0.565 | 88 %, 11.6 dB, 0.417 |
+| 1 m up | 68 %, 8.2 dB, 0.550 | 90 %, 13.0 dB, 0.367 |
+| 2 m back | 76 %, 9.1 dB, 0.508 | 94 %, 13.2 dB, 0.320 |
+
+It is better in each of the 104 views, on both numbers. All of these look the way the phone looked. Somebody who turns round sees what the scan has there, which is often nothing. The walk was drawn and tried in a browser that draws on the
+processor, never on a graphics card, and its feel under a hand was not tried at all.
+
+The tables before this section are of the replay without photographs of other times; Behind and Above were not drawn again with them, nor were the places beside the path at the phone's own time.
 
 **Cost.** To make, on two processor cores, no GPU: 40 s, 20 MB on disk and 390 MB of memory for the 236 frames of the real walk; 153 s, 80 MB and 470 MB for that walk four times over (944 frames). To draw, in software rendering
 on the small test track: a median frame of 46.2 ms with it and 28.9 ms without. On a graphics card it was not measured.
