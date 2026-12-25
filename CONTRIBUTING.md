@@ -9,7 +9,7 @@ npm run format     # Ruff: fix what it can, then format
 npm run check      # lint, contracts, Python and unit tests, viewer build
 ```
 
-`npm run check` is what CI runs on Windows and Linux. The browser suites are separate
+`npm run check` is what CI runs on Windows and Linux, where it is started by hand: run it here before a push. The browser suites are separate
 (`npm run test:e2e:viewer`, `npm run test:extension`); run the one for the surface you changed.
 
 ## Code

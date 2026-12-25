@@ -11,8 +11,8 @@ npm run dev        # http://localhost:3100
 npm run build      # type check, then dist/
 ```
 
-`.github/workflows/site.yml` builds it and publishes it with GitHub Pages on every push to `main`
-that touches `site/`, `docs/media/` or the font. Pages must be set to **Source: GitHub Actions** once
+`.github/workflows/site.yml` builds it and publishes it with GitHub Pages when it is started by hand
+(Actions › Product page › Run workflow, on `main`): a push starts nothing. Pages must be set to **Source: GitHub Actions** once
 in the repository settings.
 
 ## How it is put together

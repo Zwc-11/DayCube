@@ -2,13 +2,6 @@ name: Product page
 
 # Builds site/ and publishes it with GitHub Pages (Settings › Pages › Source: GitHub Actions).
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'site/**'
-      - 'docs/media/**'
-      - 'apps/viewer/src/assets/fonts/**'
-      - '.github/workflows/site.yml'
   workflow_dispatch:
 
 permissions:

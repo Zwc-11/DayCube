@@ -1,14 +1,6 @@
 name: DayCube for Windows
+# Started by hand alone (Actions › DayCube for Windows › Run workflow): a push starts nothing.
 on:
-  push:
-    paths:
-      - apps/desktop/**
-      - apps/viewer/**
-      - services/**
-      - packages/**
-      - extensions/chrome/**
-      - package-lock.json
-      - .github/workflows/desktop.yml
   workflow_dispatch:
 
 jobs:

@@ -1,5 +1,6 @@
 name: DAYCUBE checks
-on: [push, pull_request]
+# Started by hand alone (Actions › DAYCUBE checks › Run workflow): a push starts nothing.
+on: workflow_dispatch
 jobs:
   contracts-and-api:
     strategy:

@@ -7,8 +7,8 @@ Node or Python on the PC. Built with Tauri 2 (Rust, Edge WebView2).
 
 ## Install and first run
 
-1. Run `DayCube_<version>_x64-setup.exe` (per user, no administrator rights). CI builds it on every
-   push that touches the app (workflow **DayCube for Windows**, artifact `daycube-windows`).
+1. Run `DayCube_<version>_x64-setup.exe` (per user, no administrator rights). CI builds it when
+   its workflow is started by hand (**DayCube for Windows**, artifact `daycube-windows`); a push starts nothing.
 2. The first start asks for the vault. An existing vault (`C:\DAYCUBE\vault`, ...) is found and used
    as it is; otherwise one is created in `Documents\DayCube\vault`. The `.env` beside the vault
    (`C:\DAYCUBE\.env`) is read as before.
