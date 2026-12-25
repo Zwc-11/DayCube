@@ -133,6 +133,7 @@ test('a view that is closed gives its GPU memory back', async ({ page }) => {
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect.poll(alive, { timeout: 10000 }).toBeLessThan(inDialog);
+  await page.waitForTimeout(1500); // the stage behind the dialog makes its own again a moment after
   const outside = await alive();
   await page.getByRole('main', { name: 'Diorama' }).getByRole('button', { name: 'Video and scenes' }).click();
   await expect(page.getByRole('dialog').locator('[data-state="ready"]').first()).toBeVisible({ timeout: 30000 });
